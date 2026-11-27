@@ -23,6 +23,7 @@ pub const Kernels = struct {
     mod: cuda.Module,
     batch: ?cuda.Module,
     router: grouped.Router,
+    resident: ?ex.Resident = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         var main = try ex.Experts.load(d);
@@ -32,15 +33,28 @@ pub const Kernels = struct {
         var batch: ?cuda.Module = null;
         errdefer if (batch) |*image| image.unload();
         const sm = try d.currentCapability();
+        var resident: ?ex.Resident = null;
         if ((sm == 120 or sm == 121) and cuda.kernels.inkling2_exl3_batch.len != 0) {
             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
             // The desktop decode and Spark prefill variants are selected independently.
             if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
-            if (sm == 121) main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
+            if (sm == 121) {
+                main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
+                const gateup = try batch.?.function("tf_ink2_exl3_resident_gateup");
+                const down = try batch.?.function("tf_ink2_exl3_resident_down");
+                // K/4 by 64 half values for gate/up, and K by 32 for down.
+                const weight_shared = 72 * 1024;
+                try gateup.allowDynamicShared(weight_shared);
+                try down.allowDynamicShared(weight_shared);
+                resident = .{
+                    .gateup = .{ .function = gateup, .columns = 64, .shared = weight_shared },
+                    .down = .{ .function = down, .columns = 32, .shared = weight_shared },
+                };
+            }
             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
                 main.prefill_128 = try batch.?.function("tf_exl3_grouped_prefill_128_2");
         }
-        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod) };
+        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod), .resident = resident };
     }
 
     pub fn unload(k: *Kernels) void {
@@ -88,8 +102,11 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     var c = l;
     c.act_mode = 3;
     c.caps = .{ caps.gate, caps.up };
-    const tile: usize = if (rows >= large_prefill_from and e.main.prefill_128 != null and
-        l.dims == 2304 and l.width == 1152) 128 else if (rows >= prefill_from and e.main.prefill != null)
+    const large_prefill = rows >= large_prefill_from and e.main.prefill_128 != null and l.dims == 2304 and l.width == 1152;
+    const resident = if (!large_prefill and rows >= prefill_from and l.dims == 2304 and l.width == 1152 and
+        bits.lo == 8 and bits.hi == 8) e.resident else null;
+    // A row selects each expert at most once. A rows-sized item contains every pair for that expert.
+    const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (rows >= prefill_from and e.main.prefill != null)
         64
     else if (rows >= wide_from)
         32
@@ -97,7 +114,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         8
     else
         16;
-    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = tile };
+    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = tile, .resident = resident };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
 }
 

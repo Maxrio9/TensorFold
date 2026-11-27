@@ -1,6 +1,7 @@
 // Mini's batched EXL3 projections are separate from the single-row CUDA image.
 #include "exl3_grouped_prefill.cuh"
 #include "exl3_grouped_short.cuh"
+#include "exl3_resident.cuh"
 
 extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
@@ -41,3 +42,13 @@ extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_grouped_prefill_128
         __syncthreads();
     }
 }
+
+#if __CUDA_ARCH__ == 1210
+extern "C" __global__ void tf_ink2_exl3_resident_gateup(tf_exl3::GroupedArgs a) {
+    ink2_resident::project<2304, 1152, 4, 4>(a);
+}
+
+extern "C" __global__ void tf_ink2_exl3_resident_down(tf_exl3::GroupedArgs a) {
+    ink2_resident::project<1152, 2304, 1, 2>(a);
+}
+#endif

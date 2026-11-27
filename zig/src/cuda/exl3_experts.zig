@@ -45,12 +45,29 @@ pub const Layer = struct {
     caps: [2]f32 = .{ 0, 0 }, // the gate and up softcaps (act_mode 3, Inkling 2)
 };
 
+/// Grouped projections whose CTA keeps its decoded weights across all of an expert's rows.
+pub const Resident = struct {
+    gateup: Projection,
+    down: Projection,
+
+    pub const Projection = struct { function: Function, columns: usize, shared: u32 };
+};
+
 /// The item plan a call takes: the family's Router, the plan buffer the caller holds, and members an item.
 pub const Items = struct {
     router: *const grouped.Router,
     plan: grouped.Plan,
     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
+    resident: ?Resident = null, // one ordered item per expert
 };
+
+fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
+    return .{
+        .x = @intCast(if (resident) columns else items),
+        .y = @intCast(if (resident) items else columns),
+        .z = @intCast(slices),
+    };
+}
 
 /// What one projection launches (experts.py default_config): the 8-tile 4-warp K splits, shape-fixed; n % 128 required.
 pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
@@ -218,6 +235,7 @@ pub const Experts = struct {
         }.f;
         // An item plan: the picks grouped into fixed-size items, the grouped kernels in standard mode.
         const items = it != null;
+        const resident = if (it) |item| item.resident else null;
         const tile: usize = if (items) it.?.tile else 16;
         const prefill = tile == 64;
         const large_prefill = tile == 128;
@@ -229,15 +247,16 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
-        const proj = switch (tile) {
+        const proj = if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,
             128 => e.prefill_128 orelse return error.TileNotBuilt,
             else => return error.TileNotBuilt,
         };
-        const gate_proj = if (prefill) e.prefill orelse return error.TileNotBuilt else proj;
-        const threads: u32 = if (large_prefill) 256 else 128;
+        const gate_proj = if (resident) |r| r.gateup.function else if (prefill) e.prefill orelse
+            return error.TileNotBuilt else proj;
+        const threads: u32 = if (resident != null or large_prefill) 256 else 128;
         const down_tiles = if (prefill) 2 else mtu; // the down kernel consumes a 64-member item as two 32-member tiles
         const cols: usize = if (tile >= 32) 64 else 128;
         const std_a: i32 = if (items) 1 else 0;
@@ -294,7 +313,11 @@ pub const Experts = struct {
         g.add(i32d(l.gu_stride));
         g.add(std_a);
         g.add(skip_a);
-        try launch_.launch(gate_proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(w / cols), .z = @intCast(2 * g_sk * mtu) }, .block = .{ .x = threads, .y = 1, .z = 1 } }, s, &g);
+        try launch_.launch(gate_proj, .{
+            .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * g_sk * mtu),
+            .block = .{ .x = threads, .y = 1, .z = 1 },
+            .shared = if (resident) |r_cfg| r_cfg.gateup.shared else 0,
+        }, s, &g);
 
         var ep: launch_.Args = .{};
         ep.add(sc.z);
@@ -334,7 +357,11 @@ pub const Experts = struct {
         dn.add(@as(i32, 0));
         dn.add(std_a);
         dn.add(skip_a);
-        try launch_.launch(proj, .{ .grid = .{ .x = @intCast(nx), .y = @intCast(d / cols), .z = @intCast(d_sk * down_tiles) }, .block = .{ .x = threads, .y = 1, .z = 1 } }, s, &dn);
+        try launch_.launch(proj, .{
+            .grid = projectionGrid(resident != null, nx, d / if (resident) |r_cfg| r_cfg.down.columns else cols, d_sk * down_tiles),
+            .block = .{ .x = threads, .y = 1, .z = 1 },
+            .shared = if (resident) |r_cfg| r_cfg.down.shared else 0,
+        }, s, &dn);
 
         var cb: launch_.Args = .{};
         cb.add(sc.z);
