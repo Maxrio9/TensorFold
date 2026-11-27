@@ -62,6 +62,7 @@ pub const Kernels = struct {
     mod: cuda.Module,
     rows_mod: cuda.Module,
     rowdot_tiles: cuda.Function,
+    rowdot_tiles_bf16: ?cuda.Function,
     prompt_tail: cuda.Function,
     embed: cuda.Function,
     mix: cuda.Function,
@@ -90,6 +91,10 @@ pub const Kernels = struct {
             .mod = mod,
             .rows_mod = rows_mod,
             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
+            .rowdot_tiles_bf16 = if (try d.currentCapability() == 121)
+                try rows_mod.function("tf_ink2_rowdot_tiles_bf16")
+            else
+                null,
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
             .embed = try mod.function("tf_ink2_embed"),
             .mix = try mod.function("tf_ink2_mix"),
@@ -145,9 +150,17 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
-    if (rows >= 32 and !out_bf16 and c % 128 == 0) { // prompt rows: 32 x 16 tiles, the same sums in the same order
-        for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
-        return go(k.rowdot_tiles, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
+    if (rows >= 32 and c % 128 == 0) {
+        const tiled: ?cuda.Function = if (!out_bf16)
+            k.rowdot_tiles
+        else if (rows > 128 and j >= 128)
+            k.rowdot_tiles_bf16
+        else
+            null;
+        if (tiled) |f| {
+            for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
+            return go(f, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
+        }
     }
     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);
     try go(k.rowdot, s, .{ .x = @intCast(rows), .y = @intCast((j + 7) / 8) }, 256, &a);

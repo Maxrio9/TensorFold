@@ -7,6 +7,10 @@ namespace tf_exl3 {
 
 constexpr int PREFILL_NT = 2;
 constexpr int PREFILL_WARPS = 4;
+constexpr int MINI_PREFILL_K = 2304;
+constexpr int MINI_PREFILL_N = 1152;
+constexpr int MINI_PREFILL_SPLITS = 4;
+constexpr int MINI_PREFILL_K2 = 8;
 
 // One K tile per warp. Store the already-decoded B fragments in lane order so every
 // member warp can read them without shuffles or bank conflicts.
@@ -53,20 +57,29 @@ __device__ __forceinline__ void stage_weights(const uint32_t* trellis, int nt0, 
     }
 }
 
-template <int Warps = PREFILL_WARPS>
+template <bool Mini4>
+__device__ __forceinline__ void stage_prefill_weights(const uint32_t* trellis, int nt0, int stride, int kt,
+                                                      int warp, int lane, int k2, PrefillWeights* weights) {
+    if constexpr (Mini4) stage_weights<MINI_PREFILL_K2>(trellis, nt0, stride, kt, warp, lane, weights);
+    else stage_weights(trellis, nt0, stride, kt, warp, lane, k2, weights);
+}
+
+template <int Warps = PREFILL_WARPS, bool Mini4 = false>
 __device__ __forceinline__ void grouped_prefill(const GroupedArgs a, int item, int nblock, int z) {
     if (item >= a.ucount[0]) return;
     const int* plan = a.uids + 3 * item;
     const int expert = plan[0];
     if (expert == a.skip) return;
     const int first = plan[1], count = plan[2];
-    const int mat = z / a.sk, split = z % a.sk;
+    const int splits = Mini4 ? MINI_PREFILL_SPLITS : a.sk;
+    const int mat = z / splits, split = z % splits;
     const auto* trellis = reinterpret_cast<const uint32_t*>(mat ? a.tp1[expert] : a.tp0[expert]);
     const int k2 = mat ? a.k2_1[expert] : a.k2_0[expert];
-    const int stride = a.ns > 0 ? a.ns : a.n / 16;
+    const int stride = Mini4 ? MINI_PREFILL_N / 16 : (a.ns > 0 ? a.ns : a.n / 16);
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
     const int g = lane / 4, t = lane % 4;
-    const int per_part = a.k / 16 / a.sk / PREFILL_WARPS;
+    const int input_width = Mini4 ? MINI_PREFILL_K : a.k;
+    const int per_part = input_width / 16 / splits / PREFILL_WARPS;
     const int k_tiles = PREFILL_WARPS * per_part; // preserve the original four K partials
     const int split_start = split * k_tiles, nt0 = nblock * PREFILL_NT;
     const int m0 = warp * 16 + g, m1 = m0 + 8;
@@ -83,13 +96,13 @@ __device__ __forceinline__ void grouped_prefill(const GroupedArgs a, int item, i
     // Consume contiguous K-tile waves, publishing the next wave into the other buffer.
     // Commit each original K range as its last tile is consumed, keeping the FP32 sum order.
     if (Warps <= PREFILL_WARPS || warp < k_tiles)
-        stage_weights(trellis, nt0, stride, split_start + warp, warp, lane, k2, weights[0]);
+        stage_prefill_weights<Mini4>(trellis, nt0, stride, split_start + warp, warp, lane, k2, weights[0]);
     for (int step = 0; step < k_tiles; step += Warps) {
         __syncthreads();
         const int read = (step / Warps) & 1;
         if (step + Warps + (Warps > PREFILL_WARPS ? warp : 0) < k_tiles)
-            stage_weights(trellis, nt0, stride, split_start + step + Warps + warp,
-                          warp, lane, k2, weights[read ^ 1]);
+            stage_prefill_weights<Mini4>(trellis, nt0, stride, split_start + step + Warps + warp,
+                                         warp, lane, k2, weights[read ^ 1]);
 
         if (warp * 16 < count) {
 #pragma unroll

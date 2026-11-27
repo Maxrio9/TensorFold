@@ -6,12 +6,31 @@ extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
-extern "C" __global__ void tf_exl3_grouped_prefill_2(tf_exl3::GroupedArgs a) {
+template <bool Mini4>
+__device__ __forceinline__ void prefill_stripes(const tf_exl3::GroupedArgs a) {
 #pragma unroll 1
     for (int stripe = 0; stripe < 2; ++stripe) {
-        tf_exl3::grouped_prefill(a, blockIdx.x, blockIdx.y * 2 + stripe, blockIdx.z);
+        tf_exl3::grouped_prefill<tf_exl3::PREFILL_WARPS, Mini4>(a, blockIdx.x, blockIdx.y * 2 + stripe, blockIdx.z);
         __syncthreads();
     }
+}
+
+extern "C" __global__ void tf_exl3_grouped_prefill_2(tf_exl3::GroupedArgs a) {
+#if __CUDA_ARCH__ == 1210
+    using namespace tf_exl3;
+    if (a.k == MINI_PREFILL_K && a.n == MINI_PREFILL_N && a.sk == MINI_PREFILL_SPLITS &&
+        a.ns == 0 && blockIdx.x < a.ucount[0]) {
+        const int expert = a.uids[3 * blockIdx.x];
+        if (expert == a.skip) return;
+        const int* widths = blockIdx.z < MINI_PREFILL_SPLITS ? a.k2_0 : a.k2_1;
+        if (widths[expert] == MINI_PREFILL_K2) {
+            // Specialize the staged decoder and fixed K partitions, preserving the same FP32 sums.
+            prefill_stripes<true>(a);
+            return;
+        }
+    }
+#endif
+    prefill_stripes<false>(a);
 }
 
 // Decode each mixed-width tile once per CTA for up to 128 members, in gate/up and down.

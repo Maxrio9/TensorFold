@@ -1,5 +1,6 @@
 // Inkling 2's prompt-row kernels: the router's row dots in tiles (tf_ink2_rowdot's bits), the dense GEMM's epilogue.
 #include <cstdint>
+#include <cuda_bf16.h>
 
 #include "exl3_candidate.cuh"
 
@@ -9,14 +10,10 @@ constexpr int kRows = 32, kOuts = 16, kCols = 128;
 
 __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
 
-}  // namespace ink2r
-
-// fp32 sigmoid?(x[row] . W[j]): lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 == 0.
-extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(const uint16_t* __restrict__ x,
-                                                                       const uint16_t* __restrict__ W,
-                                                                       float* __restrict__ out, int rows, int J,
-                                                                       int C, int act) {
-    using namespace ink2r;
+// Lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 == 0.
+template <bool Bf16>
+__device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                            void* __restrict__ out, int rows, int J, int C, int act) {
     __shared__ float xs[kRows][kCols];
     __shared__ float ws[kOuts][kCols];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -64,9 +61,24 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(const uin
             float s = acc[i][j];
             for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if (lane != 0 || row >= rows || j0 + j >= J) continue;
-            out[static_cast<size_t>(row) * J + j0 + j] = act == 1 ? 1.0f / (1.0f + expf(-s)) : s;
+            if (act == 1) s = 1.0f / (1.0f + expf(-s));
+            const size_t index = static_cast<size_t>(row) * J + j0 + j;
+            if constexpr (Bf16) static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(s));
+            else static_cast<float*>(out)[index] = s;
         }
     }
+}
+
+}  // namespace ink2r
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(
+    const uint16_t* x, const uint16_t* w, float* out, int rows, int j, int c, int act) {
+    ink2r::rowDotTiles<false>(x, w, out, rows, j, c, act);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16(
+    const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, int j, int c, int act) {
+    ink2r::rowDotTiles<true>(x, w, out, rows, j, c, act);
 }
 
 // A warp a (row, 128-column block) of a prompt GEMM's fp32 sums: transform, svh, 2^-3 (tf_exl3_prompt_job's tail).
