@@ -23,11 +23,15 @@ pub const ArArgs = extern struct {
 pub const Kernels = struct {
     mod: cuda.Module,
     ar_fn: cuda.Function,
+    ar_broadcast: ?cuda.Function = null,
     messages_fn: cuda.Function,
+    message_roles: ?cuda.Function = null,
     gate_down_fn: cuda.Function,
     gate_prepare_fn: cuda.Function,
     gate_prepared_fn: cuda.Function,
     gate_up_fn: cuda.Function,
+    gate_down_tiles: ?cuda.Function = null,
+    gate_up_tiles: ?cuda.Function = null,
     project_qkv_fn: cuda.Function,
     round_bf16_fn: cuda.Function,
     hidden_mix_fn: cuda.Function,
@@ -36,14 +40,19 @@ pub const Kernels = struct {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
         errdefer mod.unload();
+        const tiled = try d.currentCapability() == 121;
         return .{
             .mod = mod,
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
+            .ar_broadcast = if (tiled) try mod.function("tf_ink2_loop_ar_broadcast") else null,
             .messages_fn = try mod.function("tf_ink2_loop_messages"),
+            .message_roles = if (tiled) try mod.function("tf_ink2_loop_messages_roles") else null,
             .gate_down_fn = try mod.function("tf_ink2_loop_gate_down"),
             .gate_prepare_fn = try mod.function("tf_ink2_loop_gate_prepare"),
             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
+            .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
+            .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
             .hidden_mix_fn = try mod.function("tf_ink2_loop_hidden_mix"),
@@ -73,6 +82,23 @@ pub fn ar(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     try go(k.ar_fn, s, .{ .x = @intCast(a.rows) }, 512, &args);
 }
 
+/// Three sliding-attention roles start with the same raw AR row.
+pub fn arRoles(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
+    if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq != 1 or a.rows <= 0 or a.c <= 0)
+        return error.Inkling2LoopArShape;
+    if (a.rows > 128) if (k.ar_broadcast) |f| {
+        var args: cuda.Args = .{};
+        args.add(a);
+        return go(f, s, .{ .x = @intCast(a.rows) }, 512, &args);
+    };
+    var role = a;
+    const stride = @as(u64, @intCast(a.rows)) * @as(u64, @intCast(a.c)) * @sizeOf(f32);
+    for (0..3) |_| {
+        try ar(k, s, role);
+        role.out += stride;
+    }
+}
+
 /// Messages: BF16 banks, even/odd qm/kv FP32 queries/output; row-local q/k/v/mlp, no scratch/position/mask/cache.
 pub fn messages(
     k: *const Kernels,
@@ -90,6 +116,11 @@ pub fn messages(
     if (rows == 0 or core_layers == 0 or c == 0) return error.Inkling2LoopMessageShape;
     var a: cuda.Args = .{};
     for ([_]u64{ bank0_bf16, bank1_bf16, queries_qm_f32, queries_kv_f32, out_f32 }) |v| a.add(v);
+    if (rows > 128 and core_layers == 1 and c == 2304) if (k.message_roles) |f| {
+        a.add(int(rows));
+        a.add(eps);
+        return go(f, s, .{ .x = @intCast(rows) }, 256, &a);
+    };
     for ([_]i32{ int(rows), int(core_layers), int(c) }) |v| a.add(v);
     a.add(eps);
     try go(k.messages_fn, s, .{ .x = @intCast(rows), .y = 4 }, 256, &a);
@@ -153,6 +184,10 @@ pub fn gateDownPrepared(
 
     var b: cuda.Args = .{};
     for ([_]u64{ prepared, down, zeta }) |v| b.add(v);
+    if (rows > 128 and c == 2304 and prepared % 16 == 0 and down % 16 == 0) if (k.gate_down_tiles) |f| {
+        b.add(int(rows));
+        return go(f, s, .{ .x = (grid + 7) / 8, .y = rank / 8 }, 256, &b);
+    };
     b.add(int(c));
     try go(k.gate_prepared_fn, s, .{ .x = grid, .y = rank / 2 }, 256, &b);
 }
@@ -162,6 +197,10 @@ pub fn gateUp(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u6
     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
     var a: cuda.Args = .{};
     for ([_]u64{ state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32 }) |v| a.add(v);
+    if (rows > 128 and c == 2304) if (k.gate_up_tiles) |f| {
+        a.add(int(rows));
+        return go(f, s, .{ .x = @intCast((rows + 7) / 8), .y = 2304 / 128 }, 128, &a);
+    };
     a.add(int(c));
     try go(k.gate_up_fn, s, .{ .x = @intCast(rows), .y = @intCast((c + 63) / 64) }, 64, &a);
 }

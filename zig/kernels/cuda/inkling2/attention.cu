@@ -131,6 +131,31 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
     }
 }
 
+#if __CUDA_ARCH__ == 1210
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_tiles(
+    const uint16_t* rel, const uint16_t* proj, uint16_t* tab, int head_rows) {
+    constexpr int Rows = 8, Dists = 256;
+    __shared__ float taps[Rows][ink2::kRel];
+    const int r0 = blockIdx.x * Rows, d = blockIdx.y * Dists + threadIdx.x;
+    if (threadIdx.x < Rows * ink2::kRel) {
+        const int row = r0 + threadIdx.x / ink2::kRel;
+        taps[threadIdx.x / ink2::kRel][threadIdx.x % ink2::kRel] =
+            row < head_rows ? ink2::bf(rel[size_t(r0) * ink2::kRel + threadIdx.x]) : 0.0f;
+    }
+    __syncthreads();
+    float sums[Rows] = {};
+#pragma unroll
+    for (int j = 0; j < ink2::kRel; ++j) {
+        const float w = ink2::bf(proj[j * ink2::kExtent + d]);
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) sums[r] = __fmaf_rn(taps[r][j], w, sums[r]);
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r)
+        if (r0 + r < head_rows) tab[size_t(r0 + r) * ink2::kExtent + d] = ink2::tobf(sums[r]);
+}
+#endif
+
 namespace ink2 {
 
 // A global chunk's keys fold in sub-chunks of kSub, in a block each (split) or in order in the chunk's: same bits.

@@ -49,6 +49,7 @@ pub const Layer = struct {
 pub const Resident = struct {
     gateup: Projection,
     down: Projection,
+    weighted_combine: ?Function = null, // the caller consumes only the weighted row
 
     pub const Projection = struct { function: Function, columns: usize, shared: u32 };
 };
@@ -375,7 +376,11 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        try launch_.launch(e.down_combine, .{ .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128), .z = 1 }, .block = .{ .x = @intCast(32 * slots), .y = 1, .z = 1 } }, s, &cb);
+        const weighted = if (slots == 8 and ey == 0 and wts != 0) if (resident) |cfg| cfg.weighted_combine else null else null;
+        try launch_.launch(weighted orelse e.down_combine, .{
+            .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) },
+            .block = .{ .x = @intCast(32 * slots) },
+        }, s, &cb);
     }
 };
 

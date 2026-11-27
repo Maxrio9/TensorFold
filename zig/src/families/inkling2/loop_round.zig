@@ -181,7 +181,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
             } else {
                 // A sliding layer stores one query; each gated role gets its own AR result from that query.
-                for (0..3) |role| try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw + role * raw_stride, 1, true, rows));
+                try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
             }
             for (0..3) |role| {
                 const ctl = lw.controllers[role];

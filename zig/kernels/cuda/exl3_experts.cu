@@ -242,8 +242,9 @@ struct DownArgs {
     int p, d, sk, experts, slots;
 };
 
-extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
-    __shared__ float4 part[32][32]; // [slot][lane]: the slot's 4 outputs of the lane
+template <int Slots, bool StorePairs>
+__device__ __forceinline__ void downCombine(const DownArgs a) {
+    __shared__ float4 part[Slots][32]; // [slot][lane]: the slot's 4 outputs of the lane
     const int r = blockIdx.x, blk = blockIdx.y;
     const int k = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int n = blk * 128 + 4 * lane;
@@ -262,7 +263,7 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
-            a.y[(size_t)p * a.d + n + j] = o[j];
+            if constexpr (StorePairs) a.y[(size_t)p * a.d + n + j] = o[j];
         }
     } else {
 #pragma unroll
@@ -284,6 +285,17 @@ extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) a.out[(size_t)r * a.d + n + j] = acc[j];
 }
+
+extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
+    downCombine<32, true>(a);
+}
+
+#if __CUDA_ARCH__ == 1210
+// The Mini target consumes the weighted row only; sentinel slots still read the original fallback.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_exl3_down_combine_rows(const DownArgs a) {
+    downCombine<8, false>(a);
+}
+#endif
 
 }  // namespace tf_exl3
 

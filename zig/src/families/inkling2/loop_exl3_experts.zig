@@ -49,6 +49,7 @@ pub const Kernels = struct {
                 resident = .{
                     .gateup = .{ .function = gateup, .columns = 64, .shared = weight_shared },
                     .down = .{ .function = down, .columns = 32, .shared = weight_shared },
+                    .weighted_combine = try main.mod.function("tf_ink2_exl3_down_combine_rows"),
                 };
             }
             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))

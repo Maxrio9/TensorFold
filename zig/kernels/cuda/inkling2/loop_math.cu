@@ -55,6 +55,7 @@ struct ArArgs {
 };
 
 // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
+template <int Copies = 1>
 __device__ void ar(const ArArgs a) {
     __shared__ float sh[32 * (1 + kMaxQueries)];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
@@ -104,7 +105,9 @@ __device__ void ar(const ArArgs a) {
                 const float z = __fmul_rn(entry(j, c), rr[j]);
                 h = __fmaf_rn(wts[q][j], z, h);
             }
-            out[c] = h;
+#pragma unroll
+            for (int copy = 0; copy < Copies; ++copy)
+                out[static_cast<size_t>(copy) * a.rows * a.C + c] = h;
         }
     }
 }
@@ -114,6 +117,12 @@ __device__ void ar(const ArArgs a) {
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const ink2l::ArArgs a) {
     ink2l::ar(a);
 }
+
+#if __CUDA_ARCH__ == 1210
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const ink2l::ArArgs a) {
+    ink2l::ar<3>(a);
+}
+#endif
 
 namespace ink2l {
 
@@ -389,6 +398,26 @@ extern "C" __global__ void __launch_bounds__(64)
                          const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
 }
+
+#if __CUDA_ARCH__ == 1210
+#include "loop_gate_tiles.cuh"
+
+extern "C" __global__ void __launch_bounds__(256)
+    tf_ink2_loop_gate_down_tiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
+    ink2l::gateDownTiles(prepared, down, zeta, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_loop_messages_roles(
+    const uint16_t* bank0, const uint16_t* bank1, const float* qm, const float* qkv, float* out, int rows, float eps) {
+    ink2l::messageRoles(bank0, bank1, qm, qkv, out, rows, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_loop_gate_up_tiles(const float* h, const float* m, const uint16_t* zeta,
+                               const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
+    ink2l::gateUpTiles(h, m, zeta, forget, gain, out, rows);
+}
+#endif
 
 // Mini QKV launch uses three independently normalized inputs; other kernels and cache/partial layouts are unchanged.
 extern "C" __global__ void __launch_bounds__(256)

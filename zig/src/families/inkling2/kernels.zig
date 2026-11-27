@@ -99,6 +99,7 @@ pub const Kernels = struct {
     prep: cuda.Function,
     prep_fp8: cuda.Function,
     rel_table: cuda.Function,
+    rel_table_tiles: ?cuda.Function = null,
     attn: cuda.Function,
     attn_fp8: cuda.Function,
     attn_fp8_prefetch: ?cuda.Function = null,
@@ -125,6 +126,7 @@ pub const Kernels = struct {
             try pmod.function("tf_ink2_attn_slide_fp8"),
         } else null;
         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
+        const tiled = try d.currentCapability() == 121;
         var k: Kernels = .{
             .mod = mod,
             .pmod = pmod,
@@ -134,6 +136,7 @@ pub const Kernels = struct {
             .prep = try mod.function("tf_ink2_prep"),
             .prep_fp8 = try mod.function("tf_ink2_prep_fp8"),
             .rel_table = try mod.function("tf_ink2_rel_table"),
+            .rel_table_tiles = if (tiled) try mod.function("tf_ink2_rel_table_tiles") else null,
             .attn = try mod.function("tf_ink2_attn"),
             .attn_fp8 = try mod.function("tf_ink2_attn_fp8"),
             .attn_fold = try mod.function("tf_ink2_attn_fold"),
@@ -213,7 +216,12 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: 
 pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ rel, proj, tab }) |v| a.add(v);
-    try go(k.rel_table, s, .{ .x = r.rows * r.heads }, 256, &a);
+    const head_rows = r.rows * r.heads;
+    if (r.rows > 128) if (k.rel_table_tiles) |f| {
+        a.add(int(head_rows));
+        return go(f, s, .{ .x = (head_rows + 7) / 8, .y = 4 }, 256, &a);
+    };
+    try go(k.rel_table, s, .{ .x = head_rows }, 256, &a);
 }
 
 /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
