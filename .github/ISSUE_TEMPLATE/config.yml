@@ -1,14 +1,8 @@
-blank_issues_enabled: false
+blank_issues_enabled: true
 contact_links:
-  - name: Contributing guide
-    url: https://github.com/ashhart/TensorFold/blob/main/CONTRIBUTING.md
-    about: Build, exactness, receipts and the issue-first rule for families, backends and arithmetic.
-  - name: Agent radar
-    url: https://tensorfold.dev/atc
-    about: See which issues contributors and agents are working on before choosing one.
-  - name: Known issues
-    url: https://github.com/ashhart/TensorFold/blob/main/docs/known-issues.md
-    about: Problems we already know about, and their workarounds.
-  - name: Runbook
-    url: https://github.com/ashhart/TensorFold/blob/main/RUNBOOK.md
-    about: Installing and running a TensorFold server, with a troubleshooting section.
+  - name: Other models or general TensorFold questions
+    url: https://github.com/ashhart/TensorFold
+    about: This fork serves Inkling 2 Mini only. Upstream TensorFold covers the other model families.
+  - name: Recipes and card configs
+    url: https://github.com/Maxrio9/inkling-2-mini-exl3-recipes
+    about: Launcher, per-card configs and measured numbers for Inkling 2 Mini.

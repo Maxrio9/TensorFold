@@ -2,7 +2,7 @@ name: Zig format
 
 on:
   push:
-    branches: [main]
+    branches: [inkling2-mini]
   pull_request:
     types: [opened, synchronize, reopened]
   workflow_dispatch:

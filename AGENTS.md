@@ -8,15 +8,13 @@ Inkling 2 Mini EXL3 engine line (branches `inkling2-*`, releases `inkling2-mini-
 
 - Do not install or run ATC (Agent Traffic Control) or any `atc` command, and do not claim issues or post presence
   check-ins. No issue number or claim is needed before editing.
-- The upstream ATC files that remain in the tree (`.github/atc*.json`, `docs/atc/`, the ATC parts of `CONTRIBUTING.md`
-  and `docs/pr/SKILL.md`) are inherited from upstream and do not apply to this fork.
 - To contribute something back to ashhart/TensorFold, do it from a separate checkout of that repository and follow the
   AGENTS.md there, only when the human asks for it.
 
 ## Ask the human before publishing
 
 Do not push branches, open issues or pull requests, publish releases, or post comments anywhere unless the human asked for
-that specific action. Commit only when asked.
+that specific action. Commit only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Conventions that still apply
 
