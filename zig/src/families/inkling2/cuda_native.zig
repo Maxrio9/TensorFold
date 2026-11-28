@@ -44,6 +44,8 @@ pub const Options = struct {
     context: usize,
     drafts: bool,
     loopcd_hidden: f32 = 0,
+    last_loop_kv: bool = false,
+    host_embed: bool = false,
     kv8: bool = true,
     segments: usize = 1,
     slide: bool = false,
@@ -151,7 +153,7 @@ pub fn textWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !?u6
     if (!c.exl3) return null;
     var ck = try core.Checkpoint.openModelExcluding(gpa, io, dir, pack.sidecars);
     defer ck.close();
-    return try weights.checkpointBytes(&ck, true);
+    return try weights.checkpointBytes(&ck, true, false);
 }
 
 pub fn visionBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, _: u32, _: u32) !u64 {
@@ -260,8 +262,11 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var bits = if (c.exl3) try pack.readBits(gpa, io, dir) else null;
     defer if (bits) |*b| b.deinit();
     var moved = false;
+    const last_loop = loop.lastLoopKv(o.last_loop_kv);
+    const host_embed = loop.hostEmbed(o.host_embed);
+    const unified = host_embed and (try ctx.attribute(.integrated)) != 0;
     const before_weights = cuda.usage(false).device;
-    var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null);
+    var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null, host_embed, unified);
     errdefer if (!moved) w.deinit();
     if (ck.unused() != 0) return error.UnusedCheckpointTensor;
     var stream = try cuda.Stream.init(ctx.d, true);
@@ -278,12 +283,17 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var dw = if (drafter) |src| try src.load(gpa, io, ctx.d, &c, &ck, stream, w.unembed, if (lazy) |head| head.weight else null) else null;
     errdefer if (dw) |*d| d.deinit();
     ck.release();
-    const target_weights = w.bytes;
+    const mapped_bytes = if (w.host_embed) |embed| embed.bytes.len else 0;
+    const shared_host_bytes = if (unified) mapped_bytes else 0;
+    if (host_embed) std.log.info("Mini CUDA host_embed enabled: {d} pinned bytes ({s} memory pool)", .{
+        mapped_bytes, if (unified) "unified" else "system",
+    });
+    const target_weights = w.bytes + shared_host_bytes;
     const draft_weights_bytes = if (dw) |*d| d.bytes() else 0;
     const before_state = cuda.usage(false).device;
     const state_room = if (o.room) |room| room.read(room.ctx) orelse return error.Inkling2CacheRoom else null;
     if (o.paging) |pg| if (state_room) |room| {
-        const loaded_bytes = before_state - before_weights;
+        const loaded_bytes = before_state - before_weights + shared_host_bytes;
         if (pg.ready_bytes -| loaded_bytes > room) {
             const replan = o.replan orelse return error.Inkling2CacheRoom;
             if (!try replan.run(replan.ctx, &o, room +| loaded_bytes)) return error.Inkling2CacheRoom;
@@ -294,7 +304,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var k = try engine.Kernels.load(ctx, c.exl3);
     errdefer if (!moved) k.deinit();
     try k.reserveDense(stream, w.layers);
-    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0);
+    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop);
     errdefer if (!moved) m.deinit();
     try m.enableLoopcd(o.loopcd_hidden);
     std.log.info("inkling2_loop: LoopCD-Hidden weight {d}", .{o.loopcd_hidden});
@@ -326,14 +336,15 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     if (out.vision) |*v| out.backend.vision = v;
     try out.backend.reserve(if (o.paging) |pg| pg.pool.lanes else startup_streams);
     if (o.paging) |pg| {
-        const tracked = cuda.usage(false).device - before_weights;
+        const tracked = cuda.usage(false).device - before_weights + shared_host_bytes;
         if (tracked != pg.ready_bytes) {
             std.log.err("Mini CUDA allocation check failed: planned {d}, allocated {d} bytes", .{ pg.ready_bytes, tracked });
             return error.Inkling2AllocationMismatch;
         }
     }
     try out.backend.warm(io);
-    const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format);
+    const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format, last_loop);
+    if (last_loop) std.log.info("Mini CUDA last_loop_kv enabled", .{});
     std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream", .{
         target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(),
     });

@@ -52,6 +52,13 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
         problem.* = "--loopcd-hidden requires Inkling 2 Mini CUDA";
         return false;
     }
+    if (comptime @hasField(F.Options, "last_loop_kv")) {
+        opts.last_loop_kv = o.last_loop_kv;
+        opts.host_embed = o.host_embed;
+    } else if (o.last_loop_kv or o.host_embed) {
+        problem.* = if (o.last_loop_kv) "--last-loop-kv requires Inkling 2 Mini CUDA" else "--host-embed requires Inkling 2 Mini CUDA";
+        return false;
+    }
     if (comptime @hasField(F.Options, "drafter")) opts.drafter = o.drafter;
     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;

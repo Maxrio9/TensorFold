@@ -25,6 +25,8 @@ pub const Options = struct {
     bf16: bool = false,
     unified: bool = false,
     no_drafts: bool = false,
+    last_loop_kv: bool = false,
+    host_embed: bool = false,
     drafter: ?[]const u8 = null,
     vision: bool = false,
     image_tokens: u32 = 4096,
@@ -53,6 +55,10 @@ pub fn parse(args: []const []const u8) ?Options {
             o.unified = true;
         } else if (eql(u8, flag, "--no-drafts")) {
             o.no_drafts = true;
+        } else if (eql(u8, flag, "--last-loop-kv")) {
+            o.last_loop_kv = true;
+        } else if (eql(u8, flag, "--host-embed")) {
+            o.host_embed = true;
         } else if (eql(u8, flag, "--vision")) {
             o.vision = true;
         } else if (eql(u8, flag, "--json")) {
@@ -183,6 +189,8 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
         .prompt_cache_gib = o.prompt_cache_gib,
         .format = if (o.bf16) .bf16 else .fp8,
         .drafts = !o.no_drafts,
+        .last_loop_kv = o.last_loop_kv,
+        .host_embed = o.host_embed,
         .drafter = o.drafter,
         .vision = if (o.vision) .{
             .image_tokens = o.image_tokens,

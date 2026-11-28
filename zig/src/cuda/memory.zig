@@ -16,12 +16,17 @@ var driver_allocs: std.atomic.Value(u64) = .init(0); // live DeviceBuffers from 
 var counts_mutex: std.atomic.Mutex = .unlocked;
 var allocation_limit: ?u64 = null;
 var reserved_bytes: u64 = 0;
+var host_only_bytes: u64 = 0;
 
-/// Caps DeviceBuffer plus pinned HostBuffer bytes (driver-private ones excluded); returns the previous limit.
+fn budgetBytes() u64 {
+    return device_bytes.load(.monotonic) +| (host_bytes.load(.monotonic) - host_only_bytes) +| reserved_bytes;
+}
+
+/// Caps device and budgeted pinned allocations; returns the previous limit.
 pub fn setAllocationLimit(limit: ?u64) Error!?u64 {
     lockCounts();
     defer counts_mutex.unlock();
-    const used = device_bytes.load(.monotonic) +| host_bytes.load(.monotonic) +| reserved_bytes;
+    const used = budgetBytes();
     if (limit) |cap| if (used > cap) return error.OutOfDeviceMemory;
     const previous = allocation_limit;
     allocation_limit = limit;
@@ -31,7 +36,7 @@ pub fn setAllocationLimit(limit: ?u64) Error!?u64 {
 fn reserveAllocation(n: usize) Error!void {
     lockCounts();
     defer counts_mutex.unlock();
-    const used = device_bytes.load(.monotonic) +| host_bytes.load(.monotonic) +| reserved_bytes;
+    const used = budgetBytes();
     if (allocation_limit) |cap| if (n > cap -| used) return error.OutOfDeviceMemory;
     reserved_bytes = std.math.add(u64, reserved_bytes, n) catch return error.OutOfDeviceMemory;
 }
@@ -268,14 +273,20 @@ pub const DeviceBuffer = struct {
 pub const HostBuffer = struct {
     d: *const Driver,
     bytes: []align(16) u8,
+    host_only: bool = false,
 
     pub fn alloc(d: *const Driver, len: usize) Error!HostBuffer {
-        return allocFlags(d, len, abi.host_alloc_portable);
+        return allocFlags(d, len, abi.host_alloc_portable, false);
     }
 
     /// Pinned memory kernels write directly (mapped into the device's address space): no copy reads it back.
     pub fn allocMapped(d: *const Driver, len: usize) Error!HostBuffer {
-        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap);
+        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap, false);
+    }
+
+    /// For a discrete GPU, track pinned system RAM separately from the device allocation cap.
+    pub fn allocMappedHostOnly(d: *const Driver, len: usize) Error!HostBuffer {
+        return allocFlags(d, len, abi.host_alloc_portable | abi.host_alloc_devicemap, true);
     }
 
     /// The device address of a mapped buffer.
@@ -285,20 +296,28 @@ pub const HostBuffer = struct {
         return p;
     }
 
-    fn allocFlags(d: *const Driver, len: usize, flags: c_uint) Error!HostBuffer {
+    fn allocFlags(d: *const Driver, len: usize, flags: c_uint, host_only: bool) Error!HostBuffer {
         if (len == 0) return error.Invalid;
-        try reserveAllocation(len);
-        errdefer finishAllocation(null, len);
+        if (!host_only) try reserveAllocation(len);
+        errdefer if (!host_only) finishAllocation(null, len);
         var p: ?*anyopaque = null;
         try d.check(d.api.cuMemHostAlloc(&p, len, flags), "cuMemHostAlloc");
-        finishAllocation(&host_bytes, len);
+        if (host_only) {
+            lockCounts();
+            host_only_bytes += len;
+            recordAllocation(&host_bytes, len);
+            counts_mutex.unlock();
+        } else finishAllocation(&host_bytes, len);
         const base: [*]align(16) u8 = @ptrCast(@alignCast(p.?));
-        return .{ .d = d, .bytes = base[0..len] };
+        return .{ .d = d, .bytes = base[0..len], .host_only = host_only };
     }
 
     pub fn free(self: *HostBuffer) void {
         _ = self.d.api.cuMemFreeHost(self.bytes.ptr);
-        freed(&host_bytes, self.bytes.len);
+        lockCounts();
+        if (self.host_only) host_only_bytes -= self.bytes.len;
+        _ = host_bytes.fetchSub(self.bytes.len, .monotonic);
+        counts_mutex.unlock();
         self.* = undefined;
     }
 
@@ -318,76 +337,6 @@ test "usage counts held bytes and the device peak" {
     try std.testing.expectEqual(before.device + 1000, after.peak);
     try std.testing.expectEqual(before.device, usage(true).peak);
     freed(&host_bytes, 24);
-}
-
-test "freeing a borrowed span leaves the driver and the counts alone" {
-    const before = usage(false);
-    var b: DeviceBuffer = .{ .d = undefined, .ptr = 0x1000, .len = 4096, .borrowed = true };
-    b.free();
-    try std.testing.expectEqual(before.device, usage(false).device);
-}
-
-test "a buffer the hook owns is freed by the hook, never by the driver" {
-    const Owner = struct {
-        var frees: u32 = 0;
-        fn alloc(_: *anyopaque, _: usize) ?abi.DevicePtr {
-            return 0x2000;
-        }
-        fn free(_: *anyopaque, p: abi.DevicePtr) bool {
-            frees += 1;
-            return p == 0x2000;
-        }
-    };
-    var ctx: u8 = 0;
-    setHook(.{ .ctx = &ctx, .alloc = Owner.alloc, .free = Owner.free });
-    defer setHook(null);
-    var b = try DeviceBuffer.alloc(undefined, 4096);
-    b.free();
-    var c: DeviceBuffer = .{ .d = undefined, .ptr = 0x3000, .len = 64, .borrowed = true };
-    c.free();
-    try std.testing.expectEqual(@as(u32, 1), Owner.frees);
-}
-
-test "the driver allocation count follows cuMemAlloc and cuMemFree, not a hook's or a borrowed span's" {
-    const Fake = struct {
-        var next: abi.DevicePtr = 0x10_0000;
-        fn alloc(p: *abi.DevicePtr, len: usize) callconv(.c) abi.Result {
-            p.* = next;
-            next += len;
-            return abi.success;
-        }
-        fn free(_: abi.DevicePtr) callconv(.c) abi.Result {
-            return abi.success;
-        }
-        fn hookAlloc(_: *anyopaque, len: usize) ?abi.DevicePtr {
-            return if (len == 4096) 0x9000 else null; // the hook serves one size, the rest go to the driver
-        }
-        fn hookFree(_: *anyopaque, p: abi.DevicePtr) bool {
-            return p == 0x9000;
-        }
-    };
-    var d: Driver = .{ .lib = undefined, .api = undefined };
-    d.api.cuMemAlloc_v2 = Fake.alloc;
-    d.api.cuMemFree_v2 = Fake.free;
-    const before = usage(false).allocs;
-    var a = try DeviceBuffer.alloc(&d, 1000);
-    var b = try DeviceBuffer.alloc(&d, 2000);
-    try std.testing.expectEqual(before + 2, usage(false).allocs);
-    var ctx: u8 = 0;
-    setHook(.{ .ctx = &ctx, .alloc = Fake.hookAlloc, .free = Fake.hookFree });
-    var h = try DeviceBuffer.alloc(&d, 4096);
-    var c = try DeviceBuffer.alloc(&d, 64);
-    try std.testing.expectEqual(@as(abi.DevicePtr, 0x9000), h.ptr);
-    try std.testing.expectEqual(before + 3, usage(false).allocs);
-    h.free();
-    c.free();
-    setHook(null);
-    var s: DeviceBuffer = .{ .d = &d, .ptr = a.ptr + 256, .len = 256, .borrowed = true };
-    s.free();
-    try std.testing.expectEqual(before + 2, usage(false).allocs);
-    a.free();
-    b.free();
-    try std.testing.expectEqual(before, usage(false).allocs);
 }
 
 test "peak reset preserves an allocation between its read and store" {
@@ -597,4 +546,8 @@ test "Failure boundaries: a buffer keeps its allocation hook when the installed 
     b.free();
     try std.testing.expectEqual(@as(usize, 1), first.freed);
     try std.testing.expectEqual(@as(usize, 0), second.freed);
+}
+
+test {
+    _ = @import("memory_buffers_test.zig");
 }

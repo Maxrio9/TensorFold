@@ -64,10 +64,14 @@ pub const Checkpoint = struct {
     dense_scratch: u64,
     vision_weights: u64 = 0,
     vision: ?native.VisionOptions = null,
+    last_loop_kv: bool = false,
 
-    pub fn scheduleGlobalVisits(ck: *const Checkpoint) u32 {
+    pub fn scheduleGlobalVisits(ck: *const Checkpoint, last_loop: bool) u32 {
+        var seen: [config.max_layers]bool = @splat(false);
         var n: u32 = 0;
         for (ck.schedule.visits[0..ck.schedule.n_visits]) |visit| {
+            if (last_loop and seen[visit.layer]) continue;
+            seen[visit.layer] = true;
             if (ck.schedule.at(visit.layer).kind == .global) n += 1;
         }
         return n;
@@ -81,7 +85,7 @@ pub const Checkpoint = struct {
         var ck = try native.openCheckpoint(a, io, dir, c.exl3);
         defer ck.close();
         const schedule = try native.checkpointPlan(a, &ck, &c);
-        const bytes = try weights.checkpointBytes(&ck, c.exl3);
+        const bytes = try weights.checkpointBytes(&ck, c.exl3, false);
         var dense: DensePlan = .{};
         if (c.exl3) {
             var doc = try pack.readBits(a, io, dir);
@@ -115,7 +119,16 @@ pub const Checkpoint = struct {
             .dense_scratch = dense.bytes(),
             .vision_weights = if (vision != null) try native.visionBytes(a, io, dir, 0, 1) else 0,
             .vision = vision,
+            .last_loop_kv = loop.lastLoopKv(false),
         };
+    }
+
+    /// Return the bytes removed from the device pool, including arena alignment.
+    pub fn placeHostEmbed(ck: *Checkpoint, host_embed: bool, unified: bool) u64 {
+        if (!host_embed or unified) return 0;
+        const bytes = weights.embedBytes(ck.text);
+        ck.target_arena -= bytes;
+        return bytes;
     }
 
     pub fn loopcdBytes(ck: *const Checkpoint) u64 {
@@ -128,15 +141,12 @@ pub const Checkpoint = struct {
 
     pub fn allocationsMode(ck: *const Checkpoint, context: u32, format: Format, paged: bool) !Components {
         const rows_per_pass = loop.promptRows(ck.exl3);
-        const layout = if (paged)
-            try loop.CacheLayout.initPaged(&ck.text, &ck.schedule, context, format, rows_per_pass)
-        else
-            try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, rows_per_pass);
+        const layout = try loop.CacheLayout.makeWithMode(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv);
         const slot = engine.slotAllocs(&layout, ck.schedule.n_visits);
         const lane = backend.laneAllocs(ck.text.unpadded_vocab);
         const shared = backend.sharedAllocs(ck.text.unpadded_vocab);
         const conv = layout.bytes - layout.at(0).conv_offset;
-        const global = loop.CacheLayout.globalBytesPerToken(&ck.schedule, format);
+        const global = loop.CacheLayout.globalBytesPerToken(&ck.schedule, format, ck.last_loop_kv);
         const global_kv = if (paged) 0 else global * std.mem.alignForward(u64, context, 64);
         const drafted = ck.draft_arena > 0;
         const shared_taps = if (drafted) draft.sharedTapBytes(rows_per_pass) else 0;

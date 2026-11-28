@@ -266,8 +266,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     const witness = if (cuda_witness.wanted(F, o)) try cuda_witness.Witness.openOrFailed(gpa, io, o.dir, kernels) else null; // before the load
     defer cuda_witness.release(witness);
     const before = try pool(a, io, &g.ctx, problem) orelse return null;
-    // a family split over hosts holds only its rank's share (GLM-5.3-Flash's TP)
-    const weights = try family_memory.weights(F, a, io, o, problem) orelse return null;
+    const weights = try family_memory.weights(F, a, io, o, problem) orelse return null; // TP counts this rank's share
     const held0 = cuda.usage(false).device;
     const Probe = struct {
         a: Allocator,
@@ -289,7 +288,8 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     var mini_plan: mini_capacity.Startup = .{ .a = a, .io = io, .request = o, .before = before, .capability = capability, .problem = problem };
     if (comptime F == @import("inkling2").native) if (!try mini_plan.admit(&opts)) return null;
     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
-    if (try family_memory.weightRefusal(a, weights, before, held0)) |why| {
+    const offloaded = if (comptime F == @import("inkling2").native) opts.host_embed and !before.unified else false;
+    if (if (offloaded) null else try family_memory.weightRefusal(a, weights, before, held0)) |why| {
         problem.* = why;
         return null;
     }

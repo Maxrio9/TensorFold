@@ -175,15 +175,12 @@ pub const Model = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat) !Model {
-        return initWithPages(gpa, d, s, w, context, format, 0);
+        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false));
     }
 
-    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize) !Model {
+    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool) !Model {
         const rows = loop.promptRows(w.c.exl3);
-        const layout = if (count > 0)
-            try loop.CacheLayout.initPaged(&w.c.text, &w.p, @intCast(context), format, rows)
-        else
-            try loop.CacheLayout.init(&w.c.text, &w.p, @intCast(context), format, rows);
+        const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
         var m: Model = .{
             .gpa = gpa,
             .d = d,
@@ -192,7 +189,7 @@ pub const Model = struct {
             .layout = layout,
         };
         errdefer m.deinitBuffers();
-        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format));
+        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format, last_loop));
         errdefer if (m.pages) |*p| p.deinit();
         try m.initScratch();
         try m.addSlots(s, 1);

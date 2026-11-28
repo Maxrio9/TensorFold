@@ -18,6 +18,14 @@ pub fn promptRows(exl3: bool) usize {
     return @import("sys").environment.read(usize, "TF_INKLING2_PREFILL_ROWS", modelopt_prompt_rows) catch modelopt_prompt_rows;
 }
 
+pub fn lastLoopKv(flag: bool) bool {
+    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_LAST_LOOP_KV", false) catch false);
+}
+
+pub fn hostEmbed(flag: bool) bool {
+    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", false) catch false);
+}
+
 pub const CacheFormat = enum {
     bf16,
     fp8,
@@ -39,7 +47,7 @@ pub const SnapshotSlot = struct {
     global_row: u64 = 0,
 };
 
-/// A stream or a saved prompt owns the same complete layout: no visit shares KV or convolution state with another.
+/// Each visit has its own convolution state. Last-loop mode shares KV across visits to the same layer.
 pub const CacheLayout = struct {
     slots: [config.max_visits]SnapshotSlot,
     n: u32,
@@ -48,14 +56,14 @@ pub const CacheLayout = struct {
     rows_per_pass: usize,
 
     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
-        return make(c, p, context, format, rows_per_pass, false);
+        return makeWithMode(c, p, context, format, rows_per_pass, false, false);
     }
 
     pub fn initPaged(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
-        return make(c, p, context, format, rows_per_pass, true);
+        return makeWithMode(c, p, context, format, rows_per_pass, true, false);
     }
 
-    fn make(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool) !CacheLayout {
+    pub fn makeWithMode(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool, last_loop: bool) !CacheLayout {
         if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or
             rows_per_pass == 0 or rows_per_pass > exl3_prompt_rows) return error.BadLoopCache;
         var out: CacheLayout = undefined;
@@ -64,26 +72,48 @@ pub const CacheLayout = struct {
         out.rows_per_pass = rows_per_pass;
         out.bytes = 0;
         var global_offset: u64 = 0;
+        const KvAlloc = struct { kv_offset: u64, kv_bytes: u64, global_offset: u64, global_row: u64 };
+        var seen: [config.max_layers]?KvAlloc = @splat(null);
         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
         for (p.visits[0..p.n_visits], 0..) |visit, i| {
             const layer = p.layers[visit.layer];
             const rows: u32 = @intCast(@min(rows_per_pass, context));
             const global = paged and layer.kind == .global;
+            // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
+            const conv = try std.math.mul(u64, conv_values, 4);
+            if (last_loop) {
+                if (seen[visit.layer]) |prev| {
+                    out.slots[i] = .{
+                        .kv_offset = prev.kv_offset,
+                        .kv_bytes = prev.kv_bytes,
+                        .conv_offset = 0,
+                        .conv_bytes = conv,
+                        .global_offset = prev.global_offset,
+                        .global_row = prev.global_row,
+                    };
+                    continue;
+                }
+            }
             const tokens = if (layer.kind == .global)
                 (if (global) 0 else std.mem.alignForward(u32, context, 64))
             else
                 std.mem.alignForward(u32, c.window + rows - 1, 64);
             const row = 2 * layer.heads.kv * format.rowBytes(layer.heads.dim);
             const kv = try std.math.mul(u64, tokens, row);
-            // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
-            const conv = try std.math.mul(u64, conv_values, 4);
-            out.slots[i] = .{
+            const alloc: KvAlloc = .{
                 .kv_offset = out.bytes,
                 .kv_bytes = kv,
-                .conv_offset = 0,
-                .conv_bytes = conv,
                 .global_offset = global_offset,
                 .global_row = if (global) row else 0,
+            };
+            if (last_loop) seen[visit.layer] = alloc;
+            out.slots[i] = .{
+                .kv_offset = alloc.kv_offset,
+                .kv_bytes = alloc.kv_bytes,
+                .conv_offset = 0,
+                .conv_bytes = conv,
+                .global_offset = alloc.global_offset,
+                .global_row = alloc.global_row,
             };
             if (global) global_offset += row;
             out.bytes = try std.math.add(u64, out.bytes, kv);
@@ -97,9 +127,12 @@ pub const CacheLayout = struct {
         return out;
     }
 
-    pub fn globalBytesPerToken(p: *const plan_.Plan, format: CacheFormat) u64 {
+    pub fn globalBytesPerToken(p: *const plan_.Plan, format: CacheFormat, last_loop: bool) u64 {
+        var seen: [config.max_layers]bool = @splat(false);
         var bytes: u64 = 0;
         for (p.visits[0..p.n_visits]) |visit| {
+            if (last_loop and seen[visit.layer]) continue;
+            seen[visit.layer] = true;
             const layer = p.layers[visit.layer];
             if (layer.kind == .global) bytes += 2 * layer.heads.kv * format.rowBytes(layer.heads.dim);
         }
@@ -239,4 +272,23 @@ test "FP8 holds one E4M3 code per value and one FP32 scale per head row of every
     }
     try std.testing.expectEqual(end, fp8.at(0).conv_offset);
     try std.testing.expectEqual(@as(u64, 64 * 16896), (try CacheLayout.init(&c.text, &p, 8769, .fp8, modelopt_prompt_rows)).bytes - fp8.bytes);
+}
+
+test "last_loop halves global KV per token while keeping 48 pass-local conv states" {
+    const config_test = @import("config_test.zig");
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    var why: config.Why = .{};
+    const c = try config.parse(arena.allocator(), config_test.mini, &why);
+    const p = try plan_.build(&c.text, &(@as([24]plan_.Precision, @splat(.nvfp4))));
+    try std.testing.expectEqual(@as(u64, 16_896), CacheLayout.globalBytesPerToken(&p, .fp8, false));
+    try std.testing.expectEqual(@as(u64, 8_448), CacheLayout.globalBytesPerToken(&p, .fp8, true));
+    try std.testing.expectEqual(@as(u64, 32_768), CacheLayout.globalBytesPerToken(&p, .bf16, false));
+    try std.testing.expectEqual(@as(u64, 16_384), CacheLayout.globalBytesPerToken(&p, .bf16, true));
+    const per = try CacheLayout.makeWithMode(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, false);
+    const last = try CacheLayout.makeWithMode(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, true);
+    // Visits 11 and 23 share layer 11 KV and keep separate convolution states.
+    try std.testing.expectEqual(last.at(11).global_offset, last.at(23).global_offset);
+    try std.testing.expect(per.at(11).global_offset != per.at(23).global_offset);
+    try std.testing.expect(last.at(11).conv_offset != last.at(23).conv_offset);
 }

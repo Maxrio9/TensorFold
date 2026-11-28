@@ -24,6 +24,8 @@ pub const Query = struct {
     prompt_cache_gib: ?f64 = null,
     cache_entries: usize = kv.most_snaps,
     loopcd_hidden: f32 = 0,
+    last_loop_kv: bool = false,
+    host_embed: bool = false,
 };
 
 pub const Result = struct {
@@ -96,9 +98,10 @@ fn admit(a: Allocator, ck: *const mini.capacity.Checkpoint, before: budget.Pool,
     const room = after.room(model);
     r.rooms.after_model = room;
     r.rooms.extra_streams = room;
-    const full: kv.groups.Group = .{ .kind = .full, .row = c.global_kv_per_token / ck.scheduleGlobalVisits(), .layers = ck.scheduleGlobalVisits() };
+    const global_layers = ck.scheduleGlobalVisits(ck.last_loop_kv);
+    const full: kv.groups.Group = .{ .kind = .full, .row = c.global_kv_per_token / global_layers, .layers = global_layers };
     var layout = kv.Layout.ofRows(full, mini.native.page_tokens, stream, 0);
-    const local_layers = ck.schedule.n_visits - full.layers;
+    const local_layers = (if (ck.last_loop_kv) ck.text.layers else ck.schedule.n_visits) - full.layers;
     const local: kv.groups.Group = .{ .kind = .window, .row = 2 * ck.text.local.kv * q.format.rowBytes(ck.text.local.dim), .layers = local_layers };
     layout.window = local;
     const request: kv.Budget = .{
@@ -188,7 +191,7 @@ pub fn modelContext(a: Allocator, io: std.Io, dir: []const u8, problem: *[]const
 
 pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Query, problem: *[]const u8) !?Report {
     var why: @import("inkling2").capacity.ConfigWhy = .{};
-    const ck = mini.capacity.Checkpoint.read(a, io, dir, q.drafts, q.drafter, q.vision, q.capability, &why) catch |err| {
+    var ck = mini.capacity.Checkpoint.read(a, io, dir, q.drafts, q.drafter, q.vision, q.capability, &why) catch |err| {
         if (err == error.OutOfMemory) return err;
         problem.* = if (why.text().len > 0) try a.dupe(u8, why.text()) else mini.native.explain(null, err) orelse @errorName(err);
         return null;
@@ -198,9 +201,11 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
         problem.* = try std.fmt.allocPrint(a, "cannot estimate checkpoint weight files ({s}); refusing CUDA admission", .{@errorName(err)});
         return null;
     };
+    ck.last_loop_kv = q.last_loop_kv or ck.last_loop_kv;
+    const host_savings = ck.placeHostEmbed(mini.loop.hostEmbed(q.host_embed), before.unified);
     var selected = q;
     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
-    return try search(a, &ck, before, weight_check, selected);
+    return try search(a, &ck, before, weight_check - host_savings, selected);
 }
 
 /// Set the exact same plan used by `plan --device-mib` on the native model opener.
@@ -209,6 +214,7 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
         problem.* = mini.native.explain(null, error.Inkling2TooManyStreams).?;
         return false;
     }
+    opts.host_embed = mini.loop.hostEmbed(opts.host_embed);
     const q: Query = .{
         .parallel = @min(o.lanes, max_streams),
         .parallel_fixed = o.lanes_fixed,
@@ -220,6 +226,8 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
         .vision = opts.vision,
         .prompt_cache_gib = o.prompt_cache_gib,
         .loopcd_hidden = opts.loopcd_hidden,
+        .last_loop_kv = opts.last_loop_kv,
+        .host_embed = opts.host_embed,
         .cache_entries = if (o.keep) |n| @intCast(@max(n, 0)) else kv.most_snaps,
     };
     const r = try plan(a, io, o.dir, before, q, problem) orelse return false;
@@ -247,7 +255,7 @@ pub const Startup = struct {
     fn replan(ctx: *anyopaque, opts: *mini.native.Options, available: u64) anyerror!bool {
         const s: *Startup = @ptrCast(@alignCast(ctx));
         var limited = s.before;
-        // The live check counted only CUDA allocations after the driver opened its context.
+        // The live check includes allocations from the device's physical pool.
         limited.free = @min(limited.free, limited.reserve +| available);
         return runtime(s.a, s.io, s.request, limited, s.capability, opts, s.problem);
     }
@@ -401,4 +409,21 @@ test "CUDA startup: Mini capacity includes guidance scratch once, only when enab
     const on = (try search(a, &ck, pool, ck.checkpoint_bytes, q)).result;
     try std.testing.expectEqual(ck.loopcdBytes(), on.components.?.model_working - off.components.?.model_working);
     try std.testing.expectEqual(ck.loopcdBytes(), on.tracked.?.ready - off.tracked.?.ready);
+}
+
+test "Mini capacity: host embedding saves device bytes only on discrete GPUs" {
+    const a = std.testing.allocator;
+    const ck = try mini.capacity.testCheckpoint(a);
+    const q: Query = .{ .parallel = 1, .context = 4096, .cache_entries = 0 };
+    const gib = 1 << 30;
+    for ([_]bool{ false, true }) |unified| {
+        const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = unified };
+        const off = (try search(a, &ck, pool, ck.checkpoint_bytes, q)).result;
+        var mapped = ck;
+        const savings = mapped.placeHostEmbed(true, unified);
+        const on = (try search(a, &mapped, pool, ck.checkpoint_bytes - savings, q)).result;
+        try std.testing.expectEqual(if (unified) @as(u64, 0) else 926_318_592, savings);
+        try std.testing.expectEqual(savings, off.components.?.target_weights - on.components.?.target_weights);
+        try std.testing.expectEqual(savings, off.tracked.?.weights_check - on.tracked.?.weights_check);
+    }
 }

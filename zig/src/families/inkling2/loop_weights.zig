@@ -6,6 +6,7 @@ const config = @import("config.zig");
 const plan_ = @import("plan.zig");
 const modelopt = @import("modelopt.zig");
 const pack = @import("pack_weights.zig");
+const embed_name = "model.llm.embed.weight";
 
 pub const Controller = struct {
     down: u64,
@@ -50,6 +51,7 @@ pub const Weights = struct {
     c: config.Config,
     p: plan_.Plan,
     embed: u64 = 0,
+    host_embed: ?cuda.HostBuffer = null,
     embed_norm: u64 = 0,
     norm: u64 = 0,
     unembed: u64 = 0,
@@ -63,6 +65,7 @@ pub const Weights = struct {
     bytes: usize = 0,
 
     pub fn deinit(w: *Weights) void {
+        if (w.host_embed) |*embed| embed.free();
         for (w.buffers.items) |*b| b.free();
         w.buffers.deinit(w.gpa);
         w.gpa.free(w.layers);
@@ -72,7 +75,7 @@ pub const Weights = struct {
     }
 };
 
-/// All text tensors occupy one aligned device arena; expert uploads use this same bump allocator.
+/// Device-resident text tensors share one aligned arena, including expert uploads.
 const Loader = struct {
     w: *Weights,
     arena: cuda.DeviceBuffer,
@@ -105,10 +108,11 @@ const Loader = struct {
     }
 };
 
-pub fn checkpointBytes(ck: *const core.Checkpoint, exl3: bool) !usize {
+pub fn checkpointBytes(ck: *const core.Checkpoint, exl3: bool, host_embed: bool) !usize {
     var total: usize = 0;
     for (ck.files.items) |file| for (file.names.keys(), file.names.values()) |name, entry| {
         if (!exl3 and !std.mem.startsWith(u8, name, "model.llm.")) continue;
+        if (host_embed and std.mem.eql(u8, name, embed_name)) continue;
         const padded = std.mem.alignForward(usize, entry.end - entry.begin, 256);
         total = try std.math.add(usize, total, padded);
     };
@@ -117,6 +121,10 @@ pub fn checkpointBytes(ck: *const core.Checkpoint, exl3: bool) !usize {
 
 pub fn arenaBytes(checkpoint_bytes: usize) usize {
     return @max(checkpoint_bytes, 256);
+}
+
+pub fn embedBytes(c: config.Text) usize {
+    return std.mem.alignForward(usize, @as(usize, c.vocab) * c.hidden * 2, 256);
 }
 
 fn controllers(l: *Loader, ck: *core.Checkpoint, c: *const config.Text, i: u32, rank: u32, out: *[4]Controller) !void {
@@ -137,7 +145,7 @@ fn controllers(l: *Loader, ck: *core.Checkpoint, c: *const config.Text, i: u32, 
 }
 
 /// Load every text tensor, including all four controller triplets and both cross-pass query matrices.
-pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, bits: ?std.json.ObjectMap) !Weights {
+pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint, c: *const config.Config, p: plan_.Plan, bits: ?std.json.ObjectMap, host_embed: bool, unified: bool) !Weights {
     if (c.text.loop == null) return error.Inkling2LoopRequired;
     var formats: [config.max_layers]modelopt.Format = undefined;
     for (p.layers[0..c.text.layers], 0..) |layer, k| {
@@ -146,7 +154,7 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint,
             .mxfp8 => .mxfp8,
         };
     }
-    const total = try checkpointBytes(ck, bits != null);
+    const total = try checkpointBytes(ck, bits != null, host_embed);
     var arena = try cuda.DeviceBuffer.alloc(d, arenaBytes(total));
     var w: Weights = .{ .gpa = gpa, .c = c.*, .p = p };
     errdefer w.deinit();
@@ -160,7 +168,16 @@ pub fn load(gpa: std.mem.Allocator, d: *const cuda.Driver, ck: *core.Checkpoint,
     var l: Loader = .{ .w = &w, .arena = arena };
     const sink: @import("exl3.zig").Sink = .{ .ctx = &l, .put = Loader.putExl3 };
     const h: usize = c.text.hidden;
-    w.embed = try l.tensor(ck, "model.llm.embed.weight", .{}, .bf16, &.{ c.text.vocab, h });
+    const embed = (try ck.expect(embed_name, .bf16, &.{ c.text.vocab, h })).bytes;
+    if (host_embed) {
+        w.host_embed = if (unified)
+            try cuda.HostBuffer.allocMapped(d, embedBytes(c.text))
+        else
+            try cuda.HostBuffer.allocMappedHostOnly(d, embedBytes(c.text));
+        const pinned = w.host_embed.?;
+        @memcpy(pinned.bytes[0..embed.len], embed);
+        w.embed = try pinned.device();
+    } else w.embed = try l.put(embed);
     w.embed_norm = try l.tensor(ck, "model.llm.embed_norm.weight", .{}, .bf16, &.{h});
     w.norm = try l.tensor(ck, "model.llm.norm.weight", .{}, .bf16, &.{h});
     w.unembed = try l.tensor(ck, "model.llm.unembed.weight", .{}, .bf16, &.{ c.text.vocab, h });

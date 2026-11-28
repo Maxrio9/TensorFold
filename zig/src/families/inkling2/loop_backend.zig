@@ -96,7 +96,7 @@ pub const Backend = struct {
         try g.warm(b.m, b.k, b.s, 1, false, 0);
         const d = if (b.drafter) |*d| d else return;
         if (d.* == .dflash2)
-            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", draft_runtime.max_batch);
+            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", engine.max_slots);
         d.enableGraphs(b.gpa);
         b.m.taps = d.taps();
         b.m.capture_taps = true;

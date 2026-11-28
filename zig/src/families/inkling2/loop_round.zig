@@ -118,8 +118,8 @@ pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: us
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
     if (m.lazy_head) |head| {
-        if (heads <= @import("loop_lazy_head.zig").max_rows and (lazy_k <= 1 or head.cap <= 0x1p100))
-            shape.lazy_k = lazy_k;
+        const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
+        if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
     }
     return shape;
 }
