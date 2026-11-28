@@ -1,5 +1,6 @@
 //! Inkling 2 Mini lane execution and snapshot adapter.
 const std = @import("std");
+const lazy_head = @import("loop_lazy_head.zig");
 const cuda = @import("cuda");
 const lanes = @import("lanes");
 const engine = @import("loop_engine.zig");
@@ -92,7 +93,7 @@ pub const Backend = struct {
             g.deinit();
             b.graphs = null;
         }
-        try g.warm(b.m, b.k, b.s, 1, false, false);
+        try g.warm(b.m, b.k, b.s, 1, false, 0);
         const d = if (b.drafter) |*d| d else return;
         if (d.* == .dflash2)
             b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", draft_runtime.max_batch);
@@ -101,10 +102,10 @@ pub const Backend = struct {
         b.m.capture_taps = true;
         defer b.m.capture_taps = false;
         const max = @min(b.costs.len, b.m.context);
-        const lazy = d.* == .dflash2 and b.m.lazy_head != null;
+        const lazy_k: u8 = @intFromBool(d.* == .dflash2 and b.m.lazy_head != null);
         const samples: usize = if (d.* == .dflash2) 3 else 1;
         for (1..max + 1) |width| {
-            const verify_ms = try g.price(b.m, b.k, b.s, io, width, lazy, samples);
+            const verify_ms = try g.price(b.m, b.k, b.s, io, width, lazy_k, samples);
             var propose_ms: f64 = 0;
             if (width > 1) {
                 const session = d.session(0);
@@ -132,21 +133,21 @@ pub const Backend = struct {
     }
 
     pub fn decode(b: *Backend, tokens: []const u32, position: usize, record: bool) !void {
-        try b.decodeOne(tokens, position, record, false);
+        try b.decodeOne(tokens, position, record, 0);
     }
 
-    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy: bool) !void {
+    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy_k: u8) !void {
         const chain: round.Chain = .{ .slot = b.m.slot, .position = position, .tokens = tokens, .record = record };
-        try b.decodeRoundMode(&.{chain}, tokens.len, b.m.capture_taps, lazy);
+        try b.decodeRoundMode(&.{chain}, tokens.len, b.m.capture_taps, lazy_k);
     }
 
     pub fn decodeRound(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool) !void {
-        try b.decodeRoundMode(chains, rows, taps, false);
+        try b.decodeRoundMode(chains, rows, taps, 0);
     }
 
-    fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy: bool) !void {
-        if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy);
-        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy));
+    fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy_k: u8) !void {
+        if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy_k);
+        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy_k));
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *Model, k: *Kernels, s: cuda.Stream) !Backend {
@@ -448,7 +449,7 @@ pub const Backend = struct {
         const l = try b.laneOf(s);
         const token = try b.feed(value);
         if (position != l.len + 1) return error.PositionMismatch;
-        try b.decodeOne(&.{token}, l.len, false, !l.sampled and s.logprobs == null and s.grammar == null);
+        try b.decodeOne(&.{token}, l.len, false, lazy_head.decodeTopK(s, l.sampled));
         l.len += 1;
         const h = b.next;
         try b.drawRows(l, b.m.s.logits, 1, position, b.handle());
@@ -461,7 +462,7 @@ pub const Backend = struct {
         var chains: [engine.max_slots]round.Chain = undefined;
         var rows: usize = 0;
         var taps = false;
-        var lazy = true;
+        var lazy_k: u8 = 1;
         for (windows, chains[0..windows.len]) |w, *chain| {
             if (w.parents != null) return error.ChainsOnly;
             const l = try b.laneOf(w.stream);
@@ -481,9 +482,10 @@ pub const Backend = struct {
             chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1 };
             rows += n;
             taps = taps or b.m.capture_taps;
-            lazy = lazy and !l.sampled and w.masks.len == 0 and w.stream.logprobs == null and w.stream.grammar == null;
+            const k = if (w.masks.len == 0) lazy_head.decodeTopK(w.stream, l.sampled) else 0;
+            lazy_k = if (k == 0 or lazy_k == 0) 0 else @max(lazy_k, k);
         }
-        try b.decodeRoundMode(chains[0..windows.len], rows, taps, lazy);
+        try b.decodeRoundMode(chains[0..windows.len], rows, taps, lazy_k);
         const v: usize = b.m.w.c.text.unpadded_vocab;
         var row0: usize = 0;
         for (windows, chains[0..windows.len]) |w, chain| {

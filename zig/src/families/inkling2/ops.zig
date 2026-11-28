@@ -151,9 +151,17 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
 
 /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
+    return rowdotWithTiles(k, s, x, w, out, rows, j, c, out_bf16, sigmoid, 32);
+}
+
+pub fn unembed(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, decode: bool) !void {
+    try rowdotWithTiles(k, s, x, w, out, rows, j, c, false, false, if (decode and k.rowdot_mma) 2 else 32);
+}
+
+fn rowdotWithTiles(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool, tiled_from: usize) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
-    if (rows >= 32 and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {
+    if (rows >= tiled_from and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {
         const tiled: ?cuda.Function = if (!out_bf16)
             k.rowdot_tiles
         else if (rows > 128 and j >= 128)

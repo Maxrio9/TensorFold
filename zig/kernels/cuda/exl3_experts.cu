@@ -34,6 +34,16 @@ extern "C" __global__ void tf_exl3_grouped_2(tf_exl3::GroupedArgs a) {  // mul1,
     tf_exl3::grouped_body<2, 8, 4, GROUPED_LOAD>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+#if __CUDA_ARCH__ >= 1200
+extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_16(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<2, 8, 4, tf_exl3::VECTOR>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tf_exl3_x3ld_32(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<2, 4, 4, tf_exl3::VECTOR, 2>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+#endif
+
 namespace tf_exl3 {
 
 // Grouping in one block: distinct experts (< E) in id order, members row * 32 + slot in row order, -1 after the last.
@@ -113,7 +123,12 @@ struct RotInArgs {
     int k, slots, experts;
 };
 
-extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
+template <bool Dependent>
+__device__ __forceinline__ void experts_rot_in(const RotInArgs a) {
+    if constexpr (Dependent) {
+        qmm_frag::grid_wait();
+        qmm_frag::grid_launch();
+    }
     const int p = blockIdx.x, blk = blockIdx.y, mat = blockIdx.z;
     const int e = a.pick[p];
     if (e < 0 || e >= a.experts) return;
@@ -136,6 +151,16 @@ extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
 #pragma unroll
     for (int j = 0; j < 4; ++j) o[j] = __float2half_rn(v[j] * HAD_SCALE);
 }
+
+extern "C" __global__ void tf_exl3_experts_rot_in(const RotInArgs a) {
+    experts_rot_in<false>(a);
+}
+
+#if __CUDA_ARCH__ >= 1200
+extern "C" __global__ void tf_exl3_x3ld_rot_in(const RotInArgs a) {
+    experts_rot_in<true>(a);
+}
+#endif
 
 // Program (slot, 128-block of the width): splits summed in order, rotated, * svh, SwiGLU (0: bf16, 1: fp32), then Xd.
 struct GateUpArgs {
@@ -209,7 +234,12 @@ struct CappedArgs {
     float gate_cap, up_cap;
 };
 
-extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
+template <bool Dependent>
+__device__ __forceinline__ void gateup_capped(const CappedArgs c) {
+    if constexpr (Dependent) {
+        qmm_frag::grid_wait();
+        qmm_frag::grid_launch();
+    }
     const GateUpArgs& a = c.g;
     const int p = blockIdx.x, blk = blockIdx.y;
     const int e = a.pick[p];
@@ -230,6 +260,16 @@ extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
     }
     gateup_store(a, p, n, lane, v);
 }
+
+extern "C" __global__ void tf_exl3_gateup_capped(const CappedArgs c) {
+    gateup_capped<false>(c);
+}
+
+#if __CUDA_ARCH__ >= 1200
+extern "C" __global__ void tf_exl3_x3ld_gateup(const CappedArgs c) {
+    gateup_capped<true>(c);
+}
+#endif
 
 // Program (member row, 128-block of the width): down epilogue and combine in one launch, the same bits as the two.
 struct DownArgs {

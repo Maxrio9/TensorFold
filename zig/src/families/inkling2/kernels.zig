@@ -21,8 +21,6 @@ pub const prompt_pairs = 128;
 pub const prompt_threads = 256;
 pub const prompt_shared_fp8 = 2 * tile_keys * head_dim * 2;
 pub const prompt_shared = 3 * prompt_shared_fp8;
-const pipeline_threads = 128;
-const pipeline_pairs = pipeline_threads / 2;
 const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * head_dim * 2;
 pub const sliding_prompt_min_rows = 64;
 pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
@@ -248,8 +246,8 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| p.add(int(v));
             p.add(scale);
             if (pipeline) if (k.attn_slide_pipeline) |f| {
-                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pipeline_pairs) catch unreachable;
-                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, pipeline_threads, pipeline_shared, &p);
+                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, pipeline_shared, &p);
             };
             const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
             return goShared(slide[@intFromBool(fp8)], s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
@@ -278,13 +276,11 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
         p.add(scale);
         const fast = if (pipeline) k.attn_prompt_pipeline else null;
-        const pairs: u32 = if (fast != null) pipeline_pairs else prompt_pairs;
-        const threads: u32 = if (fast != null) pipeline_threads else prompt_threads;
-        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pairs) catch unreachable;
+        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
         const fp8 = kv.format == .fp8;
         const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
         const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
-        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, threads, shared, &p);
+        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, shared, &p);
     } else { // a block a chunk, its sub-chunks folded in order
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
         a.add(scale);

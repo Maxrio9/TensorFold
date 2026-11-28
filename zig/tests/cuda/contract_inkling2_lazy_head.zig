@@ -83,7 +83,7 @@ pub const Check = struct {
     }
 
     pub fn run(self: *Check, rig: *Rig) !void {
-        try self.head.?.forward(rig.s, self.x, self.w, self.shape.rows, self.output);
+        try self.head.?.forward(rig.s, self.x, self.w, self.shape.rows, self.output, 1);
     }
 
     pub fn count(self: *const Check) usize {

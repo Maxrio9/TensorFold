@@ -1,6 +1,7 @@
 //! The EXL3 decode-row linear (exl3/linear.cu's device code): the plan, a layer's tensors, and the two kernels.
 const std = @import("std");
 const candidate = @import("exl3_candidate.zig");
+const groups = @import("exl3_groups.zig");
 const platform = @import("sys");
 const driver = @import("driver.zig");
 const abi = @import("abi.zig");
@@ -172,6 +173,7 @@ pub const Linear = struct {
     mpg: [mpg_variants.len]Function = undefined,
     group: [2]Function = undefined, // tf_exl3_group_8_2_{4,8}: projection groups of 4-bit mul1 layers
     rot_group: Function = undefined,
+    segments: ?groups.Segments = null,
     wc: [wc_variants.len]Function = undefined,
     /// 17-128 rows of 4- and 6-bit mul1 layers on linear_wc (false: the mid-M kernels; the same bits either way).
     use_wc: bool = true,
@@ -199,6 +201,7 @@ pub const Linear = struct {
         }
         l.group = .{ try l.mod.function("tf_exl3_group_8_2_4"), try l.mod.function("tf_exl3_group_8_2_8") };
         l.rot_group = try l.mod.function("tf_exl3_rot_group");
+        if ((d.currentCapability() catch 0) >= 120) l.segments = try groups.Segments.resolve(l.mod);
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
         return l;
@@ -293,52 +296,11 @@ pub const Linear = struct {
     }
 
     /// y_i = x through each of `ws` in one rotation and one launch (a member's own bits); scratch back to back, zeroed.
-    pub fn matmulGroup(l: *const Linear, s: Stream, ws: []const Weight, x: u64, x_dtype: DType, m: usize, ys: []const u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
-        if (!groupable(ws, m) or ys.len != ws.len) return error.Exl3Group;
-        const k = ws[0].k;
-        var rot: RotGroupC = .{ .x = x, .suh = @splat(0), .xh = @splat(0), .x_dtype = @backingInt(x_dtype), .m = @intCast(m), .k = @intCast(k) };
-        var g: GroupArgsC = .{ .l = undefined, .ends = @splat(0) };
-        var zat = z;
-        var cat = counters;
-        var end: i32 = 0;
-        for (ws, ys, 0..) |w, y, i| {
-            const p = planOf(w);
-            if (p.sk > 1 and z == 0) return error.Exl3Scratch;
-            rot.suh[i] = w.suh;
-            rot.xh[i] = xh + i * m * k * 2;
-            g.l[i] = .{ .xh = rot.xh[i], .t = w.trellis, .stride_k = @intCast(w.stride_k), .stride_nb = @intCast(w.stride_nb), .svh = w.svh, .bias = w.bias, .y = y, .z = if (p.sk > 1) zat else 0, .counters = cat, .y_dtype = @backingInt(y_dtype), .n = @intCast(w.n), .sk = @intCast(p.sk), .m = @intCast(m), .k = @intCast(k) };
-            zat += zBytes(w, m);
-            cat += counterBytes(w);
-            end += @intCast(w.n / 128 * p.sk);
-            g.ends[i] = end;
-        }
-        for (ws.len..3) |i| g.ends[i] = end;
-        var ra: launch_.Args = .{};
-        ra.add(rot);
-        try launch_.launch(l.rot_group, .{ .grid = .{ .x = @intCast((k / 128 + 3) / 4), .y = @intCast(m), .z = @intCast(ws.len) }, .block = .{ .x = 128, .y = 1, .z = 1 }, .pdl = l.pdl }, s, &ra);
-        var ga: launch_.Args = .{};
-        ga.add(g);
-        const wk = planOf(ws[0]).wk;
-        try launch_.launch(l.group[if (wk == 4) 0 else 1], .{ .grid = .{ .x = @intCast(end), .y = 1, .z = 1 }, .block = .{ .x = wk * 32, .y = 1, .z = 1 }, .shared = sharedBytes(ws[0], m), .pdl = l.pdl }, s, &ga);
-    }
+    pub const matmulGroup = groups.matmulGroup;
 };
 
-/// Members one group launch takes: 2 or 3 4-bit mul1 layers of one K and one warp count, at 1 to 16 rows.
-pub fn groupable(ws: []const Weight, m: usize) bool {
-    if (ws.len < 2 or ws.len > 3 or m < 1 or m > 16) return false;
-    const wk = planOf(ws[0]).wk;
-    if (wk != 4 and wk != 8) return false;
-    for (ws) |w| {
-        if (w.halves != 8 or w.codebook != .mul1 or w.k != ws[0].k or planOf(w).wk != wk) return false;
-        if (w.k % 128 != 0 or w.n % 128 != 0 or (w.k / 16) % (planOf(w).sk * wk) != 0) return false;
-    }
-    return true;
-}
-
-/// linear.cu's LinearArgs, GroupArgs and RotGroupArgs as the kernels read them.
-const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i64, svh: u64, bias: u64, y: u64, z: u64, counters: u64, y_dtype: i32, n: i32, sk: i32, m: i32, k: i32 };
-const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
-const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
+pub const groupable = groups.groupable;
+const GroupScratch = groups.GroupScratch;
 
 /// The loaded kernels plus the scratch one stream's dense calls share; prompt rows run in 128-row blocks (forward.py).
 pub const Dense = struct {
@@ -402,13 +364,33 @@ pub const Dense = struct {
         if (groupable(ws, 16)) _ = try de.groupScratch(s, ws, 16);
     }
 
+    pub fn reserveSegments(de: *Dense, s: Stream, ws: [4]Weight) !void {
+        if (de.lin.segments != null and groups.segmentable(ws)) _ = try de.allocateGroup(s, segmentBytes(ws));
+    }
+
+    pub fn segmentBytes(ws: [4]Weight) ScratchBytes {
+        if (!groups.segmentable(ws)) return .{};
+        return groupBytesAt(&ws, groups.segment_rows, groups.segment_rows);
+    }
+
+    pub fn decodeSegments(de: *Dense, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize) !bool {
+        const seg = de.lin.segments orelse return false;
+        if (de.implementation != .reference or rows == 0 or rows > groups.segment_rows or !groups.segmentable(ws)) return false;
+        const sc = try de.allocateGroup(s, groupBytesAt(&ws, rows, rows));
+        try seg.run(s, ws, xs, ys, rows, sc, de.lin.pdl);
+        return true;
+    }
+
     pub fn reservePromptPair(de: *Dense, s: Stream, ws: [2]Weight) !void {
         _ = try de.groupScratch(s, &ws, 128);
     }
 
     /// A group's scratch at `rows`: its members' split partials, counters and rotated inputs side by side.
-    pub fn groupScratch(de: *Dense, s: Stream, ws: []const Weight, rows: usize) !struct { z: u64, counters: u64, xh: u64 } {
-        const bytes = groupBytes(ws, rows);
+    pub fn groupScratch(de: *Dense, s: Stream, ws: []const Weight, rows: usize) !GroupScratch {
+        return de.allocateGroup(s, groupBytes(ws, rows));
+    }
+
+    fn allocateGroup(de: *Dense, s: Stream, bytes: ScratchBytes) !GroupScratch {
         return .{
             .z = if (bytes.z > 0) try de.scratch(&de.z, bytes.z) else 0,
             .counters = try de.grownCounters(s, bytes.counters),
@@ -417,9 +399,13 @@ pub const Dense = struct {
     }
 
     pub fn groupBytes(ws: []const Weight, rows: usize) ScratchBytes {
+        return groupBytesAt(ws, rows, 128);
+    }
+
+    fn groupBytesAt(ws: []const Weight, rows: usize, split_rows: usize) ScratchBytes {
         var bytes: ScratchBytes = .{ .xh = ws.len * rows * ws[0].k * 2 };
         for (ws) |w| {
-            bytes.z += Linear.zBytes(w, 128);
+            bytes.z += Linear.zBytes(w, split_rows);
             bytes.counters += Linear.counterBytes(w);
         }
         return bytes;

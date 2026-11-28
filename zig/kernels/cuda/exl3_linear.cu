@@ -141,7 +141,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
 
 
 // One program: (N / 128) * SK blocks, split-major like a (N / 128, SK) grid, WK warps each.
-template <int K2, int CB, int WK>
+template <int K2, int CB, int WK, bool Segmented = false>
 __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     constexpr bool PF = K2 <= 12;                             // the next k step's words load while this one decodes
@@ -159,7 +159,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
     const int col0 = nb * 128;
 
     // (prefetching the first k steps to L2 before the wait measured a millisecond slower a token on GB10)
-    pdl_wait();
+    if constexpr (!Segmented) pdl_wait();
 
     for (int m0 = 0, pass = 0; m0 < M; m0 += 16, ++pass) {
         const int R = imin(16, M - m0);
@@ -178,7 +178,8 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
         uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
-        if constexpr (PF) load_step<K2>(tile, lane, cur);     // the weights do not wait for the previous kernel
+        if constexpr (PF) load_step<K2>(tile, lane, cur);
+        if constexpr (Segmented) { if (m0 == 0) pdl_wait(); }
 
         // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
         auto load_x = [&](int kt, uint32_t (&u)[4]) {
@@ -210,7 +211,7 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
             }
         }
 
-        if (m0 == 0) pdl_trigger();                  // the next kernel may launch: only the reduction is left
+        if (Segmented ? m0 + 16 >= M : m0 == 0) pdl_trigger();
         // the warps' sums, added in warp order, rows 0-7 of the pass and then rows 8-15
         for (int rlo = 0; rlo < R; rlo += 8) {
             const int rn = imin(R - rlo, 8);
@@ -277,6 +278,34 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
         }
         __syncthreads();                             // red is reused in the next pass
     }
+}
+
+// Segment z owns its inputs; x indexes its original split-major grid.
+struct RotSegments { RotInArgs rot[4]; };
+struct LinearSegments { LinearArgs lin[4]; int halves[4]; };
+
+extern "C" __global__ void __launch_bounds__(128) tf_exl3_seg_rot_in(const RotSegments tab) {
+    const RotInArgs& r = tab.rot[blockIdx.z];
+    rot_in_body(r.x, r.x_dtype, r.suh, r.xh, r.k);
+}
+
+template <int WK>
+__device__ __forceinline__ void seg_linear(const LinearSegments& tab) {
+    const LinearArgs& a = tab.lin[blockIdx.z];
+    if (blockIdx.x >= static_cast<unsigned>((a.n >> 7) * a.sk)) return;
+    switch (tab.halves[blockIdx.z]) {
+        case 8: linear_body<8, 2, WK, true>(a, blockIdx.x); break;
+        case 10: linear_body<10, 2, WK, true>(a, blockIdx.x); break;
+        case 12: linear_body<12, 2, WK, true>(a, blockIdx.x); break;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2) tf_exl3_seg_linear_4(const LinearSegments tab) {
+    seg_linear<4>(tab);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 1) tf_exl3_seg_linear_8(const LinearSegments tab) {
+    seg_linear<8>(tab);
 }
 
 // 17-128 rows (mid-M): a program decodes each k step's tiles once for P 16-row passes, in linear_body's order and bits.

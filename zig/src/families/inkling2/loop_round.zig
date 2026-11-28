@@ -40,7 +40,7 @@ pub const Shape = struct {
     heads: usize,
     taps: bool,
     decode: bool = false,
-    lazy: bool = false,
+    lazy_k: u8 = 0,
 };
 
 fn tileOffset(count: usize, i: usize, kind: usize) usize {
@@ -113,11 +113,14 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
     return shape;
 }
 
-/// Stage a decode graph's inputs. Sparse head rows are available only to eligible greedy draws.
-pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy: bool) !Shape {
+/// Stage a decode graph's inputs. Sparse head rows are available only to eligible greedy or bounded top-k draws.
+pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
-    shape.lazy = lazy and m.lazy_head != null and heads <= @import("loop_lazy_head.zig").max_rows;
+    if (m.lazy_head) |head| {
+        if (heads <= @import("loop_lazy_head.zig").max_rows and (lazy_k <= 1 or head.cap <= 0x1p100))
+            shape.lazy_k = lazy_k;
+    }
     return shape;
 }
 
@@ -184,10 +187,8 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
             }
             for (0..3) |role| {
-                const ctl = lw.controllers[role];
-                try loop_math.gate(&k.loop, s, m.s.raw + role * raw_stride, m.s.messages + role * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, m.s.raw + role * raw_stride, rows, h, c.eps);
-                const norms = [3]u64{ lw.attn.norms[role], lw.attn.norms[role], lw.attn.norms[role] };
-                try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw + role * raw_stride, 0, norms, m.s.normalized + role * norm_stride, 1, false, rows));
+                const state = m.s.raw + role * raw_stride;
+                try gateNorm(m, k, s, lw.controllers[role], state, m.s.messages + role * raw_stride, lw.attn.norms[role], m.s.normalized + role * norm_stride, rows);
             }
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
@@ -198,7 +199,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const q_width: usize = @as(usize, layer.heads.q) * layer.heads.dim;
         const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
         if (lw.attn.exl3) |a| {
-            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, shape.count == 1);
+            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1);
         } else {
             try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
@@ -287,9 +288,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const mlp_blocks = m.s.blocks[0..n_blocks];
         if (messages) {
             try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
-            const ctl = lw.controllers[3];
-            try loop_math.gate(&k.loop, s, m.s.raw, m.s.messages + 3 * raw_stride, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, m.s.raw, rows, h, c.eps);
-            try ops.mix(&k.glue, s, m.mixArgs(&.{}, m.s.raw, 0, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
+            try gateNorm(m, k, s, lw.controllers[3], m.s.raw, m.s.messages + 3 * raw_stride, lw.mlp_norm, m.s.normalized, rows);
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         }
@@ -335,10 +334,17 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden, t.buffer, rows, h, 3);
     if (heads == 0) return;
     const hidden = m.s.hidden + shape.head0 * h * 2;
-    if (shape.lazy) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits);
-    try ops.rowdot(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, false, false);
+    if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
+    try ops.unembed(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode);
     try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
     try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+}
+
+fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {
+    const c = m.w.c.text;
+    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps);
+    try loop_math.gate(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, state, rows, c.hidden, c.eps);
+    try ops.mix(&k.glue, s, m.mixArgs(&.{}, state, 0, .{ norm, norm, norm }, out, 1, false, rows));
 }
 
 test "shared windows retain slot, row offset, rewind and tile shape" {

@@ -25,29 +25,46 @@ __device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, ui
 
 __device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,
                             const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
-    using namespace ink2gemm;
-    __shared__ __align__(16) Plane a, f, g;
-    load(a, zeta, blockIdx.x * kTile, rows, kRank, 0);
-    load(f, forget, blockIdx.y * kTile, GateCols, kRank, 0);
-    load(g, gain, blockIdx.y * kTile, GateCols, kRank, 0);
-    tf_common::cp_commit();
-    tf_common::cp_wait<0>();
-    __syncthreads();
-    Acc sf = {}, sg = {};
-    multiply(a, f, sf, &g, &sg);
+    constexpr int Tile = 64, Rows = 8, Threads = 128;
+    __shared__ float z[2][Rows][kRank];
+    const int tid = threadIdx.x, group = tid / Tile, col = blockIdx.y * Tile + tid % Tile;
+    const auto* f = reinterpret_cast<const uint4*>(forget + size_t(col) * kRank);
+    const auto* g = reinterpret_cast<const uint4*>(gain + size_t(col) * kRank);
+    for (int base = blockIdx.x * Tile; base < min(rows, int(blockIdx.x + 1) * Tile); base += 2 * Rows) {
+        for (int i = tid; i < 2 * Rows * kRank; i += Threads) {
+            const int r = base + i / kRank;
+            z[i / (Rows * kRank)][(i / kRank) % Rows][i % kRank] =
+                r < rows ? bf(zeta[size_t(r) * kRank + i % kRank]) : 0.f;
+        }
+        __syncthreads();
+        float sf[Rows] = {}, sg[Rows] = {};
 #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
+        for (int q = 0; q < kRank / 8; ++q) {
+            const uint4 fq = __ldg(f + q), gq = __ldg(g + q);
+            const uint32_t fb[4]{fq.x, fq.y, fq.z, fq.w}, gb[4]{gq.x, gq.y, gq.z, gq.w};
 #pragma unroll
-        for (int ni = 0; ni < 4; ++ni)
+            for (int t = 0; t < 8; ++t) {
+                const float fv = bf(uint16_t(fb[t / 2] >> (16 * (t % 2))));
+                const float gv = bf(uint16_t(gb[t / 2] >> (16 * (t % 2))));
 #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int r = row(mi, e);
-                if (r >= rows) continue;
-                const size_t i = size_t(r) * GateCols + col(ni, e);
-                const float old = __fmul_rn(__fsub_rn(1.0f, tanhf(sf[mi][ni][e])), h[i]);
-                const float added = __fmul_rn(tanhf(sg[mi][ni][e]), m[i]);
-                out[i] = __fadd_rn(old, added);
+                for (int r = 0; r < Rows; ++r) {
+                    const float v = z[group][r][8 * q + t];
+                    sf[r] = __fmaf_rn(fv, v, sf[r]);
+                    sg[r] = __fmaf_rn(gv, v, sg[r]);
+                }
             }
+        }
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            const int row = base + group * Rows + r;
+            if (row >= rows) continue;
+            const size_t i = size_t(row) * GateCols + col;
+            const float old = __fmul_rn(__fsub_rn(1.f, tanhf(sf[r])), h[i]);
+            const float added = __fmul_rn(tanhf(sg[r]), m[i]);
+            out[i] = __fadd_rn(old, added);
+        }
+        __syncthreads();
+    }
 }
 
 // A prompt row shares the same two normalized banks among its four controller messages.

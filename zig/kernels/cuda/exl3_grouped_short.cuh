@@ -44,6 +44,38 @@ __device__ __forceinline__ void short_tiles(const uint32_t* trellis, int nt0, in
     }
 }
 
+template <int K2>
+__device__ __forceinline__ void short_vector_tiles(const uint32_t* T, int nt0, int stride, int kt0, int nkt,
+        const half* x, int lane, uint32_t* stage, float (&acc)[SHORT_NT][4]) {
+    using Trellis = WarpTrellis<K2, SHORT_NT>;
+    constexpr int TW = Trellis::TW, LW = Trellis::LW;
+    Trellis weights{ {}, T + (static_cast<size_t>(kt0) * stride + nt0) * TW,
+                     static_cast<size_t>(stride) * TW, stage, lane };
+    weights.begin(nkt);
+    for (int base = 0; base < nkt; base += Trellis::PD) {
+#pragma unroll
+        for (int d = 0; d < Trellis::PD; ++d) {
+            const int k = base + d;
+            if (k >= nkt) break;
+            uint32_t words[SHORT_NT][LW];
+            weights.gather(d, k, nkt, words);
+            uint32_t b[2] = {};
+            if (x) {
+                b[0] = *reinterpret_cast<const uint32_t*>(x + k * 16);
+                b[1] = *reinterpret_cast<const uint32_t*>(x + k * 16 + 8);
+            }
+#pragma unroll
+            for (int j = 0; j < SHORT_NT; ++j) {
+                uint32_t lo[2], hi[2];
+                decode_lane<K2, CB_MUL1>(words[j], lane, lo, hi);
+                const uint32_t a[4] = {lo[0], hi[0], lo[1], hi[1]};
+                mma16816(acc[j], a, b);
+            }
+        }
+    }
+}
+
+template <bool Vector = false>
 __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int nblock, int z) {
     if (item >= a.ucount[0]) return;
     const int* plan = a.uids + 3 * item;
@@ -64,30 +96,41 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
         x = (mat ? a.x1 : a.x0) + (size_t)row * a.k + kt0 * 16 + 2 * t;
     }
     float acc[SHORT_NT][4] = {};
-    switch (k2) {
-#define TF_EXL3_SHORT(K2) case K2: short_tiles<K2>(trellis, nt0, stride, kt0, per_warp, x, lane, acc); break;
-        TF_EXL3_SHORT(2)
-        TF_EXL3_SHORT(3)
-        TF_EXL3_SHORT(4)
-        TF_EXL3_SHORT(5)
-        TF_EXL3_SHORT(6)
-        TF_EXL3_SHORT(7)
-        TF_EXL3_SHORT(8)
-        TF_EXL3_SHORT(9)
-        TF_EXL3_SHORT(10)
-        TF_EXL3_SHORT(11)
-        TF_EXL3_SHORT(12)
-        TF_EXL3_SHORT(13)
-        TF_EXL3_SHORT(14)
-        TF_EXL3_SHORT(15)
-        TF_EXL3_SHORT(16)
-#undef TF_EXL3_SHORT
-        default: __trap();
-    }
-
     constexpr int COLS = SHORT_NT * 16;
     // Pad the member stride so the ordered K reduction can read by column.
-    __shared__ float red[SHORT_WARPS][COLS][SHORT_ROWS + 1];
+    __shared__ __align__(16) float red[SHORT_WARPS][COLS][SHORT_ROWS + 1];
+    if constexpr (Vector) {
+        __shared__ __align__(16) uint32_t stages[SHORT_WARPS][SHORT_NT * tile_words<8>()];
+        uint32_t* stage = stages[warp];
+        switch (k2) {
+            case 6: short_vector_tiles<6>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+            case 7: short_vector_tiles<7>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+            case 8: short_vector_tiles<8>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+            default: __trap();
+        }
+    } else {
+        switch (k2) {
+#define TF_EXL3_SHORT(K2) case K2: short_tiles<K2>(trellis, nt0, stride, kt0, per_warp, x, lane, acc); break;
+            TF_EXL3_SHORT(2)
+            TF_EXL3_SHORT(3)
+            TF_EXL3_SHORT(4)
+            TF_EXL3_SHORT(5)
+            TF_EXL3_SHORT(6)
+            TF_EXL3_SHORT(7)
+            TF_EXL3_SHORT(8)
+            TF_EXL3_SHORT(9)
+            TF_EXL3_SHORT(10)
+            TF_EXL3_SHORT(11)
+            TF_EXL3_SHORT(12)
+            TF_EXL3_SHORT(13)
+            TF_EXL3_SHORT(14)
+            TF_EXL3_SHORT(15)
+            TF_EXL3_SHORT(16)
+#undef TF_EXL3_SHORT
+            default: __trap();
+        }
+    }
+
 #pragma unroll
     for (int j = 0; j < SHORT_NT; ++j) {
         const int col = j * 16 + g, member = 2 * t;

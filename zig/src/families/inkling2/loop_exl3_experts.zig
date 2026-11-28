@@ -55,6 +55,148 @@ const Gm = struct {
     }
 };
 
+const MxExperts = struct {
+    dequant: cuda.Function,
+    gateup: cuda.Function,
+    down: cuda.Function,
+
+    const tile = 128;
+    const tile_bytes = 528;
+    const shared = 3 * (tile * 33 + 8 * tile_bytes);
+    const gate_shared = 3 * 2 * (tile / 2 * 33 + 8 * tile_bytes);
+    const bytes = 2 * 128 * 2304 * 1152 / 512 * tile_bytes;
+
+    fn load(image: cuda.Module) !MxExperts {
+        const gateup = try image.function("tf_ink2_exl3_mxfp8_gateup");
+        return .{
+            .dequant = try image.function("tf_ink2_exl3_dequant_mxfp8_experts"),
+            .gateup = gateup,
+            .down = try image.function("tf_ink2_exl3_mxfp8_down"),
+        };
+    }
+
+    fn unpack(mx: MxExperts, s: cuda.Stream, a: ProjectArgs, ptr: u64, k: usize, n: usize, mats: u32) !void {
+        const Args = extern struct { t0: u64, t1: u64, k2_0: u64, k2_1: u64, weights: u64, experts: i32, k: i32, n: i32 };
+        const tiles = k / 32 * (n / 16);
+        var args: launch.Args = .{};
+        args.add(Args{
+            .t0 = a.t0,
+            .t1 = if (mats == 2) a.t1 else 0,
+            .k2_0 = a.k2_0,
+            .k2_1 = if (mats == 2) a.k2_1 else 0,
+            .weights = ptr,
+            .experts = a.experts,
+            .k = @intCast(k),
+            .n = @intCast(n),
+        });
+        try launch.launch(mx.dequant, .{
+            .grid = .{ .x = @intCast((tiles + 3) / 4), .y = @intCast(a.experts), .z = mats },
+            .block = .{ .x = 128 },
+        }, s, &args);
+    }
+};
+
+pub const MxDense = struct {
+    dequant: cuda.Function,
+    rotate: cuda.Function,
+    project: cuda.Function,
+    ptr: u64 = 0,
+
+    pub const tile = MxExperts.tile;
+    pub const shared = MxExperts.shared;
+    pub const bytes = 8 * 1024 * 1024;
+    pub const tile_bytes = MxExperts.tile_bytes;
+
+    fn load(image: cuda.Module) !MxDense {
+        return .{
+            .dequant = try image.function("tf_ink2_exl3_dequant_mxfp8_dense"),
+            .rotate = try image.function("tf_ink2_exl3_rot_mxfp8_dense"),
+            .project = try image.function("tf_ink2_exl3_mxfp8_dense"),
+        };
+    }
+};
+
+// The expert module owns both the scratch and the dense functions in its image.
+const MxScratch = struct {
+    next: ?*MxScratch = null,
+    d: *const cuda.Driver,
+    context: cuda.abi.Context,
+    dense: ?MxDense,
+    buffer: ?cuda.DeviceBuffer = null,
+    stream: ?cuda.Stream = null,
+    failed: bool = false,
+
+    fn create(image: cuda.Module, dense: ?MxDense) !*MxScratch {
+        const d = image.d;
+        var context: cuda.abi.Context = null;
+        try d.check(d.api.cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+        const scratch = try std.heap.page_allocator.create(MxScratch);
+        lockScratch();
+        defer scratch_lock.unlock();
+        scratch.* = .{ .d = d, .context = context, .dense = dense, .next = scratches };
+        scratches = scratch;
+        return scratch;
+    }
+
+    fn destroy(scratch: *MxScratch) void {
+        lockScratch();
+        defer scratch_lock.unlock();
+        var link = &scratches;
+        while (link.* != scratch) link = &link.*.?.next;
+        link.* = scratch.next;
+        if (scratch.buffer) |*b| b.free();
+        std.heap.page_allocator.destroy(scratch);
+    }
+
+    // A model queues its projections in order on one stream. Capture and other streams use the zero-scratch path.
+    fn acquire(scratch: *MxScratch, s: cuda.Stream, bytes: usize) ?u64 {
+        if (scratch.failed or (scratch.stream != null and scratch.stream.?.handle != s.handle)) return null;
+        var capture: cuda.abi.CaptureStatus = .none;
+        if (s.d.api.cuStreamIsCapturing(s.handle, &capture) != cuda.abi.success or capture != .none) return null;
+        if (scratch.buffer) |b| if (b.len >= bytes) return b.ptr;
+
+        // When a dense projection used the small allocation first, release it before growing.
+        if (scratch.buffer) |*b| {
+            b.free(); // cuMemFree waits for work using this allocation.
+            scratch.buffer = null;
+        }
+        var free: usize = 0;
+        var total: usize = 0;
+        const gib = 1024 * 1024 * 1024;
+        scratch.failed = true;
+        if (s.d.api.cuMemGetInfo_v2(&free, &total) != cuda.abi.success or total < 20 * gib or free < 2 * gib) return null;
+        scratch.buffer = cuda.DeviceBuffer.allocVia(s.d, bytes, null) catch return null;
+        scratch.stream = s;
+        scratch.failed = false;
+        return scratch.buffer.?.ptr;
+    }
+};
+
+var scratch_lock: std.atomic.Mutex = .unlocked;
+var scratches: ?*MxScratch = null;
+
+fn lockScratch() void {
+    while (!scratch_lock.tryLock()) std.Thread.yield() catch {};
+}
+
+pub fn denseMxfp8(s: cuda.Stream) ?MxDense {
+    lockScratch();
+    defer scratch_lock.unlock();
+    var context: cuda.abi.Context = null;
+    if (s.d.api.cuCtxGetCurrent(&context) != cuda.abi.success) return null;
+    var found: ?*MxScratch = null;
+    var node = scratches;
+    while (node) |scratch| : (node = scratch.next) {
+        if (scratch.d != s.d or scratch.context != context) continue;
+        if (found != null) return null;
+        found = scratch;
+    }
+    const scratch = found orelse return null;
+    var dense = scratch.dense orelse return null;
+    dense.ptr = scratch.acquire(s, MxDense.bytes) orelse return null;
+    return dense;
+}
+
 const RotArgs = extern struct {
     x: u64,
     pick: u64,
@@ -100,6 +242,8 @@ pub const Kernels = struct {
     router: grouped.Router,
     resident: ?ex.Resident = null,
     gm: ?Gm = null,
+    mx: ?MxExperts = null,
+    mx_scratch: ?*MxScratch = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         var main = try ex.Experts.load(d);
@@ -111,12 +255,26 @@ pub const Kernels = struct {
         const sm = try d.currentCapability();
         var resident: ?ex.Resident = null;
         var gm: ?Gm = null;
+        var mx: ?MxExperts = null;
+        var mx_scratch: ?*MxScratch = null;
+        errdefer if (mx_scratch) |scratch| scratch.destroy();
         if ((sm == 120 or sm == 121) and cuda.kernels.inkling2_exl3_batch.len != 0) {
             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
             const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
             gm = try Gm.load(batch.?, mode);
+            const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
+                std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
+            else
+                false;
+            if (expert_scratch and mode == .mxfp8) mx = try MxExperts.load(batch.?);
+            const dense = if (try scratchFlag("TF_INKLING2_PFDENSE_MXFP8"))
+                try MxDense.load(batch.?)
+            else
+                null;
+            if (mx != null or dense != null) mx_scratch = try MxScratch.create(batch.?, dense);
             // The desktop decode and Spark prefill variants are selected independently.
+            main.x3ld = try ex.Experts.VectorLoads.resolve(main.mod, batch.?);
             if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
             if (sm == 121) {
                 main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
@@ -135,15 +293,32 @@ pub const Kernels = struct {
             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
                 main.prefill_128 = try batch.?.function("tf_exl3_grouped_prefill_128_2");
         }
-        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod), .resident = resident, .gm = gm };
+        return .{
+            .main = main,
+            .mod = mod,
+            .batch = batch,
+            .router = try grouped.Router.resolve(mod),
+            .resident = resident,
+            .gm = gm,
+            .mx = mx,
+            .mx_scratch = mx_scratch,
+        };
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.mx_scratch) |scratch| scratch.destroy();
         if (k.batch) |*batch| batch.unload();
         k.mod.unload();
         k.main.unload();
     }
 };
+
+fn scratchFlag(name: [:0]const u8) !bool {
+    const raw = @import("sys").environment.Process.get(.{}, name) orelse "1";
+    if (std.mem.eql(u8, raw, "0")) return false;
+    if (std.mem.eql(u8, raw, "1")) return true;
+    return error.BadExpertScratchFlag;
+}
 
 fn align256(n: usize) usize {
     return (n + 255) / 256 * 256;
@@ -182,7 +357,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
     const mini = l.dims == 2304 and l.width == 1152;
     if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
-        if (e.gm) |gm| return runGm(gm, e.router, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+        if (e.gm) |gm| return runGm(e, gm, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
     }
     var c = l;
     c.act_mode = 3;
@@ -199,15 +374,28 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         8
     else
         16;
-    const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = tile, .resident = resident };
+    const it: ex.Items = .{
+        .router = &e.router,
+        .plan = planAt(l, sc),
+        .tile = tile,
+        .resident = resident,
+        .vector = mini and bits.lo >= 6 and bits.hi <= 8,
+    };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
 }
 
-fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
+fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
     const plan = planAt(l, sc);
     const pairs = rows * sc.slots;
-    const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, Gm.tile));
-    try router.route(s, pick, pairs, l.experts + 1, Gm.tile, plan);
+    const ptr = if (e.mx != null and l.experts == 128) blk: {
+        lockScratch();
+        defer scratch_lock.unlock();
+        break :blk e.mx_scratch.?.acquire(s, MxExperts.bytes);
+    } else null;
+    const mx = if (ptr != null) e.mx else null;
+    const tile: usize = if (mx != null) MxExperts.tile else Gm.tile;
+    const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, tile));
+    try e.router.route(s, pick, pairs, l.experts + 1, tile, plan);
     var args: launch.Args = .{};
     args.add(RotArgs{
         .x = x,
@@ -247,10 +435,14 @@ fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps
     };
     args = .{};
     args.add(project);
-    try launch.launch(gm.gateup, .{
-        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols) },
+    if (mx) |kernels| {
+        try kernels.unpack(s, project, ptr.?, l.dims, l.width, 2);
+        args.add(ptr.?);
+    }
+    try launch.launch(if (mx) |kernels| kernels.gateup else gm.gateup, .{
+        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = if (mx != null) 2 else 1 },
         .block = .{ .x = Gm.threads },
-        .shared = gm.gate_shared,
+        .shared = if (mx != null) MxExperts.gate_shared else gm.gate_shared,
     }, s, &args);
 
     // Inkling's EXL3 convolution reads FP32 and does the BF16 rounding itself.
@@ -262,10 +454,14 @@ fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps
     project.sv0 = l.svh_d;
     args = .{};
     args.add(project);
-    try launch.launch(gm.down, .{
+    if (mx) |kernels| {
+        try kernels.unpack(s, project, ptr.?, l.width, l.dims, 1);
+        args.add(ptr.?);
+    }
+    try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
         .grid = .{ .x = items, .y = @intCast(l.dims / Gm.cols) },
         .block = .{ .x = Gm.threads },
-        .shared = gm.down_shared,
+        .shared = if (mx != null) MxExperts.shared else gm.down_shared,
     }, s, &args);
 }
 

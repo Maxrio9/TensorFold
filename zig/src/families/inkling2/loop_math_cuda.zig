@@ -30,6 +30,7 @@ pub const Kernels = struct {
     gate_prepare_fn: cuda.Function,
     gate_prepared_fn: cuda.Function,
     gate_up_fn: cuda.Function,
+    gate_up_norm: cuda.Function,
     gate_down_tiles: ?cuda.Function = null,
     gate_up_tiles: ?cuda.Function = null,
     project_qkv_fn: cuda.Function,
@@ -51,6 +52,7 @@ pub const Kernels = struct {
             .gate_prepare_fn = try mod.function("tf_ink2_loop_gate_prepare"),
             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
+            .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
@@ -149,6 +151,15 @@ pub fn gate(
         try gateDown(k, s, state_f32, message_f32, down_bf16, zeta_bf16, rows, rank / 2, c, eps);
     }
     try gateUp(k, s, state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32, rows, c);
+}
+
+/// Decode controller followed by the single-source Mini RMSNorm.
+pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32) !void {
+    try gateDown(k, s, state, message, down, zeta, rows, rank / 2, 2304, eps);
+    var a: cuda.Args = .{};
+    for ([_]u64{ state, message, zeta, forget, gain, norm, out }) |v| a.add(v);
+    a.add(eps);
+    try go(k.gate_up_norm, s, .{ .x = @intCast(rows) }, 512, &a);
 }
 
 /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).

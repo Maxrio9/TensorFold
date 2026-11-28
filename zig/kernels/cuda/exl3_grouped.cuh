@@ -24,7 +24,7 @@ struct GroupedArgs {
 };
 
 // How a warp reads its k tiles: main's loop, or a tile ahead (sm_120 up); SKIP and STALE are the contract's faults.
-enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3 };
+enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3, VECTOR = 4 };
 
 // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix for MT 16-member tiles: per-lane loads, the shared decode.
 template <int CB, int K2, int NT, int LOAD, int MT = 1>
@@ -79,6 +79,89 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
             for (int m = 0; m < MT; ++m) {
                 mma16816(acc[m][j][0], a[m], b0);
                 mma16816(acc[m][j][1], a[m], b1);
+            }
+        }
+    }
+}
+
+// x3ld's coalesced loads, two K steps in flight through warp-local staging.
+template <int K2, int NT>
+struct WarpTrellis {
+    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), PD = 2;
+    static constexpr int Vecs = (NT * TW + 127) / 128;
+    uint4 ring[PD][Vecs];
+    const uint32_t* tile;
+    size_t stride;
+    uint32_t* stage;
+    int lane;
+
+    __device__ __forceinline__ void issue(int d, int k) {
+#pragma unroll
+        for (int v = 0; v < Vecs; ++v) {
+            const int off = v * 128 + lane * 4;
+            if (off < NT * TW)
+                ring[d][v] = tf_common::ld_nc(reinterpret_cast<const uint4*>(tile + k * stride + off));
+        }
+    }
+
+    __device__ __forceinline__ void gather(int d, int k, int nkt, uint32_t (&words)[NT][LW]) {
+        __syncwarp();
+#pragma unroll
+        for (int v = 0; v < Vecs; ++v) {
+            const int off = v * 128 + lane * 4;
+            if (off < NT * TW) *reinterpret_cast<uint4*>(stage + off) = ring[d][v];
+        }
+        if (k + PD < nkt) issue(d, k + PD);
+        __syncwarp();
+        int word, offset;
+        lane_start<K2>(lane, word, offset);
+#pragma unroll
+        for (int j = 0; j < NT; ++j)
+#pragma unroll
+            for (int l = 0; l < LW; ++l) words[j][l] = stage[j * TW + (word + l) % TW];
+    }
+
+    __device__ __forceinline__ void begin(int nkt) {
+#pragma unroll
+        for (int d = 0; d < PD; ++d) if (d < nkt) issue(d, d);
+        qmm_frag::grid_wait();
+    }
+};
+
+template <int K2, int NT, int MT>
+__device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
+        const half* (&x0)[MT], const half* (&x1)[MT], const int (&r0)[MT], const int (&r1)[MT],
+        int lane, uint32_t* stage, float (&acc)[MT][NT][2][4]) {
+    using Trellis = WarpTrellis<K2, NT>;
+    constexpr int TW = Trellis::TW, LW = Trellis::LW;
+    Trellis weights{ {}, T + (static_cast<size_t>(kt0) * ntiles + nt0) * TW,
+                     static_cast<size_t>(ntiles) * TW, stage, lane };
+    weights.begin(nkt);
+    for (int base = 0; base < nkt; base += Trellis::PD) {
+#pragma unroll
+        for (int d = 0; d < Trellis::PD; ++d) {
+            const int step = base + d;
+            if (step >= nkt) break;
+            uint32_t words[NT][LW];
+            weights.gather(d, step, nkt, words);
+            const int k = (kt0 + step) * 16;
+            uint32_t a[MT][4];
+#pragma unroll
+            for (int m = 0; m < MT; ++m) {
+                a[m][0] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
+                a[m][1] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
+                a[m][2] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
+                a[m][3] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
+            }
+#pragma unroll
+            for (int j = 0; j < NT; ++j) {
+                uint32_t b0[2], b1[2];
+                decode_lane<K2, CB_MUL1>(words[j], lane, b0, b1);
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    mma16816(acc[m][j][0], a[m], b0);
+                    mma16816(acc[m][j][1], a[m], b1);
+                }
             }
         }
     }
@@ -140,29 +223,40 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
                 for (int c = 0; c < 4; ++c) acc[m][i][h][c] = 0.f;
 
     __shared__ __align__(16) float red[W][M][NT * 16];
-    switch (k2) {
+    if constexpr (LOAD == VECTOR) {
+        __shared__ __align__(16) uint32_t stages[W][NT * tile_words<8>()];
+        uint32_t* stage = stages[warp];
+        switch (k2) {
+            case 6: vector_tiles<6, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
+            case 7: vector_tiles<7, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
+            case 8: vector_tiles<8, NT, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, stage, acc); break;
+            default: __trap();
+        }
+    } else {
+        switch (k2) {
 #define TF_EXL3X_CASE(K2_)                                                                                   \
-    case K2_:                                                                                                \
-        warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
-        break;
-        TF_EXL3X_CASE(2)
-        TF_EXL3X_CASE(3)
-        TF_EXL3X_CASE(4)
-        TF_EXL3X_CASE(5)
-        TF_EXL3X_CASE(6)
-        TF_EXL3X_CASE(7)
-        TF_EXL3X_CASE(8)
-        TF_EXL3X_CASE(9)
-        TF_EXL3X_CASE(10)
-        TF_EXL3X_CASE(11)
-        TF_EXL3X_CASE(12)
-        TF_EXL3X_CASE(13)
-        TF_EXL3X_CASE(14)
-        TF_EXL3X_CASE(15)
-        TF_EXL3X_CASE(16)
+        case K2_:                                                                                                \
+            warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
+            break;
+            TF_EXL3X_CASE(2)
+            TF_EXL3X_CASE(3)
+            TF_EXL3X_CASE(4)
+            TF_EXL3X_CASE(5)
+            TF_EXL3X_CASE(6)
+            TF_EXL3X_CASE(7)
+            TF_EXL3X_CASE(8)
+            TF_EXL3X_CASE(9)
+            TF_EXL3X_CASE(10)
+            TF_EXL3X_CASE(11)
+            TF_EXL3X_CASE(12)
+            TF_EXL3X_CASE(13)
+            TF_EXL3X_CASE(14)
+            TF_EXL3X_CASE(15)
+            TF_EXL3X_CASE(16)
 #undef TF_EXL3X_CASE
-        default:
-            __trap();
+            default:
+                __trap();
+        }
     }
 
 #pragma unroll

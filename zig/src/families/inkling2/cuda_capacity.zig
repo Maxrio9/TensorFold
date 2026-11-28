@@ -37,6 +37,10 @@ const DensePlan = struct {
         if (cuda.exl3.groupable(ws, 16)) self.grow(Dense.groupBytes(ws, 16));
     }
 
+    pub fn reserveSegments(self: *DensePlan, _: cuda.Stream, ws: [4]cuda.exl3.Weight) !void {
+        self.grow(Dense.segmentBytes(ws));
+    }
+
     pub fn reservePromptPair(self: *DensePlan, _: cuda.Stream, ws: [2]cuda.exl3.Weight) !void {
         self.grow(Dense.groupBytes(&ws, 128));
     }

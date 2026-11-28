@@ -324,15 +324,9 @@ __device__ void gateDownPrepared(const uint16_t* __restrict__ prepared, const ui
     }
 }
 
-// A gate's up half: a thread an output column, forget/gain FP32 through tanh (A7(a)), the same ascending rank chains.
-__device__ void gateUp(const float* h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
-                       const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
-    __shared__ float z[kRank];
-    const size_t row = blockIdx.x;
-    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
-    __syncthreads();
-    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
-    if (i >= c) return;
+// A gate's up half: forget/gain FP32 through tanh (A7(a)), the same ascending rank chains.
+__device__ __forceinline__ float gateUpValue(const float* h, const float* m, const float* z,
+                                            const uint16_t* forget, const uint16_t* gain, int i) {
     const uint4* f = reinterpret_cast<const uint4*>(forget + static_cast<size_t>(i) * kRank);
     const uint4* g = reinterpret_cast<const uint4*>(gain + static_cast<size_t>(i) * kRank);
     float sf = 0.0f, sg = 0.0f;
@@ -352,9 +346,19 @@ __device__ void gateUp(const float* h, const float* __restrict__ m, const uint16
     const float fg = tanhf(sf), gg = tanhf(sg);
     // The reference's four FP32 rounding steps, kept explicit so contraction cannot erase any of them.
     const float keep = __fsub_rn(1.0f, fg);
-    const float old = __fmul_rn(keep, h[row * c + i]);
-    const float added = __fmul_rn(gg, m[row * c + i]);
-    out[row * c + i] = __fadd_rn(old, added);
+    const float old = __fmul_rn(keep, h[i]);
+    const float added = __fmul_rn(gg, m[i]);
+    return __fadd_rn(old, added);
+}
+
+__device__ void gateUp(const float* h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
+                       const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
+    __shared__ float z[kRank];
+    const size_t row = blockIdx.x;
+    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
+    __syncthreads();
+    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (i < c) out[row * c + i] = gateUpValue(h + row * c, m + row * c, z, forget, gain, i);
 }
 
 }  // namespace ink2l
@@ -397,6 +401,34 @@ extern "C" __global__ void __launch_bounds__(64)
     tf_ink2_loop_gate_up(const float* h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
                          const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain, float* out, int c) {
     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+    tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
+                              const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
+                              uint16_t* out, float eps) {
+    using namespace ink2l;
+    constexpr int C = 2304, Threads = 512;
+    const size_t row = blockIdx.x;
+    __shared__ float z[kRank], sh[32];
+    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
+    __syncthreads();
+    float sum[1] = {0.f};
+    float values[(C + Threads - 1) / Threads];
+#pragma unroll
+    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
+        const int col = threadIdx.x + j * Threads;
+        const float v = col < C ? gateUpValue(h + row * C, m + row * C, z, forget, gain, col) : 0.f;
+        values[j] = v;
+        sum[0] = __fadd_rn(sum[0], __fmul_rn(v, v));
+    }
+    blockSums<1>(sum, sh);
+    const float scale = rsqrtf(__fadd_rn(__fdiv_rn(sum[0], C), eps));
+#pragma unroll
+    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
+        const int col = threadIdx.x + j * Threads;
+        if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (values[j] * scale));
+    }
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200

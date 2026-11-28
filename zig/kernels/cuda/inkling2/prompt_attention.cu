@@ -16,7 +16,6 @@ constexpr int kWarps = 8;
 constexpr int kPairs = kWarps * 16;
 constexpr int kThreads = kWarps * 32;
 constexpr int kStages = 3;
-constexpr int kThreads8 = 128;
 constexpr int kRawPlane = kKeys * (kDim + sizeof(float));
 constexpr int kTile = kKeys * kDim;  // halves in a K or V tile: [key][128], 16-byte pieces swizzled by key
 constexpr int kStage = 2 * kTile;    // a stage: its K tile, then its V tile
@@ -93,7 +92,7 @@ struct Fp8Tiles {
                          size_t slot0, int kt, int lo, int hi) const {
         uint8_t* kd = raw(it);
         uint8_t* vd = kd + kRawPlane;
-        for (int e = threadIdx.x; e < kTile / 16; e += kThreads8) {
+        for (int e = threadIdx.x; e < kTile / 16; e += kThreads) {
             const int key = e / (kDim / 16);
             const bool valid = kt + key >= lo && kt + key <= hi;
             const size_t at = valid ? head_base + (slot0 + key) * kDim + (e * 16) % kDim : head_base;
@@ -118,7 +117,7 @@ struct Fp8Tiles {
     __device__ void expand(int it) const {
         const uint8_t* src = raw(it) + (Value ? kRawPlane : 0);
 #pragma unroll 1
-        for (int e = threadIdx.x; e < kTile / 8; e += kThreads8) {
+        for (int e = threadIdx.x; e < kTile / 8; e += kThreads) {
             const int key = e / (kDim / 8);
             const float scale = reinterpret_cast<const float*>(src + kTile)[key];
             *reinterpret_cast<uint4*>(expanded + piece(key, e % (kDim / 8))) =
@@ -137,7 +136,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
     const Seg s = segs[0];
     const int group = heads / kv_heads;
     const int total = s.n * group;
-    constexpr int pairs = Pipeline ? kThreads8 / 2 : kPairs;
+    constexpr int pairs = kPairs;
     const int m0 = static_cast<int>(blockIdx.x) * pairs;
     if (m0 >= total) return;
     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
@@ -344,7 +343,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
     const Seg s = segs[0];
     const int group = heads / kv_heads;
     const int total = s.n * group;
-    constexpr int pairs = Pipeline ? kThreads8 / 2 : kPairs;
+    constexpr int pairs = kPairs;
     const int m0 = static_cast<int>(blockIdx.x) * pairs;
     if (m0 >= total) return;
     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
@@ -507,7 +506,7 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                     const float mn = fmaxf(MM[i], m[i]);
                     const float a = exp2f(MM[i] - mn), b = exp2f(m[i] - mn);
                     // tf_ink2_merge's (one chunk a slot) roundings: ll = fma(a, ll, l b), o = fma(a, o, po b)
-                    LL[i] = __fmaf_rn(a, Pipeline ? l[i] : LL[i], __fmul_rn(l[i], b));
+                    LL[i] = __fmaf_rn(a, LL[i], __fmul_rn(l[i], b));
                     for (int n = 0; n < 16; ++n) {
                         O[n][2 * i] = __fmaf_rn(a, O[n][2 * i], __fmul_rn(acc[n][2 * i], b));
                         O[n][2 * i + 1] = __fmaf_rn(a, O[n][2 * i + 1], __fmul_rn(acc[n][2 * i + 1], b));

@@ -3,6 +3,7 @@
 // Adapted from MiaAI-Lab patch 0008 for Mini's row-major BF16 head and E4M3 qmmf proxy.
 #pragma once
 #include <cuda_fp8.h>
+#include <cub/block/block_radix_sort.cuh>
 
 // Same selected IDs, pick order, FP32 sum and division as tf_ink2_topk.
 extern "C" __global__ void __launch_bounds__(128) tf_ink2_topk_warp(
@@ -194,6 +195,65 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor(
     }
     lower = ink2h::warpMax(lower);
     if (lane == 0) atomicMax(floor + row, lower);
+}
+
+// A global top-k lower bound is in the union of the tiles' top-k lower bounds.
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor_topk(
+    const float* __restrict__ logits, const float* __restrict__ coeff, const float* __restrict__ norm,
+    uint16_t* __restrict__ parts, int vocab, int k) {
+    constexpr int Items = 8;
+    using Sort = cub::BlockRadixSort<unsigned, 256, Items>;
+    __shared__ typename Sort::TempStorage temp;
+    const int row = blockIdx.y;
+    const float n = norm[row];
+    if (!isfinite(n)) return;
+    const float* values = logits + static_cast<size_t>(row) * vocab;
+    unsigned keys[Items];
+#pragma unroll
+    for (int i = 0; i < Items; ++i) {
+        const int v = (blockIdx.x * Items + i) * 256 + threadIdx.x;
+        keys[i] = ink2h::kNegativeInf;
+        if (v < vocab) {
+            const float z = values[v];
+            if (isfinite(z)) keys[i] = ink2h::rank(tobf(__fsub_rd(z, ink2h::error(coeff[v], n))));
+        }
+    }
+    Sort(temp).SortDescendingBlockedToStriped(keys, 0, 16);
+    if (threadIdx.x < k)
+        parts[(static_cast<size_t>(row) * gridDim.x + blockIdx.x) * k + threadIdx.x] = keys[0];
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor_merge(
+    const uint16_t* __restrict__ parts, const float* __restrict__ norm, unsigned* __restrict__ floor,
+    int tiles, int k) {
+    const int row = blockIdx.x;
+    if (!isfinite(norm[row])) return;
+    const int count = tiles * k, t = threadIdx.x;
+    const uint16_t* values = parts + static_cast<size_t>(row) * count;
+    __shared__ int hist[256], high, rank;
+    hist[t] = 0;
+    __syncthreads();
+    for (int i = t; i < count; i += 256) atomicAdd(hist + (values[i] >> 8), 1);
+    __syncthreads();
+    if (t == 0) {
+        int r = k, h = 255;
+        for (; hist[h] < r; --h) r -= hist[h];
+        high = h;
+        rank = r;
+    }
+    __syncthreads();
+    hist[t] = 0;
+    __syncthreads();
+    for (int i = t; i < count; i += 256) {
+        const unsigned v = values[i];
+        if (v >> 8 == high) atomicAdd(hist + (v & 255), 1);
+    }
+    __syncthreads();
+    if (t == 0) {
+        int r = rank, l = 255;
+        for (; hist[l] < r; --l) r -= hist[l];
+        floor[row] = (high << 8) | l;
+    }
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_select(

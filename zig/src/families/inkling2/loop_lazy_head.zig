@@ -1,4 +1,4 @@
-//! Mini's certified greedy head using an E4M3 proxy, outward score bounds and exact BF16 candidate dots.
+//! Mini's certified top-k head using an E4M3 proxy, outward score bounds and exact BF16 candidate dots.
 
 // Copyright 2026 MiaAI-Lab
 const std = @import("std");
@@ -6,9 +6,28 @@ const cuda = @import("cuda");
 
 pub const max_rows = 128;
 const candidates = 256;
+pub const max_top_k = 64;
+const sampled_candidates = 512;
+const tile = 2048;
 const min_rank = 0x007f; // ordered BF16 bytes for negative infinity
 const max_rank = 0xff80;
 const rank_count = max_rank - min_rank + 1;
+
+pub fn decodeTopK(s: *const @import("lanes").Stream, sampled: bool) u8 {
+    if (s.logprobs != null or s.grammar != null or s.penalties.active()) return 0;
+    if (!sampled) return 1;
+    // Sampled decode with heads >= 2 is faster through BF16 tensor-core unembed than top-k shortlist certification.
+    const allow_sampled = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_LAZY_SAMPLED")) |raw_s|
+        std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
+    else
+        false;
+    if (!allow_sampled) return 0;
+    const sampling = s.sampling orelse return 0;
+    if (sampling.top_k == 0 or sampling.top_k > max_top_k) return 0;
+    // Positive FP32 scaling in this range preserves distinct finite BF16 scores for Mini's logit cap.
+    if (sampling.temperature < 0x1p-16 or sampling.temperature > 0x1p16) return 0;
+    return @intCast(@max(2, sampling.top_k)); // sampled K=1 still needs the BF16 softcap tie set
+}
 
 pub fn enabled() bool {
     return @import("sys").environment.read(bool, "TF_INKLING2_LAZY_HEAD", true) catch false;
@@ -24,7 +43,12 @@ pub fn codeBytes(n: usize, k: usize) usize {
 
 pub fn allocationBytes(n: usize, k: usize) usize {
     if (!eligible(n, k)) return 0;
-    return codeBytes(n, k) + n * 4 + rank_count * 2 + max_rows * (3 * 4 + candidates * 4);
+    return codeBytes(n, k) + n * 4 + 2 * rank_count * 2 +
+        max_rows * (3 * 4 + sampled_candidates * 4 + tiles(n) * max_top_k * 2);
+}
+
+fn tiles(n: usize) usize {
+    return (n + tile - 1) / tile;
 }
 
 fn int(value: usize) i32 {
@@ -98,16 +122,29 @@ fn makeCutoffs(scores: []const f32, suffix: []f32, cutoffs: []u16) !void {
 const Device = struct {
     coeff: u64,
     cutoffs: u64,
+    sampled_cutoffs: u64,
     norm: u64,
     floor: u64,
     counts: u64,
     picks: u64,
+    partials: u64,
 
     fn layout(ptr: u64, n: usize, k: usize) Device {
         const coeff = ptr + codeBytes(n, k);
         const cutoffs = coeff + n * 4;
-        const norm = cutoffs + rank_count * 2;
-        return .{ .coeff = coeff, .cutoffs = cutoffs, .norm = norm, .floor = norm + max_rows * 4, .counts = norm + max_rows * 8, .picks = norm + max_rows * 12 };
+        const sampled_cutoffs = cutoffs + rank_count * 2;
+        const norm = sampled_cutoffs + rank_count * 2;
+        const picks = norm + max_rows * 12;
+        return .{
+            .coeff = coeff,
+            .cutoffs = cutoffs,
+            .sampled_cutoffs = sampled_cutoffs,
+            .norm = norm,
+            .floor = norm + max_rows * 4,
+            .counts = norm + max_rows * 8,
+            .picks = picks,
+            .partials = picks + max_rows * sampled_candidates * 4,
+        };
     }
 };
 
@@ -116,7 +153,7 @@ pub const Head = struct {
     mod: cuda.Module,
     lane: cuda.qmmf.Lane,
     weight: cuda.qmmf.Weight,
-    funcs: [4]cuda.Function,
+    funcs: [6]cuda.Function,
     device: Device,
     cap: f32,
 
@@ -153,6 +190,8 @@ pub const Head = struct {
                 try mod.function("tf_ink2_lazy_floor"),
                 try mod.function("tf_ink2_lazy_select"),
                 try mod.function("tf_ink2_lazy_exact"),
+                try mod.function("tf_ink2_lazy_floor_topk"),
+                try mod.function("tf_ink2_lazy_floor_merge"),
             },
         };
     }
@@ -163,33 +202,50 @@ pub const Head = struct {
         head.buffer.free();
     }
 
-    /// The returned row is for greedy draws only. Every retained logit has the dense head's exact value.
-    pub fn forward(head: *const Head, s: cuda.Stream, x: u64, weights: u64, rows: usize, logits: u64) !void {
-        if (rows == 0 or rows > max_rows) return error.Inkling2FP8HeadShape;
+    /// Every retained logit has the dense head's exact value. K=1 uses the FP32 greedy cutoff.
+    pub fn forward(head: *const Head, s: cuda.Stream, x: u64, weights: u64, rows: usize, logits: u64, top_k: u8) !void {
+        if (rows == 0 or rows > max_rows or top_k == 0 or top_k > max_top_k) return error.Inkling2FP8HeadShape;
         const d = head.device;
         const n = int(head.weight.n);
         const k = int(head.weight.k);
+        const limit: usize = if (top_k == 1) candidates else sampled_candidates;
         var a: cuda.Args = .{};
         a.add(x);
         a.add(k);
         for ([_]u64{ d.norm, d.floor, d.counts }) |p| a.add(p);
-        a.add(int(candidates));
+        a.add(int(limit));
         try go(head.funcs[0], s, rows, 1, &a);
         try head.lane.matmulOut(s, x, head.weight.k, rows, head.weight, logits, .f32, 0);
         a = .{};
-        for ([_]u64{ logits, d.coeff, d.norm, d.floor }) |p| a.add(p);
-        a.add(n);
-        try go(head.funcs[1], s, 96, rows, &a);
+        for ([_]u64{ logits, d.coeff, d.norm }) |p| a.add(p);
+        if (top_k == 1) {
+            a.add(d.floor);
+            a.add(n);
+            try go(head.funcs[1], s, 96, rows, &a);
+        } else {
+            const nt = tiles(head.weight.n);
+            const count = int(@min(top_k, head.weight.n));
+            a.add(d.partials);
+            a.add(n);
+            a.add(count);
+            try go(head.funcs[4], s, nt, rows, &a);
+            a = .{};
+            for ([_]u64{ d.partials, d.norm, d.floor }) |p| a.add(p);
+            a.add(int(nt));
+            a.add(count);
+            try go(head.funcs[5], s, rows, 1, &a);
+        }
         a = .{};
-        for ([_]u64{ logits, d.coeff, d.norm, d.floor, d.cutoffs }) |p| a.add(p);
+        const cutoffs = if (top_k == 1) d.cutoffs else d.sampled_cutoffs;
+        for ([_]u64{ logits, d.coeff, d.norm, d.floor, cutoffs }) |p| a.add(p);
         a.add(n);
         a.add(d.counts);
         a.add(d.picks);
-        a.add(int(candidates));
+        a.add(int(limit));
         try go(head.funcs[2], s, 96, rows, &a);
         a = .{};
         for ([_]u64{ x, weights, logits, d.counts, d.picks }) |p| a.add(p);
-        for ([_]i32{ int(candidates), n, k }) |value| a.add(value);
+        for ([_]i32{ int(limit), n, k }) |value| a.add(value);
         a.add(head.cap);
         try go(head.funcs[3], s, @max(32, 256 / rows), rows, &a);
     }
@@ -213,6 +269,10 @@ fn uploadCutoffs(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, mo
     try device_scores.download(0, std.mem.sliceAsBytes(scores));
     try makeCutoffs(scores, suffix, cutoffs);
     try buf.upload(at, std.mem.sliceAsBytes(cutoffs));
+    // The sampler sees a second BF16 round after the FP32 softcap. Keep ties introduced by that round.
+    for (scores) |*value| value.* = @import("bf16_round").round32(value.*);
+    try makeCutoffs(scores, suffix, cutoffs);
+    try buf.upload(at + rank_count * 2, std.mem.sliceAsBytes(cutoffs));
 }
 
 test "lazy head cutoff retains saturation ties and handles nonmonotone softcaps" {

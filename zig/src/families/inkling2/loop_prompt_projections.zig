@@ -129,6 +129,56 @@ const DenseArgs = extern struct {
 
 const RotateArgs = extern struct { x: u64, suh: u64, xh: u64, x_type: i32, m: i32, k: i32 };
 
+const mx_prefill = @import("loop_exl3_experts.zig");
+const MxWeights = extern struct { strips: u64, weights: u64, stride_k: i64, stride_nb: i64, k: i32, n: i32, k2: i32 };
+const MxRotate = extern struct { x: u64, suh: u64, xh: u64, m: i32, k: i32 };
+const MxProject = extern struct { xh: u64, weights: u64, svh: u64, bias: u64, out: u64, m: i32, k: i32, n: i32 };
+
+fn runMx(mx: mx_prefill.MxDense, s: cuda.Stream, w: Weight, x: u64, out: u64, rows: usize, scratch: cuda.DeviceBuffer) !void {
+    const tiles = w.k / 32 * (w.n / 16);
+    var args: cuda.Args = .{};
+    args.add(MxWeights{
+        .strips = w.trellis,
+        .weights = mx.ptr,
+        .stride_k = @intCast(w.stride_k),
+        .stride_nb = @intCast(w.stride_nb),
+        .k = @intCast(w.k),
+        .n = @intCast(w.n),
+        .k2 = @intCast(w.halves),
+    });
+    try cuda.launch.launch(mx.dequant, .{ .grid = .{ .x = @intCast((tiles + 3) / 4) }, .block = .{ .x = 128 } }, s, &args);
+
+    const tile = mx_prefill.MxDense.tile;
+    const capacity = scratch.len / (w.k + w.k / 32);
+    const chunk = @min(1024, capacity / tile * tile);
+    var row: usize = 0;
+    while (row < rows) : (row += chunk) {
+        const m = @min(chunk, rows - row);
+        args = .{};
+        args.add(MxRotate{ .x = x + row * w.k * 2, .suh = w.suh, .xh = scratch.ptr, .m = @intCast(m), .k = @intCast(w.k) });
+        try cuda.launch.launch(mx.rotate, .{
+            .grid = .{ .x = w.k / 128, .y = @intCast(m) },
+            .block = .{ .x = 32 },
+        }, s, &args);
+        args = .{};
+        args.add(MxProject{
+            .xh = scratch.ptr,
+            .weights = mx.ptr,
+            .svh = w.svh,
+            .bias = w.bias,
+            .out = out + row * w.n * 2,
+            .m = @intCast(m),
+            .k = @intCast(w.k),
+            .n = @intCast(w.n),
+        });
+        try cuda.launch.launch(mx.project, .{
+            .grid = .{ .x = @intCast((m + tile - 1) / tile), .y = w.n / 128 },
+            .block = .{ .x = 256 },
+            .shared = mx_prefill.MxDense.shared,
+        }, s, &args);
+    }
+}
+
 pub const Dense = struct {
     fns: [3]cuda.Function,
 
@@ -161,6 +211,13 @@ pub const Dense = struct {
         var scratch = d.xh orelse return false;
         if (d.z) |partial| {
             if (partial.len > scratch.len) scratch = partial;
+        }
+        const weight_bytes = @as(usize, w.k) * w.n / 512 * mx_prefill.MxDense.tile_bytes;
+        if (weight_bytes <= mx_prefill.MxDense.bytes and scratch.len / (w.k + w.k / 32) >= mx_prefill.MxDense.tile) {
+            if (mx_prefill.denseMxfp8(s)) |mx| {
+                try runMx(mx, s, w, x, out, rows, scratch);
+                return true;
+            }
         }
         const capacity = scratch.len / (w.k * 2);
         const chunk = @min(1024, capacity / tile_rows * tile_rows);

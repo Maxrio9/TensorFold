@@ -2,10 +2,14 @@
 #include "exl3_grouped_prefill.cuh"
 #include "exl3_grouped_short.cuh"
 #include "exl3_resident.cuh"
-#include "exl3_prefill_gm.cuh"
+#include "exl3_prefill_mxfp8.cuh"
 
 extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_8(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_short<true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
 template <bool Mini4>

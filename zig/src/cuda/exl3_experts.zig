@@ -60,6 +60,7 @@ pub const Items = struct {
     plan: grouped.Plan,
     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
     resident: ?Resident = null, // one ordered item per expert
+    vector: bool = false,
 };
 
 fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
@@ -162,6 +163,7 @@ pub const Experts = struct {
     gateup: Function,
     down_combine: Function,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
+    x3ld: ?VectorLoads = null,
     short: ?Function = null, // tf_exl3_grouped_short_2: 8-member items by 128 columns, mul1
     prefill_128: ?Function = null, // 128-member items, shared gate/up and down
     prefill: ?Function = null, // tf_exl3_grouped_prefill_2: 64-member gate/up items by 64 columns, mul1
@@ -170,6 +172,20 @@ pub const Experts = struct {
     plan_rotate: Function = undefined,
     plan_finish: Function = undefined,
     plan_finish_after: Function = undefined, // the same, the clamp on silu's output (experts.Layer.after: Ling)
+
+    pub const VectorLoads = struct {
+        rot: Function,
+        gateup: Function,
+        projection: [3]Function,
+
+        pub fn resolve(experts: Module, batch: Module) !VectorLoads {
+            return .{
+                .rot = try experts.function("tf_exl3_x3ld_rot_in"),
+                .gateup = try experts.function("tf_exl3_x3ld_gateup"),
+                .projection = .{ try batch.function("tf_exl3_x3ld_8"), try experts.function("tf_exl3_x3ld_16"), try experts.function("tf_exl3_x3ld_32") },
+            };
+        }
+    };
 
     pub fn load(d: *const Driver) !Experts {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -248,7 +264,10 @@ pub const Experts = struct {
         const ucount = if (items) it.?.plan.counts else sc.count;
         const members = if (items) it.?.plan.members else sc.members;
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
-        const proj = if (resident) |r| r.down.function else switch (tile) {
+        const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
+            l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
+        const vector = if (use_vector) e.x3ld else null;
+        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,
@@ -290,7 +309,11 @@ pub const Experts = struct {
         r.add(i32d(d));
         r.add(i32d(slots));
         r.add(i32d(l.experts));
-        try launch_.launch(e.rot_in, .{ .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &r);
+        try launch_.launch(if (vector) |v| v.rot else e.rot_in, .{
+            .grid = .{ .x = @intCast(p), .y = @intCast(d / 128), .z = 2 },
+            .block = .{ .x = 32 },
+            .pdl = vector != null,
+        }, s, &r);
 
         var g: launch_.Args = .{};
         g.add(sc.xg);
@@ -318,6 +341,7 @@ pub const Experts = struct {
             .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * g_sk * mtu),
             .block = .{ .x = threads, .y = 1, .z = 1 },
             .shared = if (resident) |r_cfg| r_cfg.gateup.shared else 0,
+            .pdl = vector != null,
         }, s, &g);
 
         var ep: launch_.Args = .{};
@@ -334,7 +358,11 @@ pub const Experts = struct {
         ep.add(l.limit);
         ep.add(l.act_mode);
         if (l.act_mode == 3) for (l.caps) |c| ep.add(c); // tf_exl3_gateup_capped's CappedArgs
-        try launch_.launch(if (l.act_mode == 3) e.capped else e.gateup, .{ .grid = .{ .x = @intCast(p), .y = @intCast(w / 128), .z = 1 }, .block = .{ .x = 32, .y = 1, .z = 1 } }, s, &ep);
+        try launch_.launch(if (vector) |v| v.gateup else if (l.act_mode == 3) e.capped else e.gateup, .{
+            .grid = .{ .x = @intCast(p), .y = @intCast(w / 128) },
+            .block = .{ .x = 32 },
+            .pdl = vector != null,
+        }, s, &ep);
 
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
@@ -362,6 +390,7 @@ pub const Experts = struct {
             .grid = projectionGrid(resident != null, nx, d / if (resident) |r_cfg| r_cfg.down.columns else cols, d_sk * down_tiles),
             .block = .{ .x = threads, .y = 1, .z = 1 },
             .shared = if (resident) |r_cfg| r_cfg.down.shared else 0,
+            .pdl = vector != null,
         }, s, &dn);
 
         var cb: launch_.Args = .{};

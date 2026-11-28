@@ -123,7 +123,10 @@ pub fn scratchBytes(rows_per_pass: usize, bf16_head: bool) usize {
     return size;
 }
 
-const Key = struct { batch: usize, n: usize, sampled: u8 };
+// A single proposal reuses the start of the batch staging area.
+const SingleInputs = extern struct { walk: [block]u32, position: i32 };
+const Single = struct { slot: usize, rule: ?u64 };
+const Key = struct { batch: usize, n: usize, sampled: u8, single: ?Single = null };
 const GraphCache = cuda.graph_cache.Cache(Key);
 
 pub const Drafter = struct {
@@ -145,6 +148,7 @@ pub const Drafter = struct {
     count: usize = 0,
     graph_engine: cuda.graph_cache.CudaEngine,
     graphs: ?GraphCache = null,
+    single_graphs: ?GraphCache = null,
 
     /// Takes ownership of weights on success.
     pub fn init(d: *const cuda.Driver, w: w_.Weights, context: usize, rows_per_pass: usize) !Drafter {
@@ -186,6 +190,8 @@ pub const Drafter = struct {
     pub fn enableGraphs(d: *Drafter, a: std.mem.Allocator) void {
         d.graphs = .init(a, d.graph_engine.engine(), .{ .max = 2 * max_batch });
         d.graphs.?.name = "inkling2 mini dflash2 proposal";
+        d.single_graphs = .init(a, d.graph_engine.engine(), .{ .max = 2 * max_batch });
+        d.single_graphs.?.name = "inkling2 mini dflash2 single proposal";
     }
 
     pub fn reserve(d: *Drafter, count: usize) !void {
@@ -197,6 +203,7 @@ pub const Drafter = struct {
     }
 
     pub fn deinit(d: *Drafter) void {
+        if (d.single_graphs) |*g| g.deinit();
         if (d.graphs) |*g| g.deinit();
         if (d.readback) |*readback| readback.free();
         for (d.sessions[0..d.count]) |*session| session.memory.free();
@@ -263,7 +270,8 @@ pub const Drafter = struct {
 
     fn attend(d: *const Drafter, s: cuda.Stream, session: ?*const Session, i: usize, batch: usize) !void {
         const a = d.scratch;
-        const position = a.inputs + @offsetOf(Inputs, "position");
+        const pos_offset: usize = if (session != null) @offsetOf(SingleInputs, "position") else @offsetOf(Inputs, "position");
+        const position = a.inputs + pos_offset;
         const kv = a.inputs + @offsetOf(Inputs, "kv") + i * @sizeOf(PtrBatch);
         const qk = d.qkArgs(session, i, w_.heads, 0);
         const at: dsp.AttnArgs = .{
@@ -334,7 +342,6 @@ pub const Drafter = struct {
         m: *const engine.Model,
         k: *const engine.Kernels,
         key: Key,
-        legacy: ?Proposal,
 
         fn run(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
             const b: *Block = @ptrCast(@alignCast(ptr));
@@ -342,7 +349,7 @@ pub const Drafter = struct {
             const a = d.scratch;
             const k = &b.k.glue;
             const target = b.m.w.c.text;
-            const session = if (b.legacy) |r| &d.sessions[r.slot] else null;
+            const session = if (b.key.single) |r| &d.sessions[r.slot] else null;
             const serial = session != null;
             const batch = b.key.batch;
             const rows = batch * block;
@@ -383,8 +390,8 @@ pub const Drafter = struct {
                 var sampled = b.key.sampled;
                 while (sampled != 0) : (sampled &= sampled - 1) {
                     const lane: usize = @ctz(sampled);
-                    const rule = if (b.legacy) |r| r.rule.? else a.rules + lane * @sizeOf(Rule);
-                    const position = a.inputs + @offsetOf(Inputs, "position") + lane * 4;
+                    const rule = if (b.key.single) |r| r.rule.? else a.rules + lane * @sizeOf(Rule);
+                    const position = a.inputs + if (serial) @offsetOf(SingleInputs, "position") else @offsetOf(Inputs, "position") + lane * 4;
                     try b.k.draws.draw(
                         s,
                         a.scores + lane * w_.top_k * 2,
@@ -403,23 +410,25 @@ pub const Drafter = struct {
     };
 
     pub fn propose(d: *Drafter, slot: usize, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, pending: u32, n: usize, rule: ?u64) !void {
-        const legacy: Proposal = .{ .slot = slot, .pending = pending, .n = n, .rule = rule };
-        try d.proposeGroup(m, k, s, &.{legacy}, legacy);
+        try d.proposeGroup(m, k, s, &.{.{ .slot = slot, .pending = pending, .n = n, .rule = rule }}, false);
     }
 
     pub fn proposeBatch(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal) !void {
         if (proposals.len == 0) return;
-        try d.proposeGroup(m, k, s, proposals, null);
+        try d.proposeGroup(m, k, s, proposals, true);
     }
 
-    fn proposeGroup(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal, legacy: ?Proposal) !void {
-        var inputs: Inputs = std.mem.zeroes(Inputs);
-        const key = try d.batchInputs(proposals, &inputs);
+    fn proposeGroup(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal, cached: bool) !void {
         const a = d.scratch;
-        try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
-        var b: Block = .{ .d = d, .m = m, .k = k, .key = key, .legacy = legacy };
-        const graphs = if (legacy == null and d.graphs != null) &d.graphs.? else null;
-        if (graphs) |g| _ = try g.run(key, s, 0, .{ .ctx = &b, .run = Block.run }) else try Block.run(&b, s);
+        const key = if (proposals.len == 1) try d.singleInputs(s, proposals[0]) else blk: {
+            var inputs: Inputs = std.mem.zeroes(Inputs);
+            const key = try d.batchInputs(proposals, &inputs);
+            try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
+            break :blk key;
+        };
+        var b: Block = .{ .d = d, .m = m, .k = k, .key = key };
+        const graphs = if (key.single != null) &d.single_graphs else &d.graphs;
+        if (cached and graphs.* != null) _ = try graphs.*.?.run(key, s, 0, .{ .ctx = &b, .run = Block.run }) else try Block.run(&b, s);
 
         if (d.readback == null) d.readback = try cuda.HostBuffer.alloc(d.memory.d, @sizeOf(@FieldType(Inputs, "walk")));
         const readback = d.readback.?;
@@ -441,6 +450,18 @@ pub const Drafter = struct {
             @memcpy(session.held[0..key.n], row[1..end]);
             session.held_len = key.n;
         }
+    }
+
+    fn singleInputs(d: *const Drafter, s: cuda.Stream, r: Proposal) !Key {
+        if (r.slot >= d.count) return error.BadDraftBatch;
+        if (r.n == 0 or r.n > depth) return error.BadDraftDepth;
+        const end = d.sessions[r.slot].end;
+        if (end == 0 or end > std.math.maxInt(i32) - block) return error.BadDraftDepth;
+        var input: SingleInputs = .{ .walk = @splat(w_.mask), .position = @intCast(end) };
+        input.walk[0] = r.pending;
+        try cuda.copy_source.enqueue(d.memory.d, d.scratch.inputs, std.mem.asBytes(&input), s);
+        const rule = if ((r.rule orelse 0) != 0) r.rule else null;
+        return .{ .batch = 1, .n = r.n, .sampled = @intFromBool(rule != null), .single = .{ .slot = r.slot, .rule = rule } };
     }
 
     fn batchInputs(d: *const Drafter, proposals: []const Proposal, inputs: *Inputs) !Key {

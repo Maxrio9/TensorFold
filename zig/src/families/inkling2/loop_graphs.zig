@@ -26,7 +26,7 @@ pub const Graphs = struct {
         g.cache.deinit();
     }
 
-    pub fn forward(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, chains: []const round.Chain, heads: usize, taps: bool, lazy: bool) !void {
+    pub fn forward(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, chains: []const round.Chain, heads: usize, taps: bool, lazy_k: u8) !void {
         const Body = struct {
             model: *engine.Model,
             kernels: *engine.Kernels,
@@ -37,13 +37,13 @@ pub const Graphs = struct {
                 try round.execute(b.model, b.kernels, stream, b.shape);
             }
         };
-        const shape = try round.prepareDecode(m, s, chains, heads, taps, lazy);
+        const shape = try round.prepareDecode(m, s, chains, heads, taps, lazy_k);
         var body: Body = .{ .model = m, .kernels = k, .shape = shape };
         const cache = if (shape.count > 1 and shape.rows > shape.count and g.verify_cache != null) &g.verify_cache.? else &g.cache;
         _ = try cache.run(shape, s, 0, .{ .ctx = &body, .run = Body.run });
     }
 
-    pub fn warm(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, width: usize, record: bool, lazy: bool) !void {
+    pub fn warm(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, width: usize, record: bool, lazy_k: u8) !void {
         if (!g.cache.settings.on or width > m.context) return;
         const zeros: [engine.window_rows]u32 = @splat(0);
         try m.reset(s);
@@ -51,22 +51,22 @@ pub const Graphs = struct {
         try s.synchronize();
         try m.reset(s);
         const chain: round.Chain = .{ .slot = m.slot, .position = 0, .tokens = zeros[0..width], .record = record };
-        try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy);
+        try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy_k);
         try s.synchronize();
         try m.reset(s);
     }
 
     /// Price warmed greedy verify graphs so the first request does not learn their capture time.
-    pub fn price(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, io: std.Io, width: usize, lazy: bool, samples: usize) !f64 {
+    pub fn price(g: *Graphs, m: *engine.Model, k: *engine.Kernels, s: cuda.Stream, io: std.Io, width: usize, lazy_k: u8, samples: usize) !f64 {
         const zeros: [engine.window_rows]u32 = @splat(0);
         const chain: round.Chain = .{ .slot = m.slot, .position = 0, .tokens = zeros[0..width], .record = width > 1 };
-        try g.warm(m, k, s, width, chain.record, lazy);
+        try g.warm(m, k, s, width, chain.record, lazy_k);
         var times: [3]f64 = undefined;
         for (times[0..samples]) |*ms| {
             try m.reset(s);
             try s.synchronize();
             const t = std.Io.Clock.awake.now(io);
-            try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy);
+            try g.forward(m, k, s, &.{chain}, width, m.capture_taps, lazy_k);
             try s.synchronize();
             ms.* = elapsed(io, t);
         }

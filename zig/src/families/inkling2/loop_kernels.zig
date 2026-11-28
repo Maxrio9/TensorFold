@@ -75,6 +75,13 @@ pub const Kernels = struct {
 
     pub fn projectAttention(k: *Kernels, s: cuda.Stream, p: pack.Projections, x: [3]u64, out: [4]u64, rows: usize, prompt: bool) !void {
         const d = &k.dense.?;
+        if ((!prompt or rows <= 16) and try d.decodeSegments(
+            s,
+            .{ p.q, p.k, p.v, p.gate },
+            .{ x[0], x[1], x[2], x[0] },
+            out,
+            rows,
+        )) return;
         const qg = [2]cuda.exl3.Weight{ p.q, p.gate };
         const kv = [2]cuda.exl3.Weight{ p.k, p.v };
         const use_dense = k.prompt_dense != null and (prompt_projections.Dense.match(d, p.q) or
@@ -113,6 +120,7 @@ pub const Kernels = struct {
 pub fn reserveProjections(dense: anytype, s: cuda.Stream, p: pack.Projections) !void {
     for ([_]cuda.exl3.Weight{ p.q, p.k, p.v, p.o, p.gate }) |w| try dense.reserve(s, w);
     try dense.reserveGroup(s, &.{ p.q, p.k, p.v });
+    try dense.reserveSegments(s, .{ p.q, p.k, p.v, p.gate });
     const qg = [2]cuda.exl3.Weight{ p.q, p.gate };
     const kv = [2]cuda.exl3.Weight{ p.k, p.v };
     if (prompt_projections.enabled() and prompt_projections.compatible(qg) and prompt_projections.compatible(kv)) {

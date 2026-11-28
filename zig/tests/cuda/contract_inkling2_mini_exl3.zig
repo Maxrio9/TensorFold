@@ -82,12 +82,20 @@ pub fn run(gpu: check.Gpu) !void {
     };
 
     if (k.batch) |batch| k.main.prefill_128 = try batch.function("tf_exl3_grouped_prefill_128_2");
-    for ([_]usize{ 1, 4, 8, 17, 512, 1025, 2048 }) |rows| {
-        try compare(gpu, s, &k, l, caps, random, rows);
+    for ([_]usize{ 1, 4, 8, 17, 32, 64, 128, 512, 1025, 2048 }) |rows| {
+        try compare(gpu, s, &k, l, caps, random, rows, .{ .lo = 6, .hi = 8 });
     }
+    for (&ptr_table, &half_table, &words) |*p, *h, w| {
+        @memset(p, w[2].ptr);
+        @memset(h, 8);
+    }
+    try ptrs.upload(0, std.mem.asBytes(&ptr_table));
+    try halves.upload(0, std.mem.asBytes(&half_table));
+    for ([_]usize{ 1, 4, 8, 17, 32, 64, 128 }) |rows|
+        try compare(gpu, s, &k, l, caps, random, rows, .{ .lo = 8, .hi = 8 });
 }
 
-fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kernels, l: ex.Layer, caps: ink.loop_exl3_experts.Caps, random: std.Random, rows: usize) !void {
+fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kernels, l: ex.Layer, caps: ink.loop_exl3_experts.Caps, random: std.Random, rows: usize, bits: ink.loop_exl3_experts.Bits) !void {
     const a = gpu.gpa;
     const inputs = try a.alloc(f16, rows * hidden);
     defer a.free(inputs);
@@ -113,7 +121,7 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
     defer got.free();
     try k.main.run(s, l, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, want.ptr, sc);
-    try ink.loop_exl3_experts.run(k, s, l, caps, .{ .lo = 6, .hi = 8 }, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
+    try ink.loop_exl3_experts.run(k, s, l, caps, bits, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
     try s.synchronize();
     const wr = try a.alloc(f32, rows * hidden);
     defer a.free(wr);
@@ -121,6 +129,11 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
     defer a.free(gr);
     try want.download(0, std.mem.sliceAsBytes(wr));
     try got.download(0, std.mem.sliceAsBytes(gr));
+    if (rows <= 128) {
+        try check.sameBytes("x3ld vs tf_exl3_grouped_2", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
+        check.pass("x3ld byte-equal rows={d}, K2={d}..{d}", .{ rows, bits.lo, bits.hi });
+        return;
+    }
     var max_err: f32 = 0;
     var max_out: f32 = 0;
     for (wr, gr) |w, g| {
