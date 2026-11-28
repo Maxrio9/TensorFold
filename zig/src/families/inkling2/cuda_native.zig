@@ -45,7 +45,7 @@ pub const Options = struct {
     drafts: bool,
     loopcd_hidden: f32 = 0,
     last_loop_kv: bool = false,
-    host_embed: bool = false,
+    host_embed: ?bool = null,
     kv8: bool = true,
     segments: usize = 1,
     slide: bool = false,
@@ -263,8 +263,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     defer if (bits) |*b| b.deinit();
     var moved = false;
     const last_loop = loop.lastLoopKv(o.last_loop_kv);
-    const host_embed = loop.hostEmbed(o.host_embed);
-    const unified = host_embed and (try ctx.attribute(.integrated)) != 0;
+    const unified = (try ctx.attribute(.integrated)) != 0;
+    const host_embed = loop.hostEmbed(o.host_embed, unified);
     const before_weights = cuda.usage(false).device;
     var w = try weights.load(gpa, ctx.d, &ck, &c, p, if (bits) |b| try pack.bitsMap(b.value) else null, host_embed, unified);
     errdefer if (!moved) w.deinit();

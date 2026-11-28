@@ -22,8 +22,9 @@ pub fn lastLoopKv(flag: bool) bool {
     return flag or (@import("sys").environment.read(bool, "TF_INKLING2_LAST_LOOP_KV", false) catch false);
 }
 
-pub fn hostEmbed(flag: bool) bool {
-    return flag or (@import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", false) catch false);
+pub fn hostEmbed(flag: ?bool, unified: bool) bool {
+    if (flag) |v| return v;
+    return @import("sys").environment.read(bool, "TF_INKLING2_HOST_EMBED", !unified) catch !unified;
 }
 
 pub const CacheFormat = enum {

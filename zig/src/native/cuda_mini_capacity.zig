@@ -25,7 +25,7 @@ pub const Query = struct {
     cache_entries: usize = kv.most_snaps,
     loopcd_hidden: f32 = 0,
     last_loop_kv: bool = false,
-    host_embed: bool = false,
+    host_embed: ?bool = null,
 };
 
 pub const Result = struct {
@@ -59,6 +59,8 @@ pub const Report = struct {
     model_cap: u32,
     drafts: bool,
     drafter: ?[]const u8,
+    last_loop_kv: bool = false,
+    host_embed: bool = false,
     maximum: ?u32,
     rounded_down: ?u32,
     model_cap_binds: ?bool,
@@ -202,10 +204,14 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
         return null;
     };
     ck.last_loop_kv = q.last_loop_kv or ck.last_loop_kv;
-    const host_savings = ck.placeHostEmbed(mini.loop.hostEmbed(q.host_embed), before.unified);
+    const host_embed = mini.loop.hostEmbed(q.host_embed, before.unified);
+    const host_savings = ck.placeHostEmbed(host_embed, before.unified);
     var selected = q;
     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
-    return try search(a, &ck, before, weight_check - host_savings, selected);
+    var report = try search(a, &ck, before, weight_check - host_savings, selected);
+    report.last_loop_kv = ck.last_loop_kv;
+    report.host_embed = host_embed;
+    return report;
 }
 
 /// Set the exact same plan used by `plan --device-mib` on the native model opener.
@@ -214,7 +220,7 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
         problem.* = mini.native.explain(null, error.Inkling2TooManyStreams).?;
         return false;
     }
-    opts.host_embed = mini.loop.hostEmbed(opts.host_embed);
+    opts.host_embed = mini.loop.hostEmbed(opts.host_embed, before.unified);
     const q: Query = .{
         .parallel = @min(o.lanes, max_streams),
         .parallel_fixed = o.lanes_fixed,
@@ -416,6 +422,10 @@ test "Mini capacity: host embedding saves device bytes only on discrete GPUs" {
     const ck = try mini.capacity.testCheckpoint(a);
     const q: Query = .{ .parallel = 1, .context = 4096, .cache_entries = 0 };
     const gib = 1 << 30;
+    try std.testing.expect(mini.loop.hostEmbed(null, false));
+    try std.testing.expect(!mini.loop.hostEmbed(null, true));
+    try std.testing.expect(!mini.loop.hostEmbed(false, false));
+    try std.testing.expect(mini.loop.hostEmbed(true, true));
     for ([_]bool{ false, true }) |unified| {
         const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = unified };
         const off = (try search(a, &ck, pool, ck.checkpoint_bytes, q)).result;

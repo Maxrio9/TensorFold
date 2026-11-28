@@ -26,7 +26,7 @@ pub const Options = struct {
     unified: bool = false,
     no_drafts: bool = false,
     last_loop_kv: bool = false,
-    host_embed: bool = false,
+    host_embed: ?bool = null,
     drafter: ?[]const u8 = null,
     vision: bool = false,
     image_tokens: u32 = 4096,
@@ -59,6 +59,8 @@ pub fn parse(args: []const []const u8) ?Options {
             o.last_loop_kv = true;
         } else if (eql(u8, flag, "--host-embed")) {
             o.host_embed = true;
+        } else if (eql(u8, flag, "--no-host-embed")) {
+            o.host_embed = false;
         } else if (eql(u8, flag, "--vision")) {
             o.vision = true;
         } else if (eql(u8, flag, "--json")) {
@@ -231,6 +233,10 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
         try j.write(r.drafts);
         try j.objectField("drafter");
         try j.write(r.drafter);
+        try j.objectField("last_loop_kv");
+        try j.write(r.last_loop_kv);
+        try j.objectField("host_embed");
+        try j.write(r.host_embed);
         try j.objectField("model_cap");
         try j.write(r.model_cap);
         try j.objectField("maximum");

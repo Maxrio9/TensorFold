@@ -288,7 +288,7 @@ fn openWith(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, asked: a
     var mini_plan: mini_capacity.Startup = .{ .a = a, .io = io, .request = o, .before = before, .capability = capability, .problem = problem };
     if (comptime F == @import("inkling2").native) if (!try mini_plan.admit(&opts)) return null;
     if (@hasField(F.Options, "room")) opts.room = .{ .ctx = &probe, .read = Probe.read };
-    const offloaded = if (comptime F == @import("inkling2").native) opts.host_embed and !before.unified else false;
+    const offloaded = if (comptime F == @import("inkling2").native) (opts.host_embed orelse false) and !before.unified else false;
     if (if (offloaded) null else try family_memory.weightRefusal(a, weights, before, held0)) |why| {
         problem.* = why;
         return null;
