@@ -188,11 +188,10 @@ __device__ __forceinline__ void store2(const Args& a, long long row, int col, fl
 
 // -- the kernel -----------------------------------------------------------------------------------------------------
 template <int K2, bool LANES, class C>
-__global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_kernel(const Args a) {
+__device__ __forceinline__ void pfd_body(const Args a, unsigned char* smem) {
     using L = Lay<K2, LANES, C>;
     constexpr int BM = C::BM, KS = C::KS, NST = C::NST, CPR = C::CPR, LDA = C::LDA, MT = C::MT, NT = C::NT;
     constexpr int TW = L::TW;
-    extern __shared__ __align__(128) unsigned char smem[];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int wm = warp / C::WN, wn = warp % C::WN;
     const int g = lane >> 2, t = lane & 3;
@@ -353,6 +352,12 @@ __global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_ker
         bar_sync();
         bar_sync();
     }
+}
+
+template <int K2, bool LANES, class C>
+__global__ void __launch_bounds__(C::THREADS, (Lay<K2, LANES, C>::MINB)) pfd_kernel(const Args a) {
+    extern __shared__ __align__(128) unsigned char smem[];
+    pfd_body<K2, LANES, C>(a, smem);
 }
 
 // Tests: W_q [K, N] fp16 read back through the kernel's decode; one CTA a (k step pair, 128-column block), 4 warps

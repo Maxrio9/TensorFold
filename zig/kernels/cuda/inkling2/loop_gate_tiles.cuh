@@ -1,94 +1,53 @@
 // Prompt controller tiles. Included after the reference controller's numeric helpers.
 #pragma once
 
+#include "bf16_tiles.cuh"
+
 namespace ink2l {
 
 constexpr int GateCols = 2304;
-constexpr int GateTileRows = 8;
-constexpr int GateTileRanks = 8;
 constexpr int GateChains = 256;
 
 __device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
-    __shared__ __align__(16) uint16_t x[GateTileRows][GateChains], w[GateTileRanks][GateChains];
-    __shared__ float partial[GateTileRows * GateTileRanks][GateChains / 32];
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int r0 = blockIdx.x * GateTileRows, o0 = blockIdx.y * GateTileRanks;
-    // Each thread owns the same strided K chain it held in a 256-thread reference block.
-    float sum[GateTileRows][GateTileRanks] = {};
-    for (int k0 = 0; k0 < 2 * GateCols; k0 += GateChains) {
-        __syncthreads();
-        for (int v = tid; v < (GateTileRows + GateTileRanks) * GateChains / 8; v += GateChains) {
-            const int line = v / (GateChains / 8), k = (v % (GateChains / 8)) * 8;
-            const bool weight = line >= GateTileRows;
-            const int src = weight ? o0 + line - GateTileRows : r0 + line;
-            const uint4 data = weight || src < rows
-                ? *reinterpret_cast<const uint4*>((weight ? down : prepared) + size_t(src) * (2 * GateCols) + k0 + k)
-                : make_uint4(0, 0, 0, 0);
-            *reinterpret_cast<uint4*>((weight ? w[line - GateTileRows] : x[line]) + k) = data;
-        }
-        __syncthreads();
-        float xs[GateTileRows], ws[GateTileRanks];
+    using namespace ink2gemm;
+    Acc acc = {};
+    dot(prepared, down, rows, kRank, 2 * GateCols, acc);
 #pragma unroll
-        for (int m = 0; m < GateTileRows; ++m) xs[m] = bf(x[m][tid]);
+    for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-        for (int n = 0; n < GateTileRanks; ++n) ws[n] = bf(w[n][tid]);
+        for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
-        for (int m = 0; m < GateTileRows; ++m)
-#pragma unroll
-            for (int n = 0; n < GateTileRanks; ++n) sum[m][n] = __fmaf_rn(ws[n], xs[m], sum[m][n]);
-    }
-#pragma unroll
-    for (int m = 0; m < GateTileRows; ++m)
-#pragma unroll
-        for (int n = 0; n < GateTileRanks; ++n) {
-            const float s = warpSum(sum[m][n]);
-            if (lane == 0) partial[m * GateTileRanks + n][warp] = s;
-        }
-    __syncthreads();
-    for (int v = warp; v < GateTileRows * GateTileRanks; v += GateChains / 32) {
-        const float s = warpSum(lane < GateChains / 32 ? partial[v][lane] : 0.0f);
-        const int row = r0 + v / GateTileRanks, rank = o0 + v % GateTileRanks;
-        if (lane == 0 && row < rows) zeta[size_t(row) * kRank + rank] = tobf(s);
-    }
+            for (int e = 0; e < 4; ++e) {
+                const int r = row(mi, e);
+                if (r < rows) zeta[size_t(r) * kRank + col(ni, e)] = tobf(acc[mi][ni][e]);
+            }
 }
 
-constexpr int GateUpRows = 8;
-constexpr int GateUpCols = 128;
-
-// A lane reuses its rank-weight vectors across eight rows, in the original rank order.
 __device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,
                             const uint16_t* forget, const uint16_t* gain, float* out, int rows) {
-    __shared__ float z[GateUpRows][kRank];
-    const int r0 = blockIdx.x * GateUpRows, col = blockIdx.y * GateUpCols + threadIdx.x;
-    for (int i = threadIdx.x; i < GateUpRows * kRank; i += GateUpCols)
-        z[i / kRank][i % kRank] = r0 + i / kRank < rows ? bf(zeta[size_t(r0) * kRank + i]) : 0.0f;
+    using namespace ink2gemm;
+    __shared__ __align__(16) Plane a, f, g;
+    load(a, zeta, blockIdx.x * kTile, rows, kRank, 0);
+    load(f, forget, blockIdx.y * kTile, GateCols, kRank, 0);
+    load(g, gain, blockIdx.y * kTile, GateCols, kRank, 0);
+    tf_common::cp_commit();
+    tf_common::cp_wait<0>();
     __syncthreads();
-    const auto* f = reinterpret_cast<const uint4*>(forget + size_t(col) * kRank);
-    const auto* g = reinterpret_cast<const uint4*>(gain + size_t(col) * kRank);
-    float sf[GateUpRows] = {}, sg[GateUpRows] = {};
+    Acc sf = {}, sg = {};
+    multiply(a, f, sf, &g, &sg);
 #pragma unroll
-    for (int q = 0; q < kRank / 8; ++q) {
-        const uint4 fq = __ldg(f + q), gq = __ldg(g + q);
-        const uint32_t fw[4] = {fq.x, fq.y, fq.z, fq.w}, gw[4] = {gq.x, gq.y, gq.z, gq.w};
+    for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
-        for (int t = 0; t < 8; ++t) {
-            const float fb = bf(static_cast<uint16_t>(fw[t >> 1] >> (16 * (t & 1))));
-            const float gb = bf(static_cast<uint16_t>(gw[t >> 1] >> (16 * (t & 1))));
+        for (int ni = 0; ni < 4; ++ni)
 #pragma unroll
-            for (int r = 0; r < GateUpRows; ++r) {
-                sf[r] = __fmaf_rn(fb, z[r][8 * q + t], sf[r]);
-                sg[r] = __fmaf_rn(gb, z[r][8 * q + t], sg[r]);
+            for (int e = 0; e < 4; ++e) {
+                const int r = row(mi, e);
+                if (r >= rows) continue;
+                const size_t i = size_t(r) * GateCols + col(ni, e);
+                const float old = __fmul_rn(__fsub_rn(1.0f, tanhf(sf[mi][ni][e])), h[i]);
+                const float added = __fmul_rn(tanhf(sg[mi][ni][e]), m[i]);
+                out[i] = __fadd_rn(old, added);
             }
-        }
-    }
-#pragma unroll
-    for (int r = 0; r < GateUpRows; ++r) {
-        if (r0 + r >= rows) continue;
-        const size_t i = size_t(r0 + r) * GateCols + col;
-        const float old = __fmul_rn(__fsub_rn(1.0f, tanhf(sf[r])), h[i]);
-        const float added = __fmul_rn(tanhf(sg[r]), m[i]);
-        out[i] = __fadd_rn(old, added);
-    }
 }
 
 // A prompt row shares the same two normalized banks among its four controller messages.

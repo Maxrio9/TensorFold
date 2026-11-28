@@ -136,7 +136,7 @@ struct AttnArgs {
 
 // A block's rows against keys [lo, hi], unmasked (the block sees itself whole); a 1,024-key chunk and key head a block.
 template<bool sliding>
-__device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window) {
+__device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window, int chunk_stride = 0) {
     using namespace ink2d;
     __shared__ float sq[kMaxQ][kD];
     __shared__ uint16_t sk[kKT][kD + 8];
@@ -211,7 +211,8 @@ __device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window) 
     for (int r = 0; r < kMaxQ / 2; ++r) {
         const int qi = half * (kMaxQ / 2) + r;
         if (qi >= nq) break;
-        const size_t rh = static_cast<size_t>(blockIdx.x) * nqt + (qi / g) * a.hq + j * g + qi % g;
+        const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
+            + (qi / g) * a.hq + j * g + qi % g;
         a.po[rh * kD + d] = o[r];
         if (d == 0) {
             a.pml[rh * 2] = sm[qi];

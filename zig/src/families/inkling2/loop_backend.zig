@@ -94,10 +94,8 @@ pub const Backend = struct {
         }
         try g.warm(b.m, b.k, b.s, 1, false, false);
         const d = if (b.drafter) |*d| d else return;
-        if (d.* == .dflash2) {
-            const shared = if (try b.d.currentCapability() == 121) @as(u32, 4) else 2;
-            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", shared);
-        }
+        if (d.* == .dflash2)
+            b.shared_block_streams = try environment.read(u32, "TF_INKLING2_DFLASH2_SHARED", draft_runtime.max_batch);
         d.enableGraphs(b.gpa);
         b.m.taps = d.taps();
         b.m.capture_taps = true;
@@ -113,11 +111,12 @@ pub const Backend = struct {
                 session.reset();
                 try d.absorb(0, &b.k.glue, b.s, b.m.taps.?.buffer, 0, width, b.m.w.c.text.eps);
                 try b.s.synchronize();
-                if (d.* == .dflash2) try d.propose(0, b.m, b.k, b.s, 0, width - 1, null);
+                const proposal: draft_runtime.Drafter.Proposal = .{ .slot = 0, .pending = 0, .n = width - 1, .rule = null };
+                if (d.* == .dflash2) try d.proposeBatch(b.m, b.k, b.s, &.{proposal});
                 var times: [3]f64 = undefined;
                 for (times[0..samples]) |*ms| {
                     const t = std.Io.Clock.awake.now(io);
-                    try d.propose(0, b.m, b.k, b.s, 0, width - 1, null);
+                    try d.proposeBatch(b.m, b.k, b.s, &.{proposal});
                     ms.* = graph.elapsed(io, t);
                 }
                 propose_ms = graph.median(times[0..samples]);
@@ -209,8 +208,13 @@ pub const Backend = struct {
 
     pub fn facts(b: *const Backend) lanes.Model {
         const drafting = b.drafter != null;
+        const batched = drafting and b.drafter.? == .dflash2;
+        const shared: f64 = @floatFromInt(std.math.clamp(b.shared_block_streams, 1, draft_runtime.max_batch));
+        // The guard multiplies this seed by its proposed-stream count, then learns the observed batch cost per stream.
+        const step = if (batched and shared > 1) b.propose_ms * 1.3 / shared else b.propose_ms;
         return .{
-            .fixed_draft_block = if (b.drafter) |d| d == .dflash2 else false,
+            .fixed_draft_block = batched,
+            .draft_streams = batched,
             .exact_width = window_rows,
             .gpu_tokens = false,
             .mtp = drafting,
@@ -223,7 +227,7 @@ pub const Backend = struct {
             .window_costs = b.costs[0..b.priced_width],
             .window_costs_lone = drafting,
             .shared_costs = b.shared_costs[0..b.priced_width],
-            .shared_step_ms = if (drafting) b.propose_ms else null,
+            .shared_step_ms = if (drafting) step else null,
             .learn_row_costs = drafting,
             .copy_drafts = !drafting,
             .hidden_rows = true,
@@ -526,15 +530,20 @@ pub const Backend = struct {
 
     fn draft(ptr: *anyopaque, requests: []const be.DraftRequest) anyerror!void {
         const b = self(ptr);
-        for (requests) |r| try b.draftOne(r);
+        var storage: [engine.max_slots]draft_runtime.Drafter.Proposal = undefined;
+        var proposals = std.ArrayList(draft_runtime.Drafter.Proposal).initBuffer(&storage);
+        for (requests) |r| if (try b.draftRequest(r)) |proposal| {
+            if (b.drafter.? == .dflash2) try proposals.appendBounded(proposal) else try b.drafter.?.propose(b.m.slot, b.m, b.k, b.s, proposal.pending, proposal.n, proposal.rule);
+        };
+        if (proposals.items.len != 0) try b.drafter.?.proposeBatch(b.m, b.k, b.s, proposals.items);
     }
 
-    fn draftOne(b: *Backend, r: be.DraftRequest) !void {
+    fn draftRequest(b: *Backend, r: be.DraftRequest) !?draft_runtime.Drafter.Proposal {
         if (r.lanes != null) return error.ChainsOnly;
         const l = try b.laneOf(r.stream);
         const d = if (b.m.capture_taps) &b.drafter.? else {
             if (r.depth != 0) return error.NoDraftHead;
-            return;
+            return null;
         };
         const session = d.session(b.m.slot);
         const pending = if (r.rows) |rows| blk: {
@@ -551,10 +560,10 @@ pub const Backend = struct {
             break :blk r.follow[rows.len - 1];
         } else blk: {
             if (r.position != l.len + 1) return error.PositionMismatch;
-            if (r.depth == 0) return;
+            if (r.depth == 0) return null;
             break :blk try b.feed(r.first orelse return error.NoFirstToken);
         };
-        if (r.depth != 0) try d.propose(b.m.slot, b.m, b.k, b.s, pending, r.depth, if (l.sampled) l.rule else null);
+        return if (r.depth == 0) null else .{ .slot = b.m.slot, .pending = pending, .n = r.depth, .rule = if (l.sampled) l.rule else null };
     }
 
     pub fn stateLane(b: *Backend, owner: ?*anyopaque) !*Lane {

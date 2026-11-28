@@ -118,7 +118,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const ink2l::A
     ink2l::ar(a);
 }
 
-#if __CUDA_ARCH__ == 1210
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const ink2l::ArArgs a) {
     ink2l::ar<3>(a);
 }
@@ -399,10 +399,10 @@ extern "C" __global__ void __launch_bounds__(64)
     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
 }
 
-#if __CUDA_ARCH__ == 1210
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 #include "loop_gate_tiles.cuh"
 
-extern "C" __global__ void __launch_bounds__(256)
+extern "C" __global__ void __launch_bounds__(128)
     tf_ink2_loop_gate_down_tiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
     ink2l::gateDownTiles(prepared, down, zeta, rows);
 }

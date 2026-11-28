@@ -2,6 +2,7 @@
 #include "exl3_grouped_prefill.cuh"
 #include "exl3_grouped_short.cuh"
 #include "exl3_resident.cuh"
+#include "exl3_prefill_gm.cuh"
 
 extern "C" __global__ void tf_exl3_grouped_short_2(tf_exl3::GroupedArgs a) {
     tf_exl3::grouped_short(a, blockIdx.x, blockIdx.y, blockIdx.z);
@@ -52,3 +53,24 @@ extern "C" __global__ void tf_ink2_exl3_resident_down(tf_exl3::GroupedArgs a) {
     ink2_resident::project<1152, 2304, 1, 2>(a);
 }
 #endif
+
+extern "C" __global__ void tf_ink2_exl3_rot_f16(ink2_gm::RotArgs a) {
+    ink2_gm::rotate<false>(a);
+}
+
+extern "C" __global__ void tf_ink2_exl3_rot_mxfp8(ink2_gm::RotArgs a) {
+    ink2_gm::rotate<true>(a);
+}
+
+#define INK2_GM_ENTRY(NAME, MATS, MX)                                                                  \
+    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) {    \
+        extern __shared__ __align__(16) uint8_t ring[];                                                 \
+        __shared__ int members[ink2_gm::BM];                                                           \
+        ink2_gm::project<MATS, MX>(a, ring, members);                                                   \
+    }
+
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true)
+#undef INK2_GM_ENTRY

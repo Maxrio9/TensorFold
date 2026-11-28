@@ -43,6 +43,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
     .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
+    .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },
     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables paired Mini EXL3 prompt projections)" },
     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables 128-member Mini EXL3 prompt expert blocks)" },

@@ -313,13 +313,14 @@ test "Mini capacity: four-stream DFlash2 reports its own weight, KV, scratch and
     const gib = 1 << 30;
     const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = false };
     const q: Query = .{ .parallel = 4, .context = 8704, .format = .fp8, .cache_entries = 0 };
-    for ([_]struct { weights: u64, ready: u64 }{
-        .{ .weights = 989_966_848, .ready = 17_102_791_408 },
-        .{ .weights = 988_977_664, .ready = 17_101_802_224 },
-        .{ .weights = 624_644_608, .ready = 16_737_469_168 },
-        .{ .weights = 623_655_424, .ready = 16_736_479_984 },
+    for ([_]struct { weights: u64, ready: u64, fp8_head: bool }{
+        .{ .weights = 989_966_848, .ready = 17_102_791_408, .fp8_head = false },
+        .{ .weights = 988_977_664, .ready = 17_101_802_224, .fp8_head = false },
+        .{ .weights = 624_644_608, .ready = 16_737_469_168, .fp8_head = true },
+        .{ .weights = 623_655_424, .ready = 16_736_479_984, .fp8_head = true },
     }) |row| {
         ck.draft_arena = row.weights;
+        ck.draft_fp8_head = row.fp8_head;
         const r = try search(a, &ck, pool, ck.checkpoint_bytes, q);
         const c = r.result.components.?;
         try std.testing.expect(r.drafts);
@@ -327,10 +328,13 @@ test "Mini capacity: four-stream DFlash2 reports its own weight, KV, scratch and
         try std.testing.expectEqual(row.weights, c.drafter_weights_and_padding);
         try std.testing.expectEqual(0, c.drafter_prepared_head);
         try std.testing.expectEqual(42_086_400, c.drafter_kv);
-        try std.testing.expectEqual(47_947_520, c.drafter_shared_other + c.drafter_shared_taps + c.drafter_attention_partials);
+        const scratch: u64 = if (row.fp8_head) 73_270_272 else 106_281_984;
+        try std.testing.expectEqual(scratch, c.drafter_shared_other + c.drafter_shared_taps + c.drafter_attention_partials);
+        const delta = scratch - 47_947_520;
+        try std.testing.expect(delta < 64 << 20);
         try std.testing.expectEqual(331_120_276, r.result.tracked.?.per_stream);
         try std.testing.expectEqual(35 * 4, r.result.paging.?.pool.pages);
-        try std.testing.expectEqual(row.ready + 17_302_448, r.result.tracked.?.ready);
+        try std.testing.expectEqual(row.ready + 17_302_448 + delta, r.result.tracked.?.ready);
     }
     ck.draft_arena = 0;
     const off = try search(a, &ck, pool, ck.checkpoint_bytes, q);

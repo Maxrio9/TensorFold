@@ -4,6 +4,7 @@ const cuda = @import("cuda");
 
 const ex = cuda.exl3_experts;
 const grouped = cuda.grouped;
+const launch = cuda.launch;
 
 /// The two SwiGLU softcaps (config.json mlp_gate_softcap, mlp_up_softcap).
 pub const Caps = struct { gate: f32, up: f32 };
@@ -16,6 +17,80 @@ pub const wide_from = 512;
 /// Large prompt chunks have enough pairs to share decoded weights across four member warps.
 const prefill_from = 1024;
 const large_prefill_from = 2048;
+const gm_from = 256;
+
+const GmMode = enum { off, f16, mxfp8 };
+const Gm = struct {
+    rot: cuda.Function,
+    gateup: cuda.Function,
+    down: cuda.Function,
+    gate_shared: u32,
+    down_shared: u32,
+
+    const tile = 64;
+    const cols = 128;
+    const threads = 256;
+
+    fn load(image: cuda.Module, mode: GmMode) !?Gm {
+        switch (mode) {
+            .off => return null,
+            inline else => |selected| {
+                const suffix = "_" ++ @tagName(selected);
+                const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
+                const gate = try image.function("tf_ink2_exl3_gm_gateup" ++ suffix);
+                const down = try image.function("tf_ink2_exl3_gm_down" ++ suffix);
+                const gate_shared = sharedBytes(2, selected);
+                const down_shared = sharedBytes(1, selected);
+                if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
+                return .{ .rot = rot, .gateup = gate, .down = down, .gate_shared = gate_shared, .down_shared = down_shared };
+            },
+        }
+    }
+
+    // Config::SHARED in exl3_prefill_gm.cuh. The FP32 epilogue reuses the three-stage ring.
+    fn sharedBytes(matrices: u32, mode: GmMode) u32 {
+        const ks: u32 = if (mode == .mxfp8) 2 else 1;
+        const scale_bytes: u32 = if (mode == .mxfp8) tile else 0;
+        return matrices * @max(3 * (tile * 32 + ks * (cols / 16) * 12 * 16 + scale_bytes), 32 * (cols + 4) * 4);
+    }
+};
+
+const RotArgs = extern struct {
+    x: u64,
+    pick: u64,
+    suh_g: u64,
+    suh_u: u64,
+    xg: u64,
+    xu: u64,
+    stride: i32,
+    dtype: i32,
+    slots: i32,
+    experts: i32,
+    pairs: i32,
+};
+
+const ProjectArgs = extern struct {
+    x0: u64,
+    x1: u64,
+    t0: u64,
+    t1: u64,
+    k2_0: u64,
+    k2_1: u64,
+    items: u64,
+    counts: u64,
+    members: u64,
+    sv0: u64,
+    sv1: u64,
+    suh_d: u64,
+    xd: u64,
+    wts: u64,
+    out: u64,
+    experts: i32,
+    slots: i32,
+    pairs: i32,
+    gate_cap: f32,
+    up_cap: f32,
+};
 
 /// Core's experts module and the plan kernels of the shared experts image.
 pub const Kernels = struct {
@@ -24,6 +99,7 @@ pub const Kernels = struct {
     batch: ?cuda.Module,
     router: grouped.Router,
     resident: ?ex.Resident = null,
+    gm: ?Gm = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         var main = try ex.Experts.load(d);
@@ -34,8 +110,12 @@ pub const Kernels = struct {
         errdefer if (batch) |*image| image.unload();
         const sm = try d.currentCapability();
         var resident: ?ex.Resident = null;
+        var gm: ?Gm = null;
         if ((sm == 120 or sm == 121) and cuda.kernels.inkling2_exl3_batch.len != 0) {
             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
+            const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
+            const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
+            gm = try Gm.load(batch.?, mode);
             // The desktop decode and Spark prefill variants are selected independently.
             if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
             if (sm == 121) {
@@ -55,7 +135,7 @@ pub const Kernels = struct {
             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
                 main.prefill_128 = try batch.?.function("tf_exl3_grouped_prefill_128_2");
         }
-        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod), .resident = resident };
+        return .{ .main = main, .mod = mod, .batch = batch, .router = try grouped.Router.resolve(mod), .resident = resident, .gm = gm };
     }
 
     pub fn unload(k: *Kernels) void {
@@ -100,11 +180,15 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
     if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
+    const mini = l.dims == 2304 and l.width == 1152;
+    if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
+        if (e.gm) |gm| return runGm(gm, e.router, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+    }
     var c = l;
     c.act_mode = 3;
     c.caps = .{ caps.gate, caps.up };
-    const large_prefill = rows >= large_prefill_from and e.main.prefill_128 != null and l.dims == 2304 and l.width == 1152;
-    const resident = if (!large_prefill and rows >= prefill_from and l.dims == 2304 and l.width == 1152 and
+    const large_prefill = rows >= large_prefill_from and e.main.prefill_128 != null and mini;
+    const resident = if (!large_prefill and rows >= prefill_from and mini and
         bits.lo == 8 and bits.hi == 8) e.resident else null;
     // A row selects each expert at most once. A rows-sized item contains every pair for that expert.
     const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (rows >= prefill_from and e.main.prefill != null)
@@ -117,6 +201,72 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         16;
     const it: ex.Items = .{ .router = &e.router, .plan = planAt(l, sc), .tile = tile, .resident = resident };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
+}
+
+fn runGm(gm: Gm, router: grouped.Router, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
+    const plan = planAt(l, sc);
+    const pairs = rows * sc.slots;
+    const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, Gm.tile));
+    try router.route(s, pick, pairs, l.experts + 1, Gm.tile, plan);
+    var args: launch.Args = .{};
+    args.add(RotArgs{
+        .x = x,
+        .pick = pick,
+        .suh_g = l.suh_g,
+        .suh_u = l.suh_u,
+        .xg = sc.xg,
+        .xu = sc.xu,
+        .stride = @intCast(stride),
+        .dtype = @intCast(@backingInt(dtype)),
+        .slots = @intCast(sc.slots),
+        .experts = @intCast(l.experts),
+        .pairs = @intCast(pairs),
+    });
+    try launch.launch(gm.rot, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / Gm.cols), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+    var project: ProjectArgs = .{
+        .x0 = sc.xg,
+        .x1 = sc.xu,
+        .t0 = l.gate,
+        .t1 = l.up,
+        .k2_0 = l.gate_k2,
+        .k2_1 = l.up_k2,
+        .items = plan.items,
+        .counts = plan.counts,
+        .members = plan.members,
+        .sv0 = l.svh_g,
+        .sv1 = l.svh_u,
+        .suh_d = l.suh_d,
+        .xd = sc.xd,
+        .wts = wts,
+        .out = out,
+        .experts = @intCast(l.experts),
+        .slots = @intCast(sc.slots),
+        .pairs = @intCast(pairs),
+        .gate_cap = caps.gate,
+        .up_cap = caps.up,
+    };
+    args = .{};
+    args.add(project);
+    try launch.launch(gm.gateup, .{
+        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols) },
+        .block = .{ .x = Gm.threads },
+        .shared = gm.gate_shared,
+    }, s, &args);
+
+    // Inkling's EXL3 convolution reads FP32 and does the BF16 rounding itself.
+    const dst: cuda.DeviceBuffer = .{ .d = s.d, .ptr = out, .len = rows * l.dims * 4, .borrowed = true };
+    try dst.fill32(0, s.handle);
+    project.x0 = sc.xd;
+    project.t0 = l.down;
+    project.k2_0 = l.down_k2;
+    project.sv0 = l.svh_d;
+    args = .{};
+    args.add(project);
+    try launch.launch(gm.down, .{
+        .grid = .{ .x = items, .y = @intCast(l.dims / Gm.cols) },
+        .block = .{ .x = Gm.threads },
+        .shared = gm.down_shared,
+    }, s, &args);
 }
 
 test "experts: Mini expert shapes have built grouped tiles at 2304 by 1152" {

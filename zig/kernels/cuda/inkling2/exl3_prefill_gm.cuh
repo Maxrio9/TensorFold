@@ -1,0 +1,397 @@
+// Inkling 2 Mini prefill: x3gm-style grouped mul1 EXL3, one FP32 chain per output.
+#pragma once
+
+#include <cuda_bf16.h>
+#include "exl3_decode.cuh"
+#include "common/cp_async.cuh"
+
+namespace ink2_gm {
+
+constexpr unsigned WARP = 0xffffffffu;
+constexpr int BM = 64, NB = 8, COLS = 16 * NB, THREADS = 256;
+constexpr int D = 2304, I = 1152;
+using tf_exl3::fwht128;
+using tf_exl3::HAD_SCALE;
+
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+__device__ __forceinline__ void mma_mxfp8(float (&d)[4], const uint32_t (&a)[4], const uint32_t (&b)[2],
+                                         uint32_t sfa, uint32_t sfb) {
+    // Byte 0 of quad lanes 0/1 carries A scales for rows g/g+8. Quad lane 0 carries B's scale for column g.
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3}, {%10}, {%12,%12}, {%11}, {%12,%12};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "r"(sfa), "r"(sfb),
+          "h"(uint16_t{0}));
+}
+
+__device__ __forceinline__ int mx_scale(float amax) {
+    if (amax == 0.f) return 127;
+    // Smallest power of two that brings amax within E4M3's finite range.
+    const uint32_t scaled = __float_as_uint(__fdiv_rn(amax, 448.f));
+    return min(253, max(1, int((scaled + 0x007fffffu) >> 23)));
+}
+
+__device__ __forceinline__ float mx_inverse(int scale) {
+    return __uint_as_float(uint32_t(254 - scale) << 23);
+}
+
+__device__ __forceinline__ uint16_t mx_pair(float x, float y) {
+    uint16_t out;
+    asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(x), "f"(y));
+    return out;
+}
+
+__device__ __forceinline__ float2 unpack(uint32_t bits) {
+    return __half22float2(__halves2half2(__ushort_as_half(uint16_t(bits)), __ushort_as_half(uint16_t(bits >> 16))));
+}
+
+__device__ __forceinline__ float absmax(float2 v) { return fmaxf(fabsf(v.x), fabsf(v.y)); }
+
+__device__ __forceinline__ uint32_t pack_weight(float2 lo, float2 hi, float inverse, int quad_lane) {
+    const uint32_t pairs = uint32_t(mx_pair(lo.x * inverse, lo.y * inverse)) |
+                           (uint32_t(mx_pair(hi.x * inverse, hi.y * inverse)) << 16);
+    // FP16 holds two K-pairs per row, separated by 8. Each FP8 word takes adjacent pairs from two lanes.
+    const int source = 2 * (quad_lane & 1);
+    const uint32_t even = __shfl_sync(WARP, pairs, source, 4);
+    const uint32_t odd = __shfl_sync(WARP, pairs, source + 1, 4);
+    return quad_lane < 2 ? __byte_perm(even, odd, 0x5410) : __byte_perm(even, odd, 0x7632);
+}
+
+__device__ __forceinline__ int quantize_weight_row(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
+                                                  int quad_lane, uint32_t& a0, uint32_t& a1) {
+    const float2 x = unpack(lo0), y = unpack(hi0), z = unpack(lo1), w = unpack(hi1);
+    float amax = fmaxf(fmaxf(absmax(x), absmax(y)), fmaxf(absmax(z), absmax(w)));
+    amax = fmaxf(amax, __shfl_xor_sync(WARP, amax, 1));
+    amax = fmaxf(amax, __shfl_xor_sync(WARP, amax, 2));
+    const int scale = mx_scale(amax);
+    const float inverse = mx_inverse(scale);
+    a0 = pack_weight(x, y, inverse, quad_lane);
+    a1 = pack_weight(z, w, inverse, quad_lane);
+    return scale;
+}
+
+__device__ __forceinline__ uint32_t quantize_weight(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
+                                                    int quad_lane, uint32_t (&a)[4]) {
+    const int scale0 = quantize_weight_row(lo[0], lo[2], hi[0], hi[2], quad_lane, a[0], a[2]);
+    const int scale1 = quantize_weight_row(lo[1], lo[3], hi[1], hi[3], quad_lane, a[1], a[3]);
+    return quad_lane == 0 ? scale0 : scale1;
+}
+
+__device__ __forceinline__ void store_mx(uint8_t* data, uint8_t* scales, const float (&v)[4], int lane) {
+    float amax = HAD_SCALE * fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int mask = 1; mask < 8; mask *= 2) amax = fmaxf(amax, __shfl_xor_sync(WARP, amax, mask));
+    const int scale = mx_scale(amax);
+    const float inverse = HAD_SCALE * mx_inverse(scale);
+    reinterpret_cast<uint32_t*>(data)[lane] =
+        uint32_t(mx_pair(v[0] * inverse, v[1] * inverse)) | (uint32_t(mx_pair(v[2] * inverse, v[3] * inverse)) << 16);
+    if ((lane & 7) == 0) scales[lane / 8] = uint8_t(scale);
+}
+#endif
+
+struct RotArgs {
+    const uint16_t* x;
+    const int* pick;
+    const half* suh_g;
+    const half* suh_u;
+    uint8_t* xg;
+    uint8_t* xu;
+    int stride, dtype, slots, experts, pairs;
+};
+
+struct ProjectArgs {
+    const uint8_t* x0;
+    const uint8_t* x1;
+    const uint32_t* const* t0;
+    const uint32_t* const* t1;
+    const int* k2_0;
+    const int* k2_1;
+    const int* items;
+    const int* counts;
+    const int* members;
+    const half* sv0;
+    const half* sv1;
+    const half* suh_d;
+    uint8_t* xd;
+    const float* wts;
+    float* out;
+    int experts, slots, pairs;
+    float gate_cap, up_cap;
+};
+
+// The 16-bit windows of four consecutive trellis values end in the same two-word run.
+struct Run {
+    int hi, lo, shift;
+};
+
+struct DecodeMap {
+    Run first, second;
+    int k2;
+
+    __device__ static Run locate(int end, int words) {
+        const int high = (end - 1) >> 5;
+        return {high, high == 0 ? words - 1 : high - 1, 32 * (high + 1) - end};
+    }
+
+    __device__ DecodeMap(int width, int lane) : k2(width) {
+        first = locate((4 * lane + 2) * k2, 4 * k2);
+        second = locate((4 * lane + 4) * k2, 4 * k2);
+    }
+};
+
+template <int Fixed = 0>
+__device__ __forceinline__ void decode_run(const uint32_t* tile, Run loc, int width, uint32_t& lo, uint32_t& hi) {
+    const int k2 = Fixed ? Fixed : width;
+    const int half = (k2 + 1) / 2;
+    const uint32_t x = tile[loc.hi], y = tile[loc.lo];
+    const uint32_t bits = __funnelshift_r(x, y, loc.shift);
+    uint32_t first = bits >> (k2 + half);
+    if constexpr (Fixed == 0) {
+        // 5.5 and 6 bpw put the first window of a four-value run across bit 32.
+        if (k2 >= 11) first = __funnelshift_r(bits, y >> loc.shift, k2 + half);
+    }
+    lo = tf_exl3::decode2<tf_exl3::CB_MUL1>(first & 0xffffu, (bits >> k2) & 0xffffu);
+    hi = tf_exl3::decode2<tf_exl3::CB_MUL1>((bits >> half) & 0xffffu, bits & 0xffffu);
+}
+
+__device__ __forceinline__ void decode(const uint32_t* tile, const DecodeMap& map, uint32_t (&a)[4]) {
+    // Width is warp-uniform, with independent width selection for gate and up.
+    switch (map.k2) {
+        case 8:
+            decode_run<8>(tile, map.first, 8, a[0], a[2]);
+            decode_run<8>(tile, map.second, 8, a[1], a[3]);
+            break;
+        case 6:
+            decode_run<6>(tile, map.first, 6, a[0], a[2]);
+            decode_run<6>(tile, map.second, 6, a[1], a[3]);
+            break;
+        default:
+            decode_run(tile, map.first, map.k2, a[0], a[2]);
+            decode_run(tile, map.second, map.k2, a[1], a[3]);
+            break;
+    }
+}
+
+template <int MATS, bool MX>
+struct Config {
+    // One FP16 k16 tile per stage keeps the whole 3-stage ring within two-CTA shared memory limits.
+    static constexpr int KS = MX ? 2 : 1, K = MATS == 2 ? D : I, N = MATS == 2 ? I : D;
+    static constexpr int MTL = MATS, WPM = 8 / MATS, CHUNKS = NB * 12;
+    static constexpr int X_BYTES = MATS * BM * 32, W_BYTES = MATS * KS * CHUNKS * 16;
+    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? MATS * BM : 0);
+    static constexpr int ER = 32, LDE = COLS + 4;
+    static constexpr int EPI = MATS * ER * LDE * sizeof(float);
+    static constexpr int SHARED = 3 * STAGE > EPI ? 3 * STAGE : EPI;
+};
+
+__device__ __forceinline__ void store_f16(uint8_t* dst, const float (&v)[4]) {
+    auto* o = reinterpret_cast<half2*>(dst);
+    o[0] = __floats2half2_rn(v[0] * HAD_SCALE, v[1] * HAD_SCALE);
+    o[1] = __floats2half2_rn(v[2] * HAD_SCALE, v[3] * HAD_SCALE);
+}
+
+__device__ __forceinline__ int swizzle(int row) { return (row >> 2) & 1; }
+
+template <int MATS, bool MX>
+__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, int pair,
+                                          const uint8_t* x, const uint32_t* w, int k2, int pairs) {
+    using C = Config<MATS, MX>;
+    const int tid = threadIdx.x;
+    if (tid < MATS * BM * 2) {
+        const int row = (tid >> 1) % BM, chunk = tid & 1;
+        const uint8_t* src = x + (pair < 0 ? 0 : size_t(pair) * C::K * (MX ? 1 : 2) + 32 * step + 16 * chunk);
+        tf_common::cp16z(stage + (tid >> 1) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
+        if constexpr (MX) {
+            if (chunk == 0)
+                stage[C::X_BYTES + C::W_BYTES + (tid >> 1)] =
+                    pair < 0 ? 127 : x[size_t(pairs) * C::K + size_t(pair) * (C::K / 32) + step];
+        }
+    }
+    const int j = tid % (THREADS / MATS);
+    if (j < NB * k2) {
+        auto* dst = reinterpret_cast<uint32_t*>(stage + C::X_BYTES);
+        const int mat = tid / (THREADS / MATS);
+#pragma unroll
+        for (int k = 0; k < C::KS; ++k) {
+            const size_t tile = (step * C::KS + k) * (C::N / 16) + col * NB;
+            tf_common::cp16(dst + ((mat * C::KS + k) * C::CHUNKS + j) * 4, w + 4 * (tile * k2 + j));
+        }
+    }
+}
+
+template <int MATS, bool MX>
+__device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap& map, int mat, int slice,
+                                         int n8, int lane, float (&acc)[MATS][8][4]) {
+    using C = Config<MATS, MX>;
+    const uint8_t* x = stage + mat * BM * 32;
+    const uint32_t* w = reinterpret_cast<const uint32_t*>(stage + C::X_BYTES) +
+                        mat * C::KS * C::CHUNKS * 4 + slice * C::MTL * map.k2 * 4;
+    if constexpr (MX) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+        uint32_t a[C::MTL][4], sfa[C::MTL];
+        const int g = lane >> 2, t = lane & 3;
+#pragma unroll
+        for (int m = 0; m < C::MTL; ++m) {
+            uint32_t lo[4], hi[4];
+            decode(w + m * map.k2 * 4, map, lo);
+            decode(w + (C::CHUNKS + m * map.k2) * 4, map, hi);
+            sfa[m] = quantize_weight(lo, hi, t, a[m]);
+        }
+        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * BM;
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            if (n < n8) {
+                const int row = n * 8 + g;
+                const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
+                const uint32_t b[2]{p[4 * swizzle(row) + t], p[4 * (1 ^ swizzle(row)) + t]};
+                const uint32_t sfb = sf[row];
+#pragma unroll
+                for (int m = 0; m < C::MTL; ++m) mma_mxfp8(acc[m][n], a[m], b, sfa[m], sfb);
+            }
+        }
+#endif
+    } else {
+        uint32_t a[C::MTL][4];
+#pragma unroll
+        for (int m = 0; m < C::MTL; ++m) decode(w + m * map.k2 * 4, map, a[m]);
+        const int r = lane & 7, chunk = ((lane >> 3) & 1) ^ swizzle(r);
+#pragma unroll
+        for (int n = 0; n < 8; ++n) {
+            if (n < n8) {
+                uint32_t b[2];
+                qmm_frag::ldmatrix2(b, reinterpret_cast<const half*>(x + (n * 8 + r) * 32 + chunk * 16));
+#pragma unroll
+                for (int m = 0; m < C::MTL; ++m) tf_exl3::mma16816(acc[m][n], a[m], b);
+            }
+        }
+    }
+}
+
+template <int MATS, bool MX>
+__device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const int* members, int cnt, int expert,
+                                        int col, int mat, int slice, int lane, const float (&acc)[MATS][8][4]) {
+    using C = Config<MATS, MX>;
+    const int g = lane >> 2, t = lane & 3, warp = threadIdx.x >> 5;
+#pragma unroll
+    for (int part = 0; part < BM / C::ER; ++part) {
+        if (part * C::ER >= cnt) break;
+        if (part) __syncthreads();
+#pragma unroll
+        for (int n = 0; n < C::ER / 8; ++n) {
+            float* p = ep + (mat * C::ER + 8 * n + 2 * t) * C::LDE + slice * C::MTL * 16 + g;
+#pragma unroll
+            for (int m = 0; m < C::MTL; ++m) {
+                const float* d = acc[m][part * (C::ER / 8) + n];
+                p[16 * m] = d[0];
+                p[16 * m + C::LDE] = d[1];
+                p[16 * m + 8] = d[2];
+                p[16 * m + C::LDE + 8] = d[3];
+            }
+        }
+        __syncthreads();
+        for (int r = warp; r < C::ER && part * C::ER + r < cnt; r += THREADS / 32) {
+            const int pair = members[part * C::ER + r];
+            const int c = col * COLS + 4 * lane, e = expert * C::N + c;
+            float v[4];
+            *reinterpret_cast<float4*>(v) = *reinterpret_cast<const float4*>(ep + r * C::LDE + 4 * lane);
+            fwht128(v, lane);
+            if constexpr (MATS == 2) {
+                float u[4];
+                *reinterpret_cast<float4*>(u) =
+                    *reinterpret_cast<const float4*>(ep + (C::ER + r) * C::LDE + 4 * lane);
+                fwht128(u, lane);
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const float g = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]);
+                    const float up = u[j] * HAD_SCALE * __half2float(a.sv1[e + j]);
+                    const float gs =
+                        __fmul_rn(__fmul_rn(a.gate_cap, tanhf(g / a.gate_cap)), 1.f / __fadd_rn(1.f, expf(-g)));
+                    const float act = __fmul_rn(__fmul_rn(gs, a.up_cap), tanhf(up / a.up_cap));
+                    v[j] = __fmul_rn(act, __half2float(a.suh_d[e + j]));
+                }
+                fwht128(v, lane);
+                if constexpr (MX) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+                    store_mx(a.xd + size_t(pair) * C::N + col * COLS,
+                             a.xd + size_t(a.pairs) * C::N + size_t(pair) * (C::N / 32) + col * 4, v, lane);
+#endif
+                } else {
+                    store_f16(a.xd + (size_t(pair) * C::N + c) * 2, v);
+                }
+            } else {
+                // The plan stores flat pair indices. The original token is pair / slots.
+                const float weight = a.wts[pair];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]) * weight;
+                atomicAdd(reinterpret_cast<float4*>(a.out + size_t(pair / a.slots) * C::N + c),
+                          make_float4(v[0], v[1], v[2], v[3]));
+            }
+        }
+    }
+}
+
+template <int MATS, bool MX>
+__device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
+    using C = Config<MATS, MX>;
+    const int item = blockIdx.x, col = blockIdx.y;
+    if (item >= a.counts[0]) return;
+    const int expert = a.items[3 * item];
+    if (expert >= a.experts) return;
+    const int off = a.items[3 * item + 1], cnt = a.items[3 * item + 2];
+    const int tid = threadIdx.x, lane = tid & 31;
+    const int mat = (tid >> 5) / C::WPM, slice = (tid >> 5) % C::WPM;
+    const int k2 = (mat ? a.k2_1 : a.k2_0)[expert];
+    const uint32_t* w = (mat ? a.t1 : a.t0)[expert];
+    const uint8_t* x = mat ? a.x1 : a.x0;
+    if (tid < BM) members[tid] = tid < cnt ? a.members[off + tid] : -1;
+    __syncthreads();
+    const int pair = members[(tid >> 1) % BM];
+    const DecodeMap map(k2, lane);
+    constexpr int steps = C::K / (16 * C::KS);
+    float acc[MATS][8][4] = {};
+    for (int stage = 0; stage < 2; ++stage) {
+        load_stage<MATS, MX>(ring + stage * C::STAGE, stage, col, pair, x, w, k2, a.pairs);
+        tf_common::cp_commit();
+    }
+    tf_common::cp_wait<1>();
+    __syncthreads();
+    for (int s = 0; s < steps; ++s) {
+        if (s + 2 < steps)
+            load_stage<MATS, MX>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, pair, x, w, k2, a.pairs);
+        tf_common::cp_commit();
+        mma_stage<MATS, MX>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
+        tf_common::cp_wait<1>();
+        __syncthreads();
+    }
+    epilogue<MATS, MX>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
+}
+
+template <bool MX>
+__device__ __forceinline__ void rotate(const RotArgs& a) {
+    const int pair = blockIdx.x, col = blockIdx.y, mat = blockIdx.z, lane = threadIdx.x;
+    const int expert = a.pick[pair];
+    if (expert < 0 || expert >= a.experts) return;
+    const int c = col * COLS + 4 * lane;
+    const uint16_t* src = a.x + size_t(pair / a.slots) * a.stride + c;
+    const half* suh = (mat ? a.suh_u : a.suh_g) + expert * D + c;
+    uint8_t* dst = mat ? a.xu : a.xg;
+    float v[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float x = a.dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(src[j]))
+                                     : __half2float(__ushort_as_half(src[j]));
+        v[j] = x * __half2float(suh[j]);
+    }
+    fwht128(v, lane);
+    if constexpr (MX) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+        store_mx(dst + size_t(pair) * D + col * COLS,
+                 dst + size_t(a.pairs) * D + size_t(pair) * (D / 32) + col * 4, v, lane);
+#endif
+    } else {
+        store_f16(dst + (size_t(pair) * D + c) * 2, v);
+    }
+}
+
+}  // namespace ink2_gm

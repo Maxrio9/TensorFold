@@ -75,6 +75,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_LAZY_HEAD", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_ATTN_FP8_PREFETCH", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_ROWS", .raw = "2048", .n = 2048 },
+    .{ .name = "TF_INKLING2_PFDENSE", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_PFDENSE", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .raw = "1", .n = 1 },

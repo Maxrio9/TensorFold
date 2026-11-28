@@ -501,3 +501,5 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_exl3_prompt_pair_2(Pro
 }
 
 }  // namespace tf_exl3
+
+#include "inkling2/exl3_pfdense.cuh"

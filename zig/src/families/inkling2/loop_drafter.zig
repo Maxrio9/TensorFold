@@ -11,6 +11,8 @@ const dflash_weights = @import("dflash2_weights.zig");
 const core = @import("core");
 const fp8 = @import("draft_fp8.zig");
 
+pub const max_batch = dflash.max_batch;
+
 pub const Kind = enum {
     dspark,
     dflash2,
@@ -58,6 +60,10 @@ pub const Source = struct {
         return folded + opts.baseBytes(c.text.unpadded_vocab, c.text.hidden);
     }
 
+    pub fn usesFp8Head(src: Source, capability: u32) bool {
+        return src.options(capability, false).head;
+    }
+
     pub fn load(src: Source, a: std.mem.Allocator, io: std.Io, d: *const cuda.Driver, c: *const config.Config, ck: *core.Checkpoint, s: cuda.Stream, unembed: u64, borrowed_head: ?cuda.qmmf.Weight) !Weights {
         std.debug.assert(s.d == d);
         const opts = src.options(try d.currentCapability(), borrowed_head != null);
@@ -101,6 +107,8 @@ pub const Weights = union(Kind) {
 pub const Drafter = union(Kind) {
     dspark: dspark.Drafter,
     dflash2: dflash.Drafter,
+
+    pub const Proposal = dflash.Proposal;
 
     pub fn init(d: *const cuda.Driver, w: Weights, context: usize, rows_per_pass: usize) !Drafter {
         return switch (w) {
@@ -169,6 +177,36 @@ pub const Drafter = union(Kind) {
         switch (d.*) {
             .dspark => |*x| try x.propose(&x.sessions[slot], m, k, s, pending, n, rule),
             .dflash2 => |*x| try x.propose(slot, m, k, s, pending, n, rule),
+        }
+    }
+
+    pub fn proposeBatch(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal) !void {
+        if (proposals.len == 0) return;
+        if (d.* == .dspark) {
+            for (proposals) |r| try d.propose(r.slot, m, k, s, r.pending, r.n, r.rule);
+            return;
+        }
+        if (proposals.len > engine.max_slots) return error.BadDraftBatch;
+        const n = proposals[0].n;
+        var same = true;
+        for (proposals) |r| {
+            if (r.n == 0 or r.n >= dflash_weights.block) return error.BadDraftDepth;
+            same = same and r.n == n;
+        }
+        if (same and proposals.len <= max_batch) return d.dflash2.proposeBatch(m, k, s, proposals);
+        // Group requests whose remaining output allows the same number of proposals.
+        var group: [max_batch]Proposal = undefined;
+        for (1..dflash_weights.block) |width| {
+            var count: usize = 0;
+            for (proposals) |r| if (r.n == width) {
+                group[count] = r;
+                count += 1;
+                if (count == group.len) {
+                    try d.dflash2.proposeBatch(m, k, s, &group);
+                    count = 0;
+                }
+            };
+            try d.dflash2.proposeBatch(m, k, s, group[0..count]);
         }
     }
 };

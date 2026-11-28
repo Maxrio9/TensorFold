@@ -21,6 +21,9 @@ pub const prompt_pairs = 128;
 pub const prompt_threads = 256;
 pub const prompt_shared_fp8 = 2 * tile_keys * head_dim * 2;
 pub const prompt_shared = 3 * prompt_shared_fp8;
+const pipeline_threads = 128;
+const pipeline_pairs = pipeline_threads / 2;
+const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * head_dim * 2;
 pub const sliding_prompt_min_rows = 64;
 pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
 
@@ -109,6 +112,8 @@ pub const Kernels = struct {
     pmod: cuda.Module,
     attn_prompt: cuda.Function,
     attn_prompt_fp8: cuda.Function,
+    attn_prompt_pipeline: ?cuda.Function = null,
+    attn_slide_pipeline: ?cuda.Function = null,
     attn_slide: ?[2]cuda.Function = null,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
@@ -126,12 +131,16 @@ pub const Kernels = struct {
             try pmod.function("tf_ink2_attn_slide_fp8"),
         } else null;
         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
-        const tiled = try d.currentCapability() == 121;
+        const sm = try d.currentCapability();
+        const tiled = sm == 121;
+        const pipeline = sm >= 120;
         var k: Kernels = .{
             .mod = mod,
             .pmod = pmod,
             .attn_prompt = attn_prompt,
             .attn_prompt_fp8 = attn_prompt_fp8,
+            .attn_prompt_pipeline = if (pipeline) try pmod.function("tf_ink2_attn_prompt_fp8_pipeline") else null,
+            .attn_slide_pipeline = if (pipeline and slide_on) try pmod.function("tf_ink2_attn_slide_fp8_pipeline") else null,
             .attn_slide = attn_slide,
             .prep = try mod.function("tf_ink2_prep"),
             .prep_fp8 = try mod.function("tf_ink2_prep_fp8"),
@@ -143,6 +152,8 @@ pub const Kernels = struct {
             .attn_fold_fp8 = try mod.function("tf_ink2_attn_fold_fp8"),
             .merge = try mod.function("tf_ink2_merge"),
         };
+        if (k.attn_prompt_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
+        if (k.attn_slide_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
         if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
         return k;
     }
@@ -228,6 +239,7 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
 pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
     if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
+    const pipeline = kv.format == .fp8 and !r.decode and r.rows >= 64;
     if (r.sliding_prompt and l.window != 0 and r.streams == 1) {
         if (k.attn_slide) |slide| {
             const fp8 = kv.format == .fp8;
@@ -235,6 +247,10 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
             for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| p.add(int(v));
             p.add(scale);
+            if (pipeline) if (k.attn_slide_pipeline) |f| {
+                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pipeline_pairs) catch unreachable;
+                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, pipeline_threads, pipeline_shared, &p);
+            };
             const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
             return goShared(slide[@intFromBool(fp8)], s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
         }
@@ -261,9 +277,14 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
         p.add(scale);
-        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+        const fast = if (pipeline) k.attn_prompt_pipeline else null;
+        const pairs: u32 = if (fast != null) pipeline_pairs else prompt_pairs;
+        const threads: u32 = if (fast != null) pipeline_threads else prompt_threads;
+        const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), pairs) catch unreachable;
         const fp8 = kv.format == .fp8;
-        try goShared(if (fp8) k.attn_prompt_fp8 else k.attn_prompt, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
+        const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
+        const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
+        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, threads, shared, &p);
     } else { // a block a chunk, its sub-chunks folded in order
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
         a.add(scale);

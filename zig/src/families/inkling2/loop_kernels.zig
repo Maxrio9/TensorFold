@@ -14,6 +14,7 @@ pub const Kernels = struct {
     attn: attention.Kernels,
     moe: union(enum) { modelopt: modelopt.Kernels, exl3: exl3_experts.Kernels },
     dense: ?cuda.exl3.Dense,
+    prompt_dense: ?prompt_projections.Dense,
     prompt_pair: ?prompt_projections.Kernels = null,
     loop: loop_math.Kernels,
     sample_mod: cuda.Module,
@@ -43,6 +44,11 @@ pub const Kernels = struct {
             .attn = attn,
             .moe = moe,
             .dense = dense,
+            .prompt_dense = if (dense != null and try d.currentCapability() >= 120 and
+                try @import("sys").environment.read(bool, "TF_INKLING2_PFDENSE", true))
+                try prompt_projections.Dense.load(dense.?.lin.mod)
+            else
+                null,
             .prompt_pair = if (dense != null and prompt_projections.enabled())
                 try prompt_projections.Kernels.load(dense.?.lin.mod)
             else
@@ -58,8 +64,12 @@ pub const Kernels = struct {
         for (layers) |layer| try reserveProjections(dense, s, layer.attn.exl3.?);
     }
 
-    pub fn project(d: *cuda.exl3.Dense, s: cuda.Stream, w: cuda.exl3.Weight, x: u64, rows: usize, out: u64) !void {
+    pub fn project(k: *Kernels, s: cuda.Stream, w: cuda.exl3.Weight, x: u64, rows: usize, out: u64) !void {
+        const d = &k.dense.?;
         if (rows <= 16) return d.decode(s, w, x, .bf16, rows, out, .bf16);
+        if (k.prompt_dense) |dense| {
+            if (try dense.run(d, s, w, x, out, rows)) return;
+        }
         return d.prompt(s, w, x, .bf16, rows, out, .bf16);
     }
 
@@ -67,7 +77,9 @@ pub const Kernels = struct {
         const d = &k.dense.?;
         const qg = [2]cuda.exl3.Weight{ p.q, p.gate };
         const kv = [2]cuda.exl3.Weight{ p.k, p.v };
-        if (prompt and rows >= 64 and d.implementation == .reference and d.lin.midm and d.lin.min_rows == 17) {
+        const use_dense = k.prompt_dense != null and (prompt_projections.Dense.match(d, p.q) or
+            prompt_projections.Dense.match(d, p.k));
+        if (!use_dense and prompt and rows >= 64 and d.implementation == .reference and d.lin.midm and d.lin.min_rows == 17) {
             if (k.prompt_pair) |pair| {
                 if (prompt_projections.compatible(qg) and prompt_projections.compatible(kv)) {
                     try pair.run(d, s, qg, .{ x[0], x[0] }, .{ out[0], out[3] }, rows);
@@ -79,9 +91,9 @@ pub const Kernels = struct {
             try d.decodeGroup(s, &.{ p.q, p.k, p.v }, x[0], .bf16, rows, out[0..3], .bf16);
         } else {
             for ([_]cuda.exl3.Weight{ p.q, p.k, p.v }, x, out[0..3]) |w, src, dst|
-                try project(d, s, w, src, rows, dst);
+                try k.project(s, w, src, rows, dst);
         }
-        try project(d, s, p.gate, x[0], rows, out[3]);
+        try k.project(s, p.gate, x[0], rows, out[3]);
     }
 
     pub fn deinit(k: *Kernels) void {

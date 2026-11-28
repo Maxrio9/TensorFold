@@ -61,6 +61,7 @@ pub const GateUpArgs = extern struct {
 pub const Kernels = struct {
     mod: cuda.Module,
     rows_mod: cuda.Module,
+    rowdot_mma: bool,
     rowdot_tiles: cuda.Function,
     rowdot_tiles_bf16: ?cuda.Function,
     prompt_tail: cuda.Function,
@@ -87,11 +88,13 @@ pub const Kernels = struct {
         var rows_mod = try cuda.Module.load(d, cuda.kernels.inkling2_rows);
         errdefer rows_mod.unload();
         const warp_router = try @import("sys").environment.read(bool, "TF_INKLING2_TOPK_WARP", true);
+        const rowdot_mma = try d.currentCapability() >= 120;
         return .{
             .mod = mod,
+            .rowdot_mma = rowdot_mma,
             .rows_mod = rows_mod,
             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
-            .rowdot_tiles_bf16 = if (try d.currentCapability() == 121)
+            .rowdot_tiles_bf16 = if (rowdot_mma)
                 try rows_mod.function("tf_ink2_rowdot_tiles_bf16")
             else
                 null,
@@ -150,7 +153,7 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
-    if (rows >= 32 and c % 128 == 0) {
+    if (rows >= 32 and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {
         const tiled: ?cuda.Function = if (!out_bf16)
             k.rowdot_tiles
         else if (rows > 128 and j >= 128)
@@ -159,7 +162,9 @@ pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows:
             null;
         if (tiled) |f| {
             for ([_]i32{ int(rows), int(j), int(c), @intFromBool(sigmoid) }) |v| a.add(v);
-            return go(f, s, .{ .x = @intCast((rows + 31) / 32), .y = @intCast((j + 15) / 16) }, 256, &a);
+            const mr: usize = if (k.rowdot_mma) 64 else 32;
+            const nr: usize = if (k.rowdot_mma) 64 else 16;
+            return go(f, s, .{ .x = @intCast((rows + mr - 1) / mr), .y = @intCast((j + nr - 1) / nr) }, if (k.rowdot_mma) 128 else 256, &a);
         }
     }
     for ([_]i32{ int(j), int(c), @intFromBool(out_bf16), @intFromBool(sigmoid) }) |v| a.add(v);

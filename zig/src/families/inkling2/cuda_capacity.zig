@@ -56,6 +56,7 @@ pub const Checkpoint = struct {
     draft_prepared_head: ?u64 = null,
     draft_kind: draft_runtime.Kind = .dspark,
     lazy_head_bytes: u64 = 0,
+    draft_fp8_head: bool = false,
     dense_scratch: u64,
     vision_weights: u64 = 0,
     vision: ?native.VisionOptions = null,
@@ -105,6 +106,7 @@ pub const Checkpoint = struct {
             .draft_arena = drafter,
             .draft_prepared_head = if (src) |d| d.preparedHeadBytes(&c, capability, lazy_bytes != 0) else 0,
             .draft_kind = if (src) |d| d.kind else .dspark,
+            .draft_fp8_head = if (src) |d| d.usesFp8Head(capability) else false,
             .lazy_head_bytes = lazy_bytes,
             .dense_scratch = dense.bytes(),
             .vision_weights = if (vision != null) try native.visionBytes(a, io, dir, 0, 1) else 0,
@@ -137,7 +139,10 @@ pub const Checkpoint = struct {
         const ds = drafted and ck.draft_kind == .dspark;
         const df = drafted and ck.draft_kind == .dflash2;
         const draft_partials = if (ds) draft.partialBytes(context) else if (df) dflash.partialBytes() else 0;
-        const draft_scratch = if (ds) draft.Drafter.scratchBytes(context, rows_per_pass) else if (df) dflash.scratchBytes(rows_per_pass) else 0;
+        const draft_scratch = if (ds) draft.Drafter.scratchBytes(context, rows_per_pass) else if (df)
+            dflash.scratchBytes(rows_per_pass, !ck.draft_fp8_head)
+        else
+            0;
         const prepared_head: u64 = if (drafted) ck.draft_prepared_head orelse
             (if (ds) draft_weights.prepared_head_bytes else 0) else 0;
         return .{
@@ -259,6 +264,10 @@ test "Mini DFlash2 capacity keeps a fixed sliding ring and does not charge a DSp
     try std.testing.expectEqual(5 * (2047 + 8) * 4096, long.drafter_kv);
     try std.testing.expectEqual(long.drafter_kv, longer.drafter_kv);
     try std.testing.expectEqual(long.drafterShared(), longer.drafterShared());
+    ck.draft_fp8_head = true;
+    const fp8_head = try ck.allocations(8704, .fp8);
+    try std.testing.expectEqual(33_011_712, long.drafterShared() - fp8_head.drafterShared());
+    try std.testing.expectEqual(4_259_840, fp8_head.drafter_attention_partials);
 }
 
 const Record = struct {

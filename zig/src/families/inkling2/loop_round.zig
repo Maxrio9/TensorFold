@@ -258,7 +258,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + head_off, m.s.gate + q_off, m.s.attn_heads + q_off);
         }
         if (lw.attn.exl3) |a|
-            try Kernels.project(&k.dense.?, s, a.o, m.s.attn_heads, rows, m.s.attn_out)
+            try k.project(s, a.o, m.s.attn_heads, rows, m.s.attn_out)
         else
             try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
 

@@ -110,3 +110,97 @@ pub const Kernels = struct {
         }
     }
 };
+
+const DenseArgs = extern struct {
+    xh: u64,
+    t: u64,
+    stride_k: i64,
+    stride_nb: i64,
+    svh: u64,
+    bias: u64,
+    out: u64,
+    o_stride: i64,
+    m: i32,
+    k: i32,
+    n: i32,
+    group: i32 = 4,
+    out_type: i32 = @backingInt(exl3.DType.bf16),
+};
+
+const RotateArgs = extern struct { x: u64, suh: u64, xh: u64, x_type: i32, m: i32, k: i32 };
+
+pub const Dense = struct {
+    fns: [3]cuda.Function,
+
+    const widths = [_]u32{ 8, 10, 12 };
+    const tile_rows = 64;
+
+    fn sharedBytes(halves: u32) u32 {
+        // Cfg<64, 2, 2, 2, 3>, three input/trellis stages plus two decoded stages.
+        return 3 * (tile_rows * 32 * 2 + 256 * halves) + 2 * 16 * 512;
+    }
+
+    pub fn load(mod: cuda.Module) !Dense {
+        var k: Dense = undefined;
+        inline for (widths, &k.fns) |halves, *f| {
+            f.* = try mod.function("tf_ink2_exl3_pfdense_" ++ @import("std").fmt.comptimePrint("{d}", .{halves}));
+            try f.allowDynamicShared(sharedBytes(halves));
+        }
+        return k;
+    }
+
+    pub fn match(d: *const exl3.Dense, w: Weight) bool {
+        if (d.implementation != .reference or w.codebook != .mul1 or w.k == 0 or w.n == 0 or
+            w.k % 128 != 0 or w.n % 128 != 0 or w.stride_k % 4 != 0 or w.stride_nb % 4 != 0) return false;
+        return w.halves == 8 or w.halves == 10 or w.halves == 12;
+    }
+
+    pub fn run(k: Dense, d: *const exl3.Dense, s: cuda.Stream, w: Weight, x: u64, out: u64, rows: usize) !bool {
+        if (rows < tile_rows or !match(d, w)) return false;
+        // The ordinary split-K partials are idle during this projection. Reuse the larger existing buffer.
+        var scratch = d.xh orelse return false;
+        if (d.z) |partial| {
+            if (partial.len > scratch.len) scratch = partial;
+        }
+        const capacity = scratch.len / (w.k * 2);
+        const chunk = @min(1024, capacity / tile_rows * tile_rows);
+        if (chunk < tile_rows) return false;
+        var row: usize = 0;
+        while (row < rows) : (row += chunk) {
+            const m = @min(chunk, rows - row);
+            var r: cuda.Args = .{};
+            r.add(RotateArgs{
+                .x = x + row * w.k * 2,
+                .suh = w.suh,
+                .xh = scratch.ptr,
+                .x_type = @backingInt(exl3.DType.bf16),
+                .m = @intCast(m),
+                .k = @intCast(w.k),
+            });
+            try cuda.launch.launch(d.lin.rot_in, .{
+                .grid = .{ .x = (w.k / 128 + 3) / 4, .y = @intCast(m) },
+                .block = .{ .x = 128 },
+            }, s, &r);
+            var a: cuda.Args = .{};
+            a.add(DenseArgs{
+                .xh = scratch.ptr,
+                .t = w.trellis,
+                .stride_k = @intCast(w.stride_k),
+                .stride_nb = @intCast(w.stride_nb),
+                .svh = w.svh,
+                .bias = w.bias,
+                .out = out + row * w.n * 2,
+                .o_stride = w.n,
+                .m = @intCast(m),
+                .k = @intCast(w.k),
+                .n = @intCast(w.n),
+            });
+            try cuda.launch.launch(k.fns[(w.halves - 8) / 2], .{
+                .grid = .{ .x = @intCast(w.n / 128 * ((m + tile_rows - 1) / tile_rows)) },
+                .block = .{ .x = 128 },
+                .shared = sharedBytes(w.halves),
+            }, s, &a);
+        }
+        return true;
+    }
+};

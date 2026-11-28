@@ -40,7 +40,7 @@ pub const Kernels = struct {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
         errdefer mod.unload();
-        const tiled = try d.currentCapability() == 121;
+        const tiled = try d.currentCapability() >= 120;
         return .{
             .mod = mod,
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
@@ -186,7 +186,7 @@ pub fn gateDownPrepared(
     for ([_]u64{ prepared, down, zeta }) |v| b.add(v);
     if (rows > 128 and c == 2304 and prepared % 16 == 0 and down % 16 == 0) if (k.gate_down_tiles) |f| {
         b.add(int(rows));
-        return go(f, s, .{ .x = (grid + 7) / 8, .y = rank / 8 }, 256, &b);
+        return go(f, s, .{ .x = (grid + 63) / 64 }, 128, &b);
     };
     b.add(int(c));
     try go(k.gate_prepared_fn, s, .{ .x = grid, .y = rank / 2 }, 256, &b);
@@ -197,9 +197,9 @@ pub fn gateUp(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u6
     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
     var a: cuda.Args = .{};
     for ([_]u64{ state_f32, message_f32, zeta_bf16, forget_bf16, gain_bf16, out_f32 }) |v| a.add(v);
-    if (rows > 128 and c == 2304) if (k.gate_up_tiles) |f| {
+    if (rows > 128 and c == 2304 and (zeta_bf16 | forget_bf16 | gain_bf16) % 16 == 0) if (k.gate_up_tiles) |f| {
         a.add(int(rows));
-        return go(f, s, .{ .x = @intCast((rows + 7) / 8), .y = 2304 / 128 }, 128, &a);
+        return go(f, s, .{ .x = @intCast((rows + 63) / 64), .y = 2304 / 64 }, 128, &a);
     };
     a.add(int(c));
     try go(k.gate_up_fn, s, .{ .x = @intCast(rows), .y = @intCast((c + 63) / 64) }, 64, &a);

@@ -15,6 +15,22 @@ const max_context_rows = 32;
 const chunks = (w_.window + block - 2) / dsp.chunk + 2;
 const top_words = 43;
 const Session = dspark.Session;
+pub const max_batch = 8;
+const Rule = cuda.sample.Rule;
+
+pub const Proposal = struct { slot: usize, pending: u32, n: usize, rule: ?u64 };
+
+const PtrBatch = extern struct { k: [max_batch]u64, v: [max_batch]u64 };
+const Inputs = extern struct {
+    walk: [max_batch][block]u32,
+    position: [max_batch]i32,
+    kv: [w_.layers]PtrBatch,
+    rule: [max_batch]u64,
+};
+
+comptime {
+    std.debug.assert(max_batch <= engine.max_slots and block == 8 and @sizeOf(Rule) == 32);
+}
 
 fn ring(context: usize) usize {
     const kept: usize = @min(context, w_.window - 1);
@@ -26,7 +42,7 @@ pub fn kvBytes(context: usize) usize {
 }
 
 pub fn partialBytes() usize {
-    return chunks * block * (w_.q * 4 + w_.heads * 8);
+    return max_batch * chunks * block * (w_.q * 4 + w_.heads * 8);
 }
 
 const Scratch = struct {
@@ -50,51 +66,64 @@ const Scratch = struct {
     projected: u64,
     ids: u64,
     scores: u64,
-    position: u64,
+    inputs: u64,
     walk: u64,
+    rules: u64,
 
-    fn layout(base: u64, rows_per_pass: usize, total: *usize) Scratch {
+    fn layout(base: u64, rows_per_pass: usize, bf16_head: bool, total: *usize) Scratch {
         const b = 2;
+        const rows = max_batch * block;
+        const tails = max_batch * depth;
+        var s: Scratch = undefined;
         const sizes = .{
             .taps = dspark.sharedTapBytes(rows_per_pass),
-            .mixed = max_context_rows * h * b,
-            .matrix = @max(max_context_rows * 2 * w_.kv, block * 2 * w_.inter) * b,
-            .accum = @max(max_context_rows * h, block * 2 * w_.inter) * 4,
-            .residual = block * h * b,
-            .normed = block * h * b,
-            .conv = block * h * b,
-            .delta = block * 4 * w_.groups * b,
-            .q = block * w_.q * b,
-            .attn = block * w_.q * b,
-            .act = block * w_.inter * b,
-            .partials = chunks * block * w_.q * 4,
-            .maxima = chunks * block * w_.heads * 8,
-            .logits = depth * w_.vocab * b,
-            .logits_f32 = depth * w_.vocab * 4,
-            .top_parts = cuda.sample.Draws.topkPartsBytes(w_.vocab, w_.top_k, depth),
-            .top = depth * top_words * 4,
-            .projected = depth * w_.rank * b,
-            .ids = w_.top_k * @sizeOf(i64),
-            .scores = w_.top_k * b,
-            .position = 4,
-            .walk = block * 4,
+            .conv = rows * h * b,
+            .normed = rows * h * b,
+            .logits = tails * w_.vocab * b,
+            .top_parts = cuda.sample.Draws.topkPartsBytes(w_.vocab, w_.top_k, tails),
+            .top = tails * top_words * 4,
+            .projected = tails * w_.rank * b,
+            .ids = max_batch * w_.top_k * @sizeOf(i64),
+            .scores = max_batch * w_.top_k * b,
+            .inputs = @sizeOf(Inputs),
+            .rules = max_batch * @sizeOf(Rule),
         };
-        var s: Scratch = undefined;
+        s.place(base, total, sizes);
+        s.walk = s.inputs + @offsetOf(Inputs, "walk");
+        // BF16 head logits reuse layer work after tail compaction; conversion completes before the next projection.
+        const work = total.*;
+        s.place(base, total, .{
+            .mixed = max_context_rows * h * b,
+            .matrix = @max(max_context_rows * h, rows * 2 * w_.inter) * b,
+            .accum = @max(max_context_rows * h, rows * 2 * w_.inter) * 4,
+            .residual = rows * h * b,
+            .delta = rows * 4 * w_.groups * b,
+            .q = rows * w_.q * b,
+            .attn = rows * w_.q * b,
+            .act = rows * w_.inter * b,
+            .partials = max_batch * chunks * block * w_.q * 4,
+            .maxima = max_batch * chunks * block * w_.heads * 8,
+        });
+        s.logits_f32 = if (bf16_head) base + work else 0;
+        if (bf16_head) total.* = @max(total.*, work + std.mem.alignForward(usize, tails * w_.vocab * 4, 256));
+        return s;
+    }
+
+    fn place(s: *Scratch, base: u64, total: *usize, sizes: anytype) void {
         inline for (@typeInfo(@TypeOf(sizes)).@"struct".field_names) |field| {
             @field(s, field) = base + total.*;
             total.* += std.mem.alignForward(usize, @field(sizes, field), 256);
         }
-        return s;
     }
 };
 
-pub fn scratchBytes(rows_per_pass: usize) usize {
+pub fn scratchBytes(rows_per_pass: usize, bf16_head: bool) usize {
     var size: usize = 0;
-    _ = Scratch.layout(0, rows_per_pass, &size);
+    _ = Scratch.layout(0, rows_per_pass, bf16_head, &size);
     return size;
 }
 
-const Key = struct { slot: usize, n: usize, rule: u64 };
+const Key = struct { batch: usize, n: usize, sampled: u8 };
 const GraphCache = cuda.graph_cache.Cache(Key);
 
 pub const Drafter = struct {
@@ -102,11 +131,14 @@ pub const Drafter = struct {
     k: dsp.Kernels,
     dense: cuda.dense_rows.DenseRows,
     lane: ?cuda.qmmf.Lane,
-    qk: cuda.Function,
-    attention: cuda.Function,
-    convolve: cuda.Function,
-    select: cuda.Function,
+    qk: [2]cuda.Function,
+    attention: [2]cuda.Function,
+    convolve: [2]cuda.Function,
+    select: [2]cuda.Function,
+    tail: cuda.Function,
+    stage_rules: cuda.Function,
     memory: cuda.DeviceBuffer,
+    readback: ?cuda.HostBuffer,
     scratch: Scratch,
     ring_size: usize,
     sessions: [engine.max_slots]Session = undefined,
@@ -122,20 +154,28 @@ pub const Drafter = struct {
         errdefer dense.unload();
         var lane = try fp8.loadLane(d, w.fp8_layers or w.base != null);
         errdefer if (lane) |*l| l.unload();
-        var memory = try cuda.DeviceBuffer.alloc(d, scratchBytes(rows_per_pass));
+        const bf16_head = w.base == null;
+        var memory = try cuda.DeviceBuffer.alloc(d, scratchBytes(rows_per_pass, bf16_head));
         errdefer memory.free();
+        var readback = try cuda.HostBuffer.alloc(d, @sizeOf(@FieldType(Inputs, "walk")));
+        errdefer readback.free();
         var used: usize = 0;
+        const select = if (w.predecessor.scales != 0) "tf_ink2_df_select8" else "tf_ink2_df_select";
+        const select_batch = if (w.predecessor.scales != 0) "tf_ink2_df_select8_batch" else "tf_ink2_df_select_batch";
         var out: Drafter = .{
             .w = w,
             .k = k,
             .dense = dense,
             .lane = lane,
-            .qk = try k.mod.function("tf_ink2_df_qk"),
-            .attention = try k.mod.function("tf_ink2_df_attn"),
-            .convolve = try k.mod.function("tf_ink2_df_conv"),
-            .select = try k.mod.function(if (w.predecessor.scales != 0) "tf_ink2_df_select8" else "tf_ink2_df_select"),
+            .qk = .{ try k.mod.function("tf_ink2_df_qk"), try k.mod.function("tf_ink2_df_qk_batch") },
+            .attention = .{ try k.mod.function("tf_ink2_df_attn"), try k.mod.function("tf_ink2_df_attn_batch") },
+            .convolve = .{ try k.mod.function("tf_ink2_df_conv"), try k.mod.function("tf_ink2_df_conv_batch") },
+            .select = .{ try k.mod.function(select), try k.mod.function(select_batch) },
+            .tail = try k.mod.function("tf_ink2_df_tail"),
+            .stage_rules = try k.mod.function("tf_ink2_df_rules"),
             .memory = memory,
-            .scratch = Scratch.layout(memory.ptr, rows_per_pass, &used),
+            .readback = readback,
+            .scratch = Scratch.layout(memory.ptr, rows_per_pass, bf16_head, &used),
             .ring_size = ring(context),
             .graph_engine = .{ .d = d },
         };
@@ -144,7 +184,7 @@ pub const Drafter = struct {
     }
 
     pub fn enableGraphs(d: *Drafter, a: std.mem.Allocator) void {
-        d.graphs = .init(a, d.graph_engine.engine(), .{});
+        d.graphs = .init(a, d.graph_engine.engine(), .{ .max = 2 * max_batch });
         d.graphs.?.name = "inkling2 mini dflash2 proposal";
     }
 
@@ -158,6 +198,7 @@ pub const Drafter = struct {
 
     pub fn deinit(d: *Drafter) void {
         if (d.graphs) |*g| g.deinit();
+        if (d.readback) |*readback| readback.free();
         for (d.sessions[0..d.count]) |*session| session.memory.free();
         d.memory.free();
         if (d.lane) |*l| l.unload();
@@ -173,15 +214,15 @@ pub const Drafter = struct {
         try ops.tobf(k, s, a, rows, n, n, out, n, 0, n);
     }
 
-    fn qkArgs(d: *const Drafter, session: *const Session, i: usize, heads: usize, pos: usize) dsp.QkArgs {
+    fn qkArgs(d: *const Drafter, session: ?*const Session, i: usize, heads: usize, pos: usize) dsp.QkArgs {
         const l = d.w.layer[i];
         return .{
             .x = d.scratch.matrix,
             .qw = l.q_norm,
             .kw = l.k_norm,
             .q = d.scratch.q,
-            .kc = session.k[i],
-            .vc = session.v[i],
+            .kc = if (session) |r| r.k[i] else 0,
+            .vc = if (session) |r| r.v[i] else 0,
             .ld = @intCast(heads * w_.dim + 2 * w_.kv),
             .hq = @intCast(heads),
             .hk = w_.kv_heads,
@@ -213,19 +254,22 @@ pub const Drafter = struct {
         session.held_len = 0;
     }
 
-    fn launch(f: cuda.Function, s: cuda.Stream, x: usize, y: usize, threads: u32, args: anytype) !void {
+    fn launch(f: cuda.Function, s: cuda.Stream, x: usize, y: usize, z: usize, threads: u32, args: anytype) !void {
         var a: cuda.Args = .{};
         inline for (args) |arg| a.add(arg);
-        try cuda.launch.launch(f, .{ .grid = .{ .x = @intCast(x), .y = @intCast(y) }, .block = .{ .x = threads } }, s, &a);
+        const grid: cuda.Dim3 = .{ .x = @intCast(x), .y = @intCast(y), .z = @intCast(z) };
+        try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, &a);
     }
 
-    fn attend(d: *const Drafter, s: cuda.Stream, session: *const Session, i: usize) !void {
+    fn attend(d: *const Drafter, s: cuda.Stream, session: ?*const Session, i: usize, batch: usize) !void {
         const a = d.scratch;
-        try launch(d.qk, s, block, w_.heads + w_.kv_heads, 64, .{ d.qkArgs(session, i, w_.heads, 0), a.position });
+        const position = a.inputs + @offsetOf(Inputs, "position");
+        const kv = a.inputs + @offsetOf(Inputs, "kv") + i * @sizeOf(PtrBatch);
+        const qk = d.qkArgs(session, i, w_.heads, 0);
         const at: dsp.AttnArgs = .{
             .q = a.q,
-            .kc = session.k[i],
-            .vc = session.v[i],
+            .kc = qk.kc,
+            .vc = qk.vc,
             .po = a.partials,
             .pml = a.maxima,
             .T = block,
@@ -237,26 +281,34 @@ pub const Drafter = struct {
             .c0 = 0,
             .scale = 1.0 / @sqrt(@as(f32, w_.dim)),
         };
-        try launch(d.attention, s, chunks, w_.kv_heads, 256, .{ at, a.position, @as(i32, w_.window) });
-        try launch(d.k.merge, s, block * w_.heads, 1, 128, .{
-            a.partials, a.maxima, @as(i32, chunks), @as(i32, block * w_.heads), a.attn,
+        if (session != null) {
+            try launch(d.qk[0], s, block, w_.heads + w_.kv_heads, 1, 64, .{ qk, position });
+            try launch(d.attention[0], s, chunks, w_.kv_heads, 1, 256, .{ at, position, @as(i32, w_.window) });
+        } else {
+            try launch(d.qk[1], s, block, w_.heads + w_.kv_heads, batch, 64, .{ qk, position, kv });
+            try launch(d.attention[1], s, chunks, w_.kv_heads, batch, 256, .{ at, position, @as(i32, w_.window), kv });
+        }
+        const heads = batch * block * w_.heads;
+        try launch(d.k.merge, s, heads, 1, 1, 128, .{
+            a.partials, a.maxima, @as(i32, chunks), @as(i32, @intCast(heads)), a.attn,
         });
     }
 
-    fn convInput(d: *const Drafter, k: *const ops.Kernels, s: cuda.Stream, norm: u64, cv: w_.Conv) !void {
+    fn convInput(d: *const Drafter, k: *const ops.Kernels, s: cuda.Stream, norm: u64, cv: w_.Conv, batch: usize, serial: bool) !void {
         const a = d.scratch;
-        try dsp.addNorm(&d.k, s, a.residual, 0, 0, 0, norm, a.normed, block, h, w_.eps);
-        try d.project(k, s, a.normed, cv.projection, a.delta, block, 4 * w_.groups, h);
-        try launch(d.convolve, s, block, 1, 256, .{ a.normed, a.delta, cv.base, a.conv, @as(i32, h), @as(i32, 0) });
+        const rows = batch * block;
+        try dsp.addNorm(&d.k, s, a.residual, 0, 0, 0, norm, a.normed, rows, h, w_.eps);
+        try d.project(k, s, a.normed, cv.projection, a.delta, rows, 4 * w_.groups, h);
+        try launch(d.convolve[@intFromBool(!serial)], s, block, batch, 1, 256, .{ a.normed, a.delta, cv.base, a.conv, @as(i32, h), @as(i32, 0) });
     }
 
-    fn convOutput(d: *const Drafter, k: *const ops.Kernels, s: cuda.Stream, x: u64, matrix: fp8.Matrix, width: usize, cv: w_.Conv) !void {
+    fn convOutput(d: *const Drafter, k: *const ops.Kernels, s: cuda.Stream, x: u64, matrix: fp8.Matrix, width: usize, cv: w_.Conv, batch: usize, serial: bool) !void {
         const a = d.scratch;
-        try d.project(k, s, x, matrix, a.conv, block, h, width);
-        try launch(d.convolve, s, block, 1, 256, .{ a.conv, a.delta, cv.base, a.residual, @as(i32, h), @as(i32, 1) });
+        try d.project(k, s, x, matrix, a.conv, batch * block, h, width);
+        try launch(d.convolve[@intFromBool(!serial)], s, block, batch, 1, 256, .{ a.conv, a.delta, cv.base, a.residual, @as(i32, h), @as(i32, 1) });
     }
 
-    fn selectStep(d: *const Drafter, s: cuda.Stream, i: usize, vocab: usize) !void {
+    fn selectStep(d: *const Drafter, s: cuda.Stream, i: usize, vocab: usize, key: Key, serial: bool) !void {
         const a = d.scratch;
         const p = d.w.predecessor;
         const q = d.w.successor;
@@ -270,7 +322,11 @@ pub const Drafter = struct {
         args.add(@as(i32, @intCast(i)));
         args.add(@as(i32, @intCast(vocab)));
         args.add(@as(f32, w_.cap));
-        try cuda.launch.launch(d.select, .{ .grid = .{ .x = 1 }, .block = .{ .x = 512 } }, s, &args);
+        if (!serial) args.add(@as(i32, @intCast(key.n)));
+        try cuda.launch.launch(d.select[@intFromBool(!serial)], .{
+            .grid = .{ .x = @intCast(key.batch) },
+            .block = .{ .x = 512 },
+        }, s, &args);
     }
 
     const Block = struct {
@@ -278,6 +334,7 @@ pub const Drafter = struct {
         m: *const engine.Model,
         k: *const engine.Kernels,
         key: Key,
+        legacy: ?Proposal,
 
         fn run(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
             const b: *Block = @ptrCast(@alignCast(ptr));
@@ -285,58 +342,131 @@ pub const Drafter = struct {
             const a = d.scratch;
             const k = &b.k.glue;
             const target = b.m.w.c.text;
-            const session = &d.sessions[b.key.slot];
-            try ops.embed(k, s, a.walk, block, b.m.w.embed, b.m.w.embed_norm, a.residual, h, target.eps);
+            const session = if (b.legacy) |r| &d.sessions[r.slot] else null;
+            const serial = session != null;
+            const batch = b.key.batch;
+            const rows = batch * block;
+            try ops.embed(k, s, a.walk, rows, b.m.w.embed, b.m.w.embed_norm, a.residual, h, target.eps);
             for (d.w.layer, 0..) |l, i| {
-                try d.convInput(k, s, l.input_norm, l.attention_conv);
-                try d.project(k, s, a.conv, l.qkv, a.matrix, block, w_.q + 2 * w_.kv, h);
-                try d.attend(s, session, i);
-                try d.convOutput(k, s, a.attn, l.out, w_.q, l.attention_conv);
+                try d.convInput(k, s, l.input_norm, l.attention_conv, batch, serial);
+                try d.project(k, s, a.conv, l.qkv, a.matrix, rows, w_.q + 2 * w_.kv, h);
+                try d.attend(s, session, i, batch);
+                try d.convOutput(k, s, a.attn, l.out, w_.q, l.attention_conv, batch, serial);
 
-                try d.convInput(k, s, l.post_norm, l.mlp_conv);
-                try d.project(k, s, a.conv, l.gate_up, a.matrix, block, 2 * w_.inter, h);
-                try dsp.silu(&d.k, s, a.matrix, a.act, block, w_.inter);
-                try d.convOutput(k, s, a.act, l.down, w_.inter, l.mlp_conv);
+                try d.convInput(k, s, l.post_norm, l.mlp_conv, batch, serial);
+                try d.project(k, s, a.conv, l.gate_up, a.matrix, rows, 2 * w_.inter, h);
+                try dsp.silu(&d.k, s, a.matrix, a.act, rows, w_.inter);
+                try d.convOutput(k, s, a.act, l.down, w_.inter, l.mlp_conv, batch, serial);
             }
-            try dsp.addNorm(&d.k, s, a.residual, 0, 0, 0, d.w.norm, a.normed, block, h, w_.eps);
-            const x = a.normed + h * 2;
+            try dsp.addNorm(&d.k, s, a.residual, 0, 0, 0, d.w.norm, a.normed, rows, h, w_.eps);
             const n = b.key.n;
+            const tails = batch * n;
+            const x = if (serial or batch == 1) a.normed + h * 2 else a.conv;
+            if (!serial and batch > 1) try launch(d.tail, s, n, batch, 1, 256, .{ a.normed, x, @as(i32, h) });
             const v = target.unpadded_vocab;
             // The target's padding rows cannot be offered by the draft.
             if (d.w.base) |w| {
-                try d.lane.?.matmul(s, x, h, n, w, a.logits, 0);
+                try d.lane.?.matmul(s, x, h, tails, w, a.logits, 0);
             } else {
-                try d.dense.rows(s, x, h, b.m.w.unembed, a.logits_f32, v, n, v, h);
-                try ops.tobf(k, s, a.logits_f32, n, v, v, a.logits, v, 0, v);
+                try d.dense.rows(s, x, h, b.m.w.unembed, a.logits_f32, v, tails, v, h);
+                try ops.tobf(k, s, a.logits_f32, tails, v, v, a.logits, v, 0, v);
             }
-            try b.k.draws.topkRows(s, a.logits, v, w_.top_k, a.top_parts, a.top, n);
-            try d.project(k, s, x, d.w.project, a.projected, n, w_.rank, h);
+            try b.k.draws.topkRows(s, a.logits, v, w_.top_k, a.top_parts, a.top, tails);
+            try d.project(k, s, x, d.w.project, a.projected, tails, w_.rank, h);
+            if (!serial and b.key.sampled != 0) {
+                try launch(d.stage_rules, s, 1, 1, 1, 32, .{
+                    a.inputs + @offsetOf(Inputs, "rule"), a.rules, @as(i32, @intCast(batch)),
+                });
+            }
             for (0..n) |i| {
-                try d.selectStep(s, i, v);
-                if (b.key.rule != 0) {
-                    try b.k.draws.draw(s, a.scores, w_.top_k, b.key.rule, a.position, i, a.walk + (i + 1) * 4, 1, a.ids, null);
+                try d.selectStep(s, i, v, b.key, serial);
+                var sampled = b.key.sampled;
+                while (sampled != 0) : (sampled &= sampled - 1) {
+                    const lane: usize = @ctz(sampled);
+                    const rule = if (b.legacy) |r| r.rule.? else a.rules + lane * @sizeOf(Rule);
+                    const position = a.inputs + @offsetOf(Inputs, "position") + lane * 4;
+                    try b.k.draws.draw(
+                        s,
+                        a.scores + lane * w_.top_k * 2,
+                        w_.top_k,
+                        rule,
+                        position,
+                        i,
+                        a.walk + (lane * block + i + 1) * 4,
+                        1,
+                        a.ids + lane * w_.top_k * @sizeOf(i64),
+                        null,
+                    );
                 }
             }
         }
     };
 
     pub fn propose(d: *Drafter, slot: usize, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, pending: u32, n: usize, rule: ?u64) !void {
-        const session = &d.sessions[slot];
-        if (n == 0 or n > depth or session.end == 0) return error.BadDraftDepth;
+        const legacy: Proposal = .{ .slot = slot, .pending = pending, .n = n, .rule = rule };
+        try d.proposeGroup(m, k, s, &.{legacy}, legacy);
+    }
+
+    pub fn proposeBatch(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal) !void {
+        if (proposals.len == 0) return;
+        try d.proposeGroup(m, k, s, proposals, null);
+    }
+
+    fn proposeGroup(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal, legacy: ?Proposal) !void {
+        var inputs: Inputs = std.mem.zeroes(Inputs);
+        const key = try d.batchInputs(proposals, &inputs);
         const a = d.scratch;
-        var ids: [block]u32 = @splat(w_.mask);
-        ids[0] = pending;
-        const position: i32 = @intCast(session.end);
-        try cuda.copy_source.enqueue(d.memory.d, a.walk, std.mem.sliceAsBytes(&ids), s);
-        try cuda.copy_source.enqueue(d.memory.d, a.position, std.mem.asBytes(&position), s);
-        const key: Key = .{ .slot = slot, .n = n, .rule = rule orelse 0 };
-        var b: Block = .{ .d = d, .m = m, .k = k, .key = key };
-        if (d.graphs) |*g| {
-            _ = try g.run(key, s, 0, .{ .ctx = &b, .run = Block.run });
-        } else try Block.run(&b, s);
-        try s.synchronize();
-        try d.memory.download(@intCast(a.walk - d.memory.ptr + 4), std.mem.sliceAsBytes(session.held[0..n]));
-        for (session.held[0..n]) |t| if (t >= m.w.c.text.unpadded_vocab) return error.DraftNonfinite;
-        session.held_len = n;
+        try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
+        var b: Block = .{ .d = d, .m = m, .k = k, .key = key, .legacy = legacy };
+        const graphs = if (legacy == null and d.graphs != null) &d.graphs.? else null;
+        if (graphs) |g| _ = try g.run(key, s, 0, .{ .ctx = &b, .run = Block.run }) else try Block.run(&b, s);
+
+        if (d.readback == null) d.readback = try cuda.HostBuffer.alloc(d.memory.d, @sizeOf(@FieldType(Inputs, "walk")));
+        const readback = d.readback.?;
+        const result = readback.slice([block]u32)[0..proposals.len];
+        {
+            errdefer {
+                cuda.copy_source.retainPinned(d.memory.d, readback, s);
+                d.readback = null;
+            }
+            try d.memory.downloadAsync(a.walk - d.memory.ptr, std.mem.sliceAsBytes(result), s.handle);
+            try s.synchronize();
+        }
+        const end = key.n + 1;
+        for (result) |*row| for (row[1..end]) |t| {
+            if (t >= m.w.c.text.unpadded_vocab) return error.DraftNonfinite;
+        };
+        for (proposals, result) |r, *row| {
+            const session = &d.sessions[r.slot];
+            @memcpy(session.held[0..key.n], row[1..end]);
+            session.held_len = key.n;
+        }
+    }
+
+    fn batchInputs(d: *const Drafter, proposals: []const Proposal, inputs: *Inputs) !Key {
+        if (proposals.len > max_batch) return error.BadDraftBatch;
+        const n = proposals[0].n;
+        if (n == 0 or n > depth) return error.BadDraftDepth;
+        var key: Key = .{ .batch = proposals.len, .n = n, .sampled = 0 };
+        var used: std.StaticBitSet(engine.max_slots) = .empty;
+        for (proposals, 0..) |r, lane| {
+            if (r.slot >= d.count or used.isSet(r.slot) or r.n != n) return error.BadDraftBatch;
+            used.set(r.slot);
+            const session = &d.sessions[r.slot];
+            if (session.end == 0 or session.end > std.math.maxInt(i32) - block) return error.BadDraftDepth;
+            inputs.position[lane] = @intCast(session.end);
+            inputs.walk[lane] = @splat(w_.mask);
+            inputs.walk[lane][0] = r.pending;
+            for (&inputs.kv, 0..) |*kv, i| {
+                kv.k[lane] = session.k[i];
+                kv.v[lane] = session.v[i];
+            }
+            const rule = r.rule orelse 0;
+            if (rule != 0) {
+                inputs.rule[lane] = rule;
+                key.sampled |= @as(u8, 1) << @intCast(lane);
+            }
+        }
+        return key;
     }
 };

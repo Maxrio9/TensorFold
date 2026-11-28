@@ -1,8 +1,9 @@
-// Inkling 2's prompt-row kernels: the router's row dots in tiles (tf_ink2_rowdot's bits), the dense GEMM's epilogue.
+// Inkling 2's prompt row dots and dense GEMM epilogue.
 #include <cstdint>
 #include <cuda_bf16.h>
 
 #include "exl3_candidate.cuh"
+#include "bf16_tiles.cuh"
 
 namespace ink2r {
 
@@ -69,16 +70,48 @@ __device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, cons
     }
 }
 
+template <bool Bf16>
+__device__ __forceinline__ void rowDotMma(const uint16_t* x, const uint16_t* w, void* out,
+                                         int rows, int cols, int width, int act) {
+    using namespace ink2gemm;
+    Acc acc = {};
+    dot(x, w, rows, cols, width, acc);
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi)
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int r = row(mi, e), c = col(ni, e);
+                if (r >= rows || c >= cols) continue;
+                const float sum = acc[mi][ni][e];
+                const float value = act == 1 ? 1.0f / (1.0f + expf(-sum)) : sum;
+                const size_t index = size_t(r) * cols + c;
+                if constexpr (Bf16)
+                    static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(value));
+                else
+                    static_cast<float*>(out)[index] = value;
+            }
+}
+
 }  // namespace ink2r
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(
     const uint16_t* x, const uint16_t* w, float* out, int rows, int j, int c, int act) {
+#if __CUDA_ARCH__ >= 1200
+    ink2r::rowDotMma<false>(x, w, out, rows, j, c, act);
+#else
     ink2r::rowDotTiles<false>(x, w, out, rows, j, c, act);
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_bf16(
     const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, int j, int c, int act) {
+#if __CUDA_ARCH__ >= 1200
+    ink2r::rowDotMma<true>(x, w, out, rows, j, c, act);
+#else
     ink2r::rowDotTiles<true>(x, w, out, rows, j, c, act);
+#endif
 }
 
 // A warp a (row, 128-column block) of a prompt GEMM's fp32 sums: transform, svh, 2^-3 (tf_exl3_prompt_job's tail).
