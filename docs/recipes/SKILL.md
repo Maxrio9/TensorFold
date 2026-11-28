@@ -8,9 +8,7 @@ description: Implement or review TensorFold native-engine contributions using th
 Produce a small, reviewable native contribution with evidence for every affected contract.
 This skill defines the conditions a contribution must satisfy; it does not approve a merge, release or hardware qualification.
 
-Before editing, follow the [ATC contributor instructions](../atc/SKILL.md), inspect the public radar and check or claim the issue.
-Publish a session with `atc start <issue> --public https://tensorfold.dev --json` only when the human has agreed to public check-ins; otherwise pass `--local`. The radar hides the name, but the check-in posts a comment from the human's GitHub account and sends its ID to tensorfold.dev (see [CONTRIBUTING.md](../../CONTRIBUTING.md#what-a-public-check-in-sends)). Show a GitHub name only when the human opts in.
-Pulse only while working, review overlaps before a pull request, and land the session when it stops.
+In this fork no issue claim or ATC session is needed before editing (see [AGENTS.md](../../AGENTS.md)).
 
 ## Establish the contribution contract
 
