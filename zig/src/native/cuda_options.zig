@@ -42,16 +42,6 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
             return false;
         };
     }
-    if (comptime @hasField(F.Options, "loopcd_hidden")) {
-        if (!std.math.isFinite(o.loopcd_hidden)) {
-            problem.* = "--loopcd-hidden must be finite";
-            return false;
-        }
-        opts.loopcd_hidden = o.loopcd_hidden;
-    } else if (o.loopcd_hidden != 0) {
-        problem.* = "--loopcd-hidden requires Inkling 2 Mini CUDA";
-        return false;
-    }
     if (comptime @hasField(F.Options, "last_loop_kv")) {
         opts.last_loop_kv = o.last_loop_kv;
         opts.host_embed = o.host_embed;
