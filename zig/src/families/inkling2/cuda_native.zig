@@ -272,7 +272,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (!moved) stream.deinit();
     const sm = try ctx.capability();
     var lazy: ?lazy_head.Head = if (c.exl3 and sm >= 120 and lazy_head.enabled() and lazy_head.eligible(c.text.unpadded_vocab, c.text.hidden))
-        lazy_head.Head.init(gpa, ctx.d, stream, w.unembed, c.text.unpadded_vocab, c.text.hidden, c.text.logit_cap) catch |err| switch (err) {
+        lazy_head.Head.initHot(gpa, ctx.d, stream, w.unembed, c.text.unpadded_vocab, c.text.hidden, c.text.logit_cap, if (drafter != null and drafter.?.kind == .dflash2 and drafter.?.usesFp8Head(sm)) @import("hotvocab.zig").count() else 0) catch |err| switch (err) {
             error.Inkling2FP8HeadWeights => null,
             else => return err,
         }

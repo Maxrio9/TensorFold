@@ -221,6 +221,29 @@ pub fn prep(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: 
     try go(if (kv.format == .fp8) k.prep_fp8 else k.prep, s, .{ .x = r.rows, .y = r.heads + 2 * r.kv_heads }, 32, &a);
 }
 
+// Adapted from MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold @ 7defca9, 0020, MiaAI Lab, Apache-2.0.
+pub fn prepKvOnly(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: [2]u64, kv: Cache) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ 0, raw[0], raw[1], 0, 0, 0, r.pos, r.seg_of, r.segs, 0, 0, kv.k, kv.v }) |v| a.add(v);
+    a.add(int(0));
+    a.add(int(r.kv_heads));
+    a.add(int(l.ring));
+    a.add(int(@intFromBool(l.tau)));
+    for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+    try go(if (kv.format == .fp8) k.prep_fp8 else k.prep, s, .{ .x = r.rows, .y = 2 * r.kv_heads }, 32, &a);
+}
+
+pub fn prepQOnly(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, raw: [2]u64, scales: [2]u64, q: u64, rel: u64, kv: Cache) !void {
+    var a: cuda.Args = .{};
+    for ([_]u64{ raw[0], 0, 0, raw[1], scales[0], scales[1], r.pos, r.seg_of, r.segs, q, rel, 0, 0 }) |v| a.add(v);
+    a.add(int(r.heads));
+    a.add(int(r.kv_heads));
+    a.add(int(l.ring));
+    a.add(int(@intFromBool(l.tau)));
+    for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+    try go(if (kv.format == .fp8) k.prep_fp8 else k.prep, s, .{ .x = r.rows, .y = r.heads }, 32, &a);
+}
+
 /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
 pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64, tab: u64) !void {
     var a: cuda.Args = .{};

@@ -20,6 +20,17 @@ const window_rows = engine.window_rows;
 const round = engine.round;
 const token_ring = 1024;
 
+fn trimTail(at: usize, end: usize, mark: usize) usize {
+    return @max(at, @min(end -| 8, mark -| (2047 + 8))) - at;
+}
+
+test "prompt trim retains warmup and the next mark's drafter window" {
+    try std.testing.expectEqual(@as(usize, 2040), trimTail(0, 2048, 8192));
+    try std.testing.expectEqual(@as(usize, 2040), trimTail(4096, 6144, 8192));
+    try std.testing.expectEqual(@as(usize, 0), trimTail(6144, 8192, 8192));
+    try std.testing.expectEqual(@as(usize, 0), trimTail(0, 128, 128));
+}
+
 const Lane = struct {
     len: usize = 0,
     fill: ?usize = null,
@@ -334,6 +345,14 @@ pub const Backend = struct {
             if (reuse_at > at and reuse_at < end) end = reuse_at;
         }
         const done = end == prompt.len;
+        if (s.images.len == 0 and b.m.w.c.exl3 and
+            (b.drafter == null or (b.m.capture_taps and b.drafter.? == .dflash2)) and
+            (@import("sys").environment.read(bool, "TF_INKLING2_PROMPT_TRIM", true) catch true))
+        {
+            b.m.trim_tail = trimTail(at, end, mark);
+            b.m.trim_pos = at;
+        }
+        defer b.m.trim_tail = 0;
         if (s.images.len == 0) {
             try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
         } else {

@@ -25,6 +25,7 @@ pub const Set = struct {
     topks: [2]K(route.Topk) = undefined,
     topk_warp: route.TopkWarp = undefined,
     lazy: K(head.Check) = undefined,
+    lazy_mapped: K(head.Check) = undefined,
     gateups: [2]G(route.Gateup) = undefined,
     tails: [3]G(route.Tail) = undefined,
     convs: [8]G(conv.Conv) = undefined,
@@ -49,6 +50,7 @@ pub const Set = struct {
         for (&set.topks, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .unbiased = i == 1 } };
         set.topk_warp = .{ .fixture = .{ .rig = rig, .k = .{ .kern = k, .warp = true } } };
         set.lazy = .{ .rig = rig, .k = .{ .kern = k } };
+        set.lazy_mapped = .{ .rig = rig, .k = .{ .kern = k, .mapped = true } };
         for (&set.gateups, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .swapped = i == 1 } };
         for (&set.tails, 0..) |*x, i| x.* = .{ .rig = rig, .k = .{ .kern = k, .f32_out = i == 1, .shifted = i == 2 } };
         const cf = [_]conv.Form{ .kv_static, .kv_dynamic, .attn, .attn_boundary, .mlp, .kv_static, .attn, .kv_static };
@@ -62,6 +64,7 @@ pub const Set = struct {
         if (k.topk_warp != null) {
             try list.append(a, set.topk_warp.kernel());
             try list.append(a, set.lazy.kernel());
+            try list.append(a, set.lazy_mapped.kernel());
         }
     }
 
@@ -70,6 +73,7 @@ pub const Set = struct {
         inline for (groups) |f| for (&@field(set, f)) |*x| x.deinit();
         set.topk_warp.deinit();
         set.lazy.deinit();
+        set.lazy_mapped.deinit();
         set.k.unload();
         set.loaded = false;
     }

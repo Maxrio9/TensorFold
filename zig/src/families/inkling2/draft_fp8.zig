@@ -9,6 +9,7 @@ pub const Options = struct {
     layers: bool = false,
     head: bool = false,
     borrow_head: bool = false,
+    hot: usize = 0,
 
     pub fn fromEnv(borrow_head: bool, default_fp8: bool) Options {
         return .{
@@ -23,7 +24,7 @@ pub const Options = struct {
     }
 
     pub fn baseBytes(o: Options, n: usize, k: usize) usize {
-        return if (o.head and !o.borrow_head) lazy_head.codeBytes(n, k) else 0;
+        return if (o.head and !o.borrow_head) lazy_head.codeBytes(if (o.hot != 0) o.hot else n, k) else 0;
     }
 };
 
@@ -103,6 +104,7 @@ pub const Arena = struct {
     memory: ?cuda.DeviceBuffer = null,
     packer: ?*const Packer = null,
     used: usize = 0,
+    base_map: u64 = 0,
 
     fn alloc(a: *Arena, bytes: usize) u64 {
         a.used = std.mem.alignForward(usize, a.used, 16);
@@ -151,8 +153,19 @@ pub const Arena = struct {
     pub fn base(a: *Arena, o: Options, head: ?BaseHead, n: usize, k: usize) !?cuda.qmmf.Weight {
         if (!o.head) return null;
         if (o.borrow_head) return if (head) |h| h.borrowed else null;
+        if (o.hot != 0) {
+            a.base_map = a.alloc(n * 4);
+            if (a.memory) |mem| {
+                const map = try @import("hotvocab.zig").mapping(std.heap.page_allocator, o.hot, n);
+                defer std.heap.page_allocator.free(map);
+                try mem.upload(a.base_map - mem.ptr, std.mem.sliceAsBytes(map));
+            }
+        }
         const dest = a.alloc(o.baseBytes(n, k));
-        if (head) |h| return try lazy_head.pack(h.stream.d, h.stream, h.source, dest, n, k);
+        if (head) |h| {
+            if (o.hot != 0) return try lazy_head.packMapped(h.stream.d, h.stream, h.source, dest, n, o.hot, k, a.base_map);
+            return try lazy_head.pack(h.stream.d, h.stream, h.source, dest, n, k);
+        }
         return null;
     }
 };

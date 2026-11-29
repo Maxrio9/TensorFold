@@ -12,6 +12,10 @@ pub fn main(init: std.process.Init) !void {
     var ctx = try cuda.Context.init(&driver, 0);
     defer ctx.deinit();
     const gpu: check.Gpu = .{ .d = &driver, .ctx = &ctx, .gpa = init.gpa, .io = init.io };
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-radix-contract"))
+        return radixContract(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-track1-limits"))
+        return @import("contract_inkling2_track1.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-d2-parity"))
         return @import("inkling2_mini_d2.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-contract"))
@@ -87,6 +91,25 @@ fn dsparkContract(gpu: check.Gpu) !void {
     try check.expect(tally.kernels != 0 and tally.problems() == 0, "Mini DSpark contract", .{});
 }
 
+fn radixContract(gpu: check.Gpu) !void {
+    var stream = try cuda.Stream.init(gpu.d, false);
+    defer stream.deinit();
+    var mod = try cuda.Module.load(gpu.d, cuda.kernels.sample);
+    defer mod.unload();
+    const draws = try cuda.sample.Draws.resolve(mod);
+    if (draws.topk_radix16_fn == null) return error.DFlash2RadixCheckUnavailable;
+    const Check = @import("contract_inkling2_ops_ref.zig").Checked(@import("contract_inkling2_radix.zig").Check);
+    var good: Check = .{ .rig = .{ .gpu = gpu, .s = stream }, .k = .{ .draws = &draws } };
+    defer good.deinit();
+    var bad: Check = .{ .rig = .{ .gpu = gpu, .s = stream }, .k = .{ .draws = &draws, .fault = true } };
+    defer bad.deinit();
+    const kernels = [_]gates.Kernel{ good.kernel(), bad.kernel() };
+    var tally: gates.Tally = .{};
+    try gates.runAll(gpu.gpa, &kernels, 0x6b63, &tally);
+    std.debug.print("MINI RADIX CONTRACT {d}/{d} kernels, {d}/{d} controls, {d} problems\n", .{ tally.passed, tally.kernels, tally.caught, tally.controls, tally.problems() });
+    try check.expect(tally.kernels == 1 and tally.controls == 1 and tally.problems() == 0, "Mini radix contract", .{});
+}
+
 fn headContract(gpu: check.Gpu) !void {
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();
@@ -95,11 +118,11 @@ fn headContract(gpu: check.Gpu) !void {
     var set: @import("contract_inkling2_ops.zig").Set = .{};
     try set.init(gpu, stream, gpu.gpa, &kernels);
     defer set.deinit();
-    @import("contract_after.zig").keep(&kernels, &.{ "inkling2 Mini warp router", "inkling2 Mini certified greedy head" });
+    @import("contract_after.zig").keep(&kernels, &.{ "inkling2 Mini warp router", "inkling2 Mini certified greedy head", "inkling2 Mini mapped certified greedy head" });
     var tally: gates.Tally = .{};
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
     std.debug.print("MINI HEAD CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
-    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini head and router contract", .{});
+    try check.expect(tally.kernels == 3 and tally.problems() == 0, "Mini head and router contract", .{});
 }
 
 fn cacheContract(gpu: check.Gpu) !void {

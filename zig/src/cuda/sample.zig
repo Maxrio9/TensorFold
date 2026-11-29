@@ -67,6 +67,7 @@ pub const Draws = struct {
     logprob_rows_fn: Function,
     topk_slices_fn: Function,
     topk_merge_fn: Function,
+    topk_radix16_fn: ?Function = null,
     /// tf_draw_rows; null in a kernel set built before it, where drawRows falls back to one launch a row.
     draw_rows_fn: ?Function = null,
     /// tf_draw_ids_rows: rows under per-row rules at an offset, columns mapped by IDS (null: whole head).
@@ -85,7 +86,7 @@ pub const Draws = struct {
     pub const topk_slice = 4096;
 
     pub fn resolve(mod: Module) !Draws {
-        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null };
+        return .{ .draw_fn = try mod.function("tf_draw"), .draw_ids_fn = try mod.function("tf_draw_ids"), .logprob_rows_fn = try mod.function("tf_logprob_rows"), .topk_slices_fn = try mod.function("tf_topk_slices"), .topk_merge_fn = try mod.function("tf_topk_merge"), .topk_radix16_fn = mod.function("tf_topk_slices_radix16") catch null, .draw_rows_fn = mod.function("tf_draw_rows") catch null, .draw_ids_rows_fn = mod.function("tf_draw_ids_rows") catch null, .slices = slicesOf(mod), .penalize_fn = mod.function("tf_penalize_rows") catch null };
     }
 
     fn slicesOf(mod: Module) ?[2]Function {
@@ -203,6 +204,10 @@ pub const Draws = struct {
 
     /// logprobRows' `k` best ids and logits alone (other words zero), many blocks a row; `parts`: topkPartsBytes.
     pub fn topkRows(d: *const Draws, s: Stream, logits: u64, vocab: usize, k: u8, parts: u64, out: u64, rows: usize) !void {
+        return d.topkRowsMode(s, logits, vocab, k, parts, out, rows, false);
+    }
+
+    pub fn topkRowsMode(d: *const Draws, s: Stream, logits: u64, vocab: usize, k: u8, parts: u64, out: u64, rows: usize, radix: bool) !void {
         const slices = std.math.divCeil(usize, vocab, topk_slice) catch unreachable;
         const pv = parts;
         const pi = parts + rows * slices * k * 4;
@@ -213,7 +218,7 @@ pub const Draws = struct {
         a.add(@as(u32, @intCast(slices)));
         a.add(pv);
         a.add(pi);
-        try launch_.launch(d.topk_slices_fn, .{ .grid = .{ .x = @intCast(slices), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
+        try launch_.launch(if (radix and k == 16) d.topk_radix16_fn orelse d.topk_slices_fn else d.topk_slices_fn, .{ .grid = .{ .x = @intCast(slices), .y = @intCast(rows), .z = 1 }, .block = .{ .x = 256 } }, s, &a);
         var b: launch_.Args = .{};
         b.add(pv);
         b.add(pi);

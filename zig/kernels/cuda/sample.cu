@@ -573,6 +573,143 @@ extern "C" __global__ void __launch_bounds__(256) tf_topk_slices(const __nv_bflo
     tf_logprob::topk_slice(L, V, k, slices, PV, PI);
 }
 
+// Adapted from MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold, 741c6b3, dflash.cu, MiaAI Lab, Apache-2.0.
+__device__ __forceinline__ uint16_t bf16Ord(uint16_t b) {
+    if ((b & 0x7FFFu) > 0x7F80u) return 0u;           // NaN below -inf
+    if (b == 0x8000u) return 0x8000u;                 // -0.0 equals +0.0
+    return (b & 0x8000u) ? static_cast<uint16_t>(~b) : static_cast<uint16_t>(b | 0x8000u);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_topk_slices_radix16(const __nv_bfloat16* __restrict__ logits,
+                                                               unsigned cols, unsigned k, unsigned slices,
+                                                               float* __restrict__ pv, unsigned* __restrict__ pi) {
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t s_hi_cut, s_above_hi, s_cut, s_cnt, s_need_eq;
+    __shared__ int s_min_j[8];
+    __shared__ float cand_v[16];
+    __shared__ int cand_i[16];
+    const int tid = threadIdx.x, r = blockIdx.y, c0 = blockIdx.x * 4096;
+    const int n = min(4096, (int)cols - c0);
+    const uint16_t* row = reinterpret_cast<const uint16_t*>(logits) + (long long)r * cols + c0;
+
+    __shared__ unsigned exceptional;
+    if (tid == 0) exceptional = n < 16 || k != 16;
+    __syncthreads();
+    for (int j = tid; j < n; j += 256)
+        if ((row[j] & 0x7f80u) == 0x7f80u) atomicOr(&exceptional, 1u);
+    __syncthreads();
+    if (exceptional) {
+        tf_logprob::topk_slice(logits, cols, k, slices, pv, pi);
+        return;
+    }
+    uint16_t raw[16], key[16];
+    hist[tid] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int j = tid + u * 256;
+        if (j < n) {
+            const uint16_t b = row[j];
+            raw[u] = b;
+            const uint16_t k = bf16Ord(b);
+            key[u] = k;
+            atomicAdd(&hist[k >> 8], 1u);
+        } else {
+            raw[u] = 0xFF80u;
+            key[u] = 0u;
+        }
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = 0u;
+        int hi = 255;
+        for (; hi >= 0; --hi) {
+            const uint32_t c = hist[hi];
+            if (acc + c >= 16) break;
+            acc += c;
+        }
+        s_hi_cut = static_cast<uint32_t>(hi);
+        s_above_hi = acc;
+    }
+    __syncthreads();
+    const uint32_t hi_cut = s_hi_cut;
+    hist[tid] = 0u;
+    __syncthreads();
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int j = tid + u * 256;
+        if (j < n && (key[u] >> 8) == hi_cut) atomicAdd(&hist[key[u] & 0xFFu], 1u);
+    }
+    __syncthreads();
+    if (tid == 0) {
+        uint32_t acc = s_above_hi;
+        int lo = 255;
+        for (; lo >= 0; --lo) {
+            const uint32_t c = hist[lo];
+            if (acc + c >= 16) break;
+            acc += c;
+        }
+        s_cut = (hi_cut << 8) | static_cast<uint32_t>(lo);
+        s_cnt = 0u;
+        s_need_eq = 16 - acc;
+    }
+    __syncthreads();
+    const uint32_t cut = s_cut;
+    uint32_t eq_mask = 0u;
+#pragma unroll
+    for (int u = 0; u < 16; ++u) {
+        const int j = tid + u * 256;
+        if (j < n) {
+            if (key[u] > cut) {
+                const uint32_t slot = atomicAdd(&s_cnt, 1u);
+                if (slot < 16) {
+                    cand_v[slot] = __bfloat162float(__ushort_as_bfloat16(raw[u]));
+                    cand_i[slot] = c0 + j;
+                }
+            } else if (key[u] == cut) {
+                eq_mask |= (1u << u);
+            }
+        }
+    }
+    __syncthreads();
+    const uint32_t need_eq = s_need_eq;
+    const int warp = tid >> 5, lane = tid & 31;
+    for (uint32_t t = 0; t < need_eq; ++t) {
+        int my_j = 0x7fffffff;
+        if (eq_mask) {
+            const int u = __ffs(eq_mask) - 1;
+            my_j = tid + u * 256;
+        }
+        for (int o = 16; o > 0; o >>= 1) my_j = min(my_j, __shfl_xor_sync(0xffffffffu, my_j, o));
+        if (lane == 0) s_min_j[warp] = my_j;
+        __syncthreads();
+        int best_j = s_min_j[0];
+        for (int w = 1; w < 8; ++w) best_j = min(best_j, s_min_j[w]);
+        if (best_j < n && (best_j & 255) == tid) {
+            const int u = best_j >> 8;
+            eq_mask &= ~(1u << u);
+            const uint32_t slot = atomicAdd(&s_cnt, 1u);
+            if (slot < 16) {
+                cand_v[slot] = __bfloat162float(__ushort_as_bfloat16(raw[u]));
+                cand_i[slot] = c0 + best_j;
+            }
+        }
+        __syncthreads();
+    }
+    const long long base = ((long long)r * slices + blockIdx.x) * 16;
+    if (tid < 16) {
+        const float my_v = cand_v[tid];
+        const int my_i = cand_i[tid];
+        int rank = 0;
+#pragma unroll
+        for (int k = 0; k < 16; ++k)
+            if (tf_logprob::better(cand_v[k], cand_i[k], my_v, my_i)) ++rank;
+        pv[base + rank] = my_v;
+        pi[base + rank] = my_i;
+    }
+}
+
+
 extern "C" __global__ void __launch_bounds__(256) tf_topk_merge(const float* PV, const unsigned* PI, unsigned n, unsigned k, unsigned* OUT) {
     tf_logprob::topk_merge(PV, PI, n, k, OUT + static_cast<size_t>(blockIdx.x) * tf_logprob::LP_WORDS);
 }

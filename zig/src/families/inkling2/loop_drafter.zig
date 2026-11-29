@@ -43,7 +43,9 @@ pub const Source = struct {
 
     fn options(src: Source, capability: u32, borrow_head: bool) fp8.Options {
         if (capability < 120) return .{};
-        return fp8.Options.fromEnv(borrow_head, src.kind == .dflash2);
+        var opts = fp8.Options.fromEnv(borrow_head, src.kind == .dflash2);
+        if (src.kind == .dflash2 and opts.head and !borrow_head) opts.hot = @import("hotvocab.zig").count();
+        return opts;
     }
 
     pub fn checkpointBytes(src: Source, a: std.mem.Allocator, io: std.Io, c: *const config.Config, capability: u32, borrow_head: bool) !usize {

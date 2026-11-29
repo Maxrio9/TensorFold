@@ -18,6 +18,10 @@ const Session = dspark.Session;
 pub const max_batch = 8;
 const Rule = cuda.sample.Rule;
 
+fn radixCheck() bool {
+    return @import("sys").environment.read(bool, "TF_INKLING2_DFLASH2_RADIX_CHECK", false) catch false;
+}
+
 pub const Proposal = struct { slot: usize, pending: u32, n: usize, rule: ?u64 };
 
 const PtrBatch = extern struct { k: [max_batch]u64, v: [max_batch]u64 };
@@ -63,6 +67,9 @@ const Scratch = struct {
     logits_f32: u64,
     top_parts: u64,
     top: u64,
+    check_parts: u64,
+    check_top: u64,
+    check_counts: u64,
     projected: u64,
     ids: u64,
     scores: u64,
@@ -74,14 +81,19 @@ const Scratch = struct {
         const b = 2;
         const rows = max_batch * block;
         const tails = max_batch * depth;
+        const hot = if (!bf16_head) @import("hotvocab.zig").count() else 0;
+        const vocab = if (hot != 0) hot else w_.vocab;
         var s: Scratch = undefined;
         const sizes = .{
             .taps = dspark.sharedTapBytes(rows_per_pass),
             .conv = rows * h * b,
             .normed = rows * h * b,
-            .logits = tails * w_.vocab * b,
-            .top_parts = cuda.sample.Draws.topkPartsBytes(w_.vocab, w_.top_k, tails),
+            .logits = tails * vocab * b,
+            .top_parts = cuda.sample.Draws.topkPartsBytes(vocab, w_.top_k, tails),
             .top = tails * top_words * 4,
+            .check_parts = if (radixCheck()) cuda.sample.Draws.topkPartsBytes(vocab, w_.top_k, tails) else 0,
+            .check_top = if (radixCheck()) @as(usize, tails * top_words * 4) else 0,
+            .check_counts = if (radixCheck()) @as(usize, 8) else 0,
             .projected = tails * w_.rank * b,
             .ids = max_batch * w_.top_k * @sizeOf(i64),
             .scores = max_batch * w_.top_k * b,
@@ -139,6 +151,8 @@ pub const Drafter = struct {
     convolve: [2]cuda.Function,
     select: [2]cuda.Function,
     tail: cuda.Function,
+    map_top: cuda.Function,
+    compare_top: cuda.Function,
     stage_rules: cuda.Function,
     memory: cuda.DeviceBuffer,
     readback: ?cuda.HostBuffer,
@@ -176,6 +190,8 @@ pub const Drafter = struct {
             .convolve = .{ try k.mod.function("tf_ink2_df_conv"), try k.mod.function("tf_ink2_df_conv_batch") },
             .select = .{ try k.mod.function(select), try k.mod.function(select_batch) },
             .tail = try k.mod.function("tf_ink2_df_tail"),
+            .map_top = try k.mod.function("tf_ink2_df_map_top"),
+            .compare_top = try k.mod.function("tf_ink2_df_compare_top"),
             .stage_rules = try k.mod.function("tf_ink2_df_rules"),
             .memory = memory,
             .readback = readback,
@@ -183,6 +199,10 @@ pub const Drafter = struct {
             .ring_size = ring(context),
             .graph_engine = .{ .d = d },
         };
+        if (radixCheck()) {
+            const zeros = [_]u32{ 0, 0 };
+            try memory.upload(out.scratch.check_counts - memory.ptr, std.mem.asBytes(&zeros));
+        }
         try out.reserve(1);
         return out;
     }
@@ -207,6 +227,14 @@ pub const Drafter = struct {
         if (d.graphs) |*g| g.deinit();
         if (d.readback) |*readback| readback.free();
         for (d.sessions[0..d.count]) |*session| session.memory.free();
+        if (radixCheck()) {
+            var counts: [2]u32 = .{ 0, 0 };
+            if (d.memory.download(d.scratch.check_counts - d.memory.ptr, std.mem.asBytes(&counts))) |_| {
+                std.log.info("DFlash2 radix check rows={d} mismatches={d}", .{ counts[0], counts[1] });
+            } else |err| {
+                std.log.err("DFlash2 radix check readback failed: {}", .{err});
+            }
+        }
         d.memory.free();
         if (d.lane) |*l| l.unload();
         d.dense.unload();
@@ -371,14 +399,31 @@ pub const Drafter = struct {
             const x = if (serial or batch == 1) a.normed + h * 2 else a.conv;
             if (!serial and batch > 1) try launch(d.tail, s, n, batch, 1, 256, .{ a.normed, x, @as(i32, h) });
             const v = target.unpadded_vocab;
+            const hot = if (d.w.base != null) (if (d.w.hot != 0) d.w.hot else if (b.m.lazy_head) |head| head.hot else 0) else 0;
+            const map = if (d.w.hot != 0) d.w.hot_map else if (b.m.lazy_head) |head| head.row_map else 0;
+            const columns = if (hot != 0) hot else v;
             // The target's padding rows cannot be offered by the draft.
             if (d.w.base) |w| {
-                try d.lane.?.matmul(s, x, h, tails, w, a.logits, 0);
+                var head = w;
+                if (hot != 0) {
+                    head.n = @intCast(hot);
+                    head.npad = @intCast(hot);
+                }
+                try d.lane.?.matmul(s, x, h, tails, head, a.logits, 0);
             } else {
                 try d.dense.rows(s, x, h, b.m.w.unembed, a.logits_f32, v, tails, v, h);
                 try ops.tobf(k, s, a.logits_f32, tails, v, v, a.logits, v, 0, v);
             }
-            try b.k.draws.topkRows(s, a.logits, v, w_.top_k, a.top_parts, a.top, tails);
+            try b.k.draws.topkRowsMode(s, a.logits, columns, w_.top_k, a.top_parts, a.top, tails, @import("sys").environment.read(bool, "TF_INKLING2_DFLASH2_TOP16_RADIX", true) catch true);
+            if (radixCheck()) {
+                if (b.k.draws.topk_radix16_fn == null) return error.DFlash2RadixCheckUnavailable;
+                const chosen = @import("sys").environment.read(bool, "TF_INKLING2_DFLASH2_TOP16_RADIX", true) catch true;
+                try b.k.draws.topkRowsMode(s, a.logits, columns, w_.top_k, a.check_parts, a.check_top, tails, !chosen);
+                try launch(d.compare_top, s, tails, 1, 1, 32, .{ a.top, a.check_top, a.check_counts, @as(i32, @intCast(tails)) });
+            }
+            if (hot != 0) try launch(d.map_top, s, (tails * w_.top_k + 255) / 256, 1, 1, 256, .{
+                a.top, map, @as(i32, @intCast(tails)), @as(u32, @intCast(columns)),
+            });
             try d.project(k, s, x, d.w.project, a.projected, tails, w_.rank, h);
             if (!serial and b.key.sampled != 0) {
                 try launch(d.stage_rules, s, 1, 1, 1, 32, .{

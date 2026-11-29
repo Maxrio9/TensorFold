@@ -147,6 +147,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     var partial = m.s.partial_a;
     var next = m.s.partial_b;
     var n_blocks: usize = 0;
+    var trimmed = false;
     const lp = c.loop.?;
     const taps = if (shape.taps) m.taps else null;
 
@@ -195,6 +196,15 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const u_v = if (layer.kind == .global or messages) m.s.normalized + 2 * norm_stride else u_q;
         const q_width: usize = @as(usize, layer.heads.q) * layer.heads.dim;
         const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
+        if (m.trim_tail != 0 and !shape.decode and shape.count == 1 and
+            visit.cache_slot + 1 == m.w.p.n_visits and layer.kind == .global and
+            !messages and !layer.boundary and lw.attn.exl3 != null)
+        {
+            try trimLast(m, k, s, shape, visit, layer, lw, partial, next, n_blocks, u_q, u_k, u_v);
+            std.mem.swap(u64, &partial, &next);
+            trimmed = true;
+            break;
+        }
         if (lw.attn.exl3) |a| {
             try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1);
         } else {
@@ -323,14 +333,78 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
 
     const heads = shape.heads;
     if (heads == 0 and taps == null) return;
-    try ops.mix(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, rows));
-    if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden, t.buffer, rows, h, 3);
+    const tail = if (trimmed) m.trim_tail else 0;
+    var mix = m.mixArgs(m.s.blocks[0..n_blocks], partial + tail * h * 2, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden + tail * h * 2, 1, true, rows - tail);
+    for (mix.blocks[0..n_blocks]) |*b| b.* += tail * h * 2;
+    try ops.mix(&k.glue, s, mix);
+    if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden + tail * h * 2, t.buffer + tail * @import("dspark_cuda.zig").tap_stride, rows - tail, h, 3);
     if (heads == 0) return;
     const hidden = m.s.hidden + shape.head0 * h * 2;
     if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
     try ops.unembed(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode);
     try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
     try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+}
+
+// Adapted from MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold @ 7defca9, 0020, MiaAI Lab, Apache-2.0.
+fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import("plan.zig").Visit, layer: *const @import("plan.zig").Layer, lw: *const @import("loop_weights.zig").Layer, partial: u64, next: u64, n_blocks: usize, uq: u64, uk: u64, uv: u64) !void {
+    const c = m.w.c.text;
+    const h: usize = c.hidden;
+    const rows = shape.rows;
+    const tail = m.trim_tail;
+    const tn = rows - tail;
+    const part = shape.parts[0];
+    const kv_width: usize = @as(usize, layer.heads.kv) * layer.heads.dim;
+    const conv_width = @as(usize, layer.heads.kv) * config.conv_taps;
+    const a = lw.attn.exl3.?;
+    m.slot = part.slot;
+    try k.project(s, a.k, uk, rows, m.s.k_raw);
+    try k.project(s, a.v, uv, rows, m.s.v_raw);
+    for (0..2) |kind| {
+        const dyn = if (kind == 0) m.s.k_dynamic else m.s.v_dynamic;
+        try ops.rowdot(&k.glue, s, if (kind == 0) uk else uv, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn, rows, conv_width, h, false, false);
+        try loop_math.roundBf16(&k.loop, s, dyn, dyn, rows * conv_width);
+        try ops.conv(&k.glue, s, .{
+            .x = if (kind == 0) m.s.k_raw else m.s.v_raw,
+            .state = m.convOf(visit.cache_slot, kind),
+            .w = if (kind == 0) lw.attn.k_conv else lw.attn.v_conv,
+            .dyn = dyn,
+            .out = if (kind == 0) m.s.k_conv else m.s.v_conv,
+            .x_bf16 = 1,
+            .heads = @intCast(layer.heads.kv),
+            .c = @intCast(kv_width),
+            .rows = part.rows,
+            .mode = 0,
+        }, 1);
+    }
+    const geometry = m.layerGeometry(visit.layer);
+    const stride = attention.slotsFor(geometry, m.context);
+    const cfg: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
+    const cache = m.cacheOf(visit.cache_slot);
+    const seg = m.s.segs + if (m.pages != null) @as(usize, engine.max_slots * @sizeOf(attention.Seg)) else 0;
+    const all: attention.Rows = .{ .rows = part.rows, .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles, .n_tiles = part.tiles[1], .last_pos = @intCast(m.context - 1) };
+    try attention.prepKvOnly(&k.attn, s, all, geometry, cfg, .{ m.s.k_conv, m.s.v_conv }, cache);
+    const xq = uq + tail * h * 2;
+    try k.project(s, a.q, xq, tn, m.s.q_raw);
+    try k.project(s, a.gate, xq, tn, m.s.gate);
+    try ops.rowdot(&k.glue, s, xq, lw.attn.wr, m.s.rel_raw, tn, layer.heads.q * c.d_rel, h, true, false);
+    try ops.rowdot(&k.glue, s, xq, lw.attn.sink, m.s.sink, tn, layer.heads.q, h, true, false);
+    const empty: [prompt_rows]u32 = @splat(0);
+    const tail_shape = try prepare(m, s, &.{.{ .slot = part.slot, .position = m.trim_pos + tail, .tokens = empty[0..tn] }}, 0, 0, false);
+    const tr: attention.Rows = .{ .rows = @intCast(tn), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles + tileOffset(1, 0, 1) * @sizeOf(attention.Tile), .n_tiles = tail_shape.parts[0].tiles[1], .last_pos = @intCast(m.context - 1) };
+    try attention.prepQOnly(&k.attn, s, tr, geometry, cfg, .{ m.s.q_raw, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
+    try attention.relTable(&k.attn, s, tr, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+    try attention.attend(&k.attn, s, tr, geometry, stride, m.promptRows() * layer.heads.q * stride, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
+    try k.project(s, a.o, m.s.attn_heads, tn, m.s.attn_out);
+    try ops.conv(&k.glue, s, .{ .x = m.s.attn_out, .state = m.convOf(visit.cache_slot, 2), .w = lw.attn_conv, .base = partial + tail * h * 2, .resid = m.s.t, .x_bf16 = 1, .c = @intCast(h), .rows = @intCast(tn), .mode = 1 }, 1);
+    var mix = m.mixArgs(m.s.blocks[0..n_blocks], m.s.t, m.w.mlp_queries[visit.layer], .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, tn);
+    for (mix.blocks[0..n_blocks]) |*b| b.* += tail * h * 2;
+    try ops.mix(&k.glue, s, mix);
+    try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, tn, c.experts, h, false, true);
+    try ops.topkWithWarp(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, tn, c.experts, c.topk, c.route_scale, false);
+    const experts = lw.experts.exl3;
+    try exl3_experts.run(&k.moe.exl3, s, experts.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, experts.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, tn, m.s.moe_out, m.s.exl3_scratch.?);
+    try ops.conv(&k.glue, s, .{ .x = m.s.moe_out, .state = m.convOf(visit.cache_slot, 3), .w = lw.mlp_conv, .resid = m.s.t, .out = next + tail * h * 2, .x_bf16 = 0, .round_in = 1, .c = @intCast(h), .rows = @intCast(tn), .mode = 2 }, 1);
 }
 
 fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {

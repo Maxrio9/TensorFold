@@ -52,7 +52,13 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
     var at: usize = 0;
     while (at < prompt.len) {
         const end = @min(at + o.model.promptRows(), prompt.len);
+        if (std.c.getenv("TF_INKLING2_PROMPT_TRIM")) |flag| if (flag[0] == '1') {
+            const keep_from = @max(at, @min(end -| 8, prompt.len -| (2047 + 8)));
+            o.model.trim_tail = keep_from - at;
+            o.model.trim_pos = at;
+        };
         try o.model.forward(&o.kernels, o.stream, prompt[at..end], at, end - at - 1, @intFromBool(last and end == prompt.len), false);
+        o.model.trim_tail = 0;
         at = end;
     }
 }
@@ -70,9 +76,11 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
         context = @max(context, row.prompt_ids.len);
     }
     if (context == 0) return error.BadTeacherFixture;
-    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    const draft = if (std.c.getenv("TF_T1_ORACLE_DRAFTER")) |p| std.mem.span(p) else null;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = draft != null, .drafter = draft, .kv8 = true });
     defer loaded.deinit(loaded.ctx);
     const o = loaded.target;
+    o.model.capture_taps = draft != null;
     const vocab = o.weights.c.text.unpadded_vocab;
     const logits = try a.alloc(f32, vocab);
     defer a.free(logits);

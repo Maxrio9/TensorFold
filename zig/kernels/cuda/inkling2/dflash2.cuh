@@ -1,3 +1,5 @@
+// Hot vocabulary idea: knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92, overlay/inkling_dfbytes/patches.py,
+// Zbigniew Majewski, MIT.
 // Mini DFlash2 additions to the shared draft attention and BF16 operators.
 namespace ink2df {
 constexpr int kTop = 16;
@@ -174,4 +176,31 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select8_batch(
     const float* prev_scales, const float* next_scales, unsigned* walk, long long* ids, uint16_t* logits,
     int step, int vocab, float cap, int n) {
     ink2DfSelectBatch(top, projected, predecessor, successor, prev_scales, next_scales, walk, ids, logits, step, vocab, cap, n);
+}
+
+extern "C" __global__ void tf_ink2_df_map_top(unsigned* top, const unsigned* map, int rows, unsigned columns) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < rows * ink2df::kTop) {
+        unsigned* entry = top + static_cast<size_t>(i / ink2df::kTop) * ink2df::kLogprobWords + 2 + i % ink2df::kTop;
+        if (*entry < columns) *entry = map[*entry];
+    }
+}
+
+extern "C" __global__ void tf_ink2_df_compare_top(const unsigned* a, const unsigned* b, unsigned* counts, int rows) {
+    const int r = blockIdx.x;
+    if (r >= rows) return;
+    const unsigned* x = a + static_cast<size_t>(r) * ink2df::kLogprobWords;
+    const unsigned* y = b + static_cast<size_t>(r) * ink2df::kLogprobWords;
+    __shared__ unsigned bad;
+    if (threadIdx.x == 0) bad = 0;
+    __syncthreads();
+    if (threadIdx.x < ink2df::kTop &&
+        (x[2 + threadIdx.x] != y[2 + threadIdx.x] ||
+         x[2 + ink2df::kLogprobTop + threadIdx.x] != y[2 + ink2df::kLogprobTop + threadIdx.x]))
+        atomicOr(&bad, 1u);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        atomicAdd(counts, 1u);
+        atomicAdd(counts + 1, bad);
+    }
 }

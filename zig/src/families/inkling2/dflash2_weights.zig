@@ -122,6 +122,8 @@ pub const Weights = struct {
     successor: fp8.Table,
     base: ?cuda.qmmf.Weight,
     fp8_layers: bool,
+    hot_map: u64,
+    hot: usize,
 
     pub fn deinit(w: *Weights) void {
         w.memory.free();
@@ -221,6 +223,7 @@ const Reader = struct {
                 .mlp_conv = try r.conv(i, "mlp_conv"),
             };
         }
+        const head = try r.arena.base(r.options, base, n_vocab, hidden);
         const out: Weights = .{
             .memory = r.arena.memory orelse undefined,
             .layer = ls,
@@ -230,7 +233,9 @@ const Reader = struct {
             .project = try r.arena.matrix(&.{try r.tensor("candidate_selector.hidden_projection.weight", &.{ rank, hidden })}, rank, hidden, r.options.head),
             .predecessor = try r.codebook("candidate_selector.predecessor_codebook"),
             .successor = try r.codebook("candidate_selector.successor_codebook"),
-            .base = try r.arena.base(r.options, base, n_vocab, hidden),
+            .base = head,
+            .hot_map = r.arena.base_map,
+            .hot = r.options.hot,
             .fp8_layers = r.packed_layers or r.options.layers,
         };
         if (r.file.names.count() != r.count) return error.MiniDFlash2Tensor;

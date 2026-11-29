@@ -8,6 +8,10 @@ const c = @import("core").contract.spec;
 const g = @import("core").contract.gates;
 
 const cap: f32 = 30;
+const mapped_shapes = [_]c.Shape{
+    .{ .rows = 1, .n = 200058, .k = 128 },
+    .{ .rows = 2, .n = 200058, .k = 128 },
+};
 const shapes = [_]c.Shape{
     .{ .rows = 4, .n = 1025, .k = 2304 },
     .{ .rows = 1, .n = 1025, .k = 2304 },
@@ -17,6 +21,7 @@ const shapes = [_]c.Shape{
 
 pub const Check = struct {
     kern: *const ink.ops.Kernels,
+    mapped: bool = false,
     shape: c.Shape = undefined,
     head: ?ink.lazy_head.Head = null,
     x: u64 = 0,
@@ -24,14 +29,14 @@ pub const Check = struct {
     output: u64 = 0,
     dense: []u8 = &.{},
 
-    pub fn spec(_: *const Check) c.Spec {
+    pub fn spec(self: *const Check) c.Spec {
         return .{
-            .name = "inkling2 Mini certified greedy head",
+            .name = if (self.mapped) "inkling2 Mini mapped certified greedy head" else "inkling2 Mini certified greedy head",
             .accum = .none,
             .depth = ref.noSums,
             .out = .raw,
             .nan = .{ .stated = "on nonfinite activations, evaluate every logit in the original BF16 reduction order" },
-            .served = &shapes,
+            .served = if (self.mapped) &mapped_shapes else &shapes,
         };
     }
 
@@ -71,7 +76,7 @@ pub const Check = struct {
         self.x = try ref.input(rig, x);
         self.w = try ref.input(rig, w);
         self.output = try rig.output(self.count());
-        self.head = try ink.lazy_head.Head.init(a, rig.gpu.d, rig.s, self.w, shape.n, shape.k, cap);
+        self.head = try ink.lazy_head.Head.initHot(a, rig.gpu.d, rig.s, self.w, shape.n, shape.k, cap, if (self.mapped) 32768 else 0);
         const baseline = try rig.scratch(self.count());
         var lm = try ink.loop_math_cuda.Kernels.load(rig.gpu.d);
         defer lm.unload();
