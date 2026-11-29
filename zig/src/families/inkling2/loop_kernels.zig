@@ -64,16 +64,17 @@ pub const Kernels = struct {
         for (layers) |layer| try reserveProjections(dense, s, layer.attn.exl3.?);
     }
 
-    pub fn project(k: *Kernels, s: cuda.Stream, w: cuda.exl3.Weight, x: u64, rows: usize, out: u64) !void {
+    pub fn project(k: *Kernels, s: cuda.Stream, w: cuda.exl3.Weight, x: u64, rows: usize, out: u64, decode: bool) !void {
         const d = &k.dense.?;
-        if (rows <= 16) return d.decode(s, w, x, .bf16, rows, out, .bf16);
+        if (rows <= 16 or (decode and k.glue.stable_decode_arithmetic))
+            return d.decode(s, w, x, .bf16, rows, out, .bf16);
         if (k.prompt_dense) |dense| {
             if (try dense.run(d, s, w, x, out, rows)) return;
         }
         return d.prompt(s, w, x, .bf16, rows, out, .bf16);
     }
 
-    pub fn projectAttention(k: *Kernels, s: cuda.Stream, p: pack.Projections, x: [3]u64, out: [4]u64, rows: usize, prompt: bool) !void {
+    pub fn projectAttention(k: *Kernels, s: cuda.Stream, p: pack.Projections, x: [3]u64, out: [4]u64, rows: usize, prompt: bool, decode: bool) !void {
         const d = &k.dense.?;
         if ((!prompt or rows <= 16) and try d.decodeSegments(
             s,
@@ -98,9 +99,9 @@ pub const Kernels = struct {
             try d.decodeGroup(s, &.{ p.q, p.k, p.v }, x[0], .bf16, rows, out[0..3], .bf16);
         } else {
             for ([_]cuda.exl3.Weight{ p.q, p.k, p.v }, x, out[0..3]) |w, src, dst|
-                try k.project(s, w, src, rows, dst);
+                try k.project(s, w, src, rows, dst, decode);
         }
-        try k.project(s, p.gate, x[0], rows, out[3]);
+        try k.project(s, p.gate, x[0], rows, out[3], decode);
     }
 
     pub fn deinit(k: *Kernels) void {

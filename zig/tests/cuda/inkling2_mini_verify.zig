@@ -86,6 +86,79 @@ fn prefillPaging(gpu: check.Gpu, model: []const u8, context: u32) !ink.native.Pa
     };
 }
 
+/// Teacher-force the same prefix through solo and a fixed batch of 16. Use the dense head in both.
+pub fn concurrentMargin(gpu: check.Gpu, model: []const u8, fixture: []const u8) !void {
+    const count = 16;
+    const a = gpu.gpa;
+    const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+    defer a.free(data);
+    const rows = try std.json.parseFromSlice([]const Row, a, data, .{ .ignore_unknown_fields = true });
+    defer rows.deinit();
+    var context: usize = 0;
+    for (rows.value) |row| {
+        if (row.prompt_ids.len == 0 or row.generated_ids.len == 0) return error.BadTeacherFixture;
+        context = @max(context, row.prompt_ids.len + row.generated_ids.len);
+    }
+    if (context == 0) return error.BadTeacherFixture;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    defer loaded.deinit(loaded.ctx);
+    try loaded.reserve(loaded.ctx, count);
+    const o = loaded.target;
+    const vocab = o.weights.c.text.unpadded_vocab;
+    const live: cuda.DeviceBuffer = .{ .d = gpu.d, .ptr = o.model.s.logits, .len = count * vocab * 4 };
+    const batch = try a.alloc(f32, count * vocab);
+    defer a.free(batch);
+    for (rows.value) |row| {
+        for (0..count) |slot| {
+            o.model.slot = slot;
+            try fill(o, row.prompt_ids, false);
+        }
+        o.model.slot = 0;
+        try marginRow(o, live, row, vocab, batch);
+    }
+}
+
+fn marginRow(o: *ink.native.Owned, live: cuda.DeviceBuffer, row: Row, vocab: usize, batch: []f32) !void {
+    const count = 16;
+    const prefix = try o.gpa.alloc(f32, row.generated_ids.len * vocab);
+    defer o.gpa.free(prefix);
+    for (row.generated_ids, 0..) |_, i| {
+        try o.backend.decode(row.generated_ids[i..][0..1], row.prompt_ids.len + i, false);
+        try o.stream.synchronize();
+        try live.download(0, std.mem.sliceAsBytes(prefix[i * vocab ..][0..vocab]));
+    }
+    try fill(o, row.prompt_ids, false);
+    var first_flip: ?usize = null;
+    var max_diff: f32 = 0;
+    var distinct: usize = 0;
+    var equal_slots: usize = 0;
+    for (row.generated_ids, 0..) |_, i| {
+        const tokens = row.generated_ids[i..][0..1];
+        const pos = row.prompt_ids.len + i;
+        var chains: [count]@TypeOf(o.model).Chain = undefined;
+        for (&chains, 0..) |*c, slot| c.* = .{ .slot = slot, .position = pos, .tokens = tokens, .record = false };
+        try o.backend.decodeRound(&chains, count, false);
+        try o.stream.synchronize();
+        try live.download(0, std.mem.sliceAsBytes(batch));
+        const solo = prefix[i * vocab ..][0..vocab];
+        const got = batch[0..vocab];
+        for (1..count) |slot| equal_slots += @intFromBool(std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(batch[slot * vocab ..][0..vocab])));
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(solo), std.mem.sliceAsBytes(got))) distinct += 1;
+        for (solo, got) |s, b| max_diff = @max(max_diff, @abs(s - b));
+        const s = std.mem.indexOfMax(f32, solo);
+        const b = std.mem.indexOfMax(f32, got);
+        if (s != b and first_flip == null) {
+            first_flip = i + 2;
+            std.debug.print("MARGIN {s} token={d} solo_id={d} batch_id={d} solo=({d:.7},{d:.7}) batch=({d:.7},{d:.7}) solo_gap={d:.7} batch_gap={d:.7}\n", .{
+                row.id, i + 2, s, b, solo[s], solo[b], got[s], got[b], solo[s] - solo[b], got[b] - got[s],
+            });
+        }
+    }
+    std.debug.print("MARGIN SUMMARY {s} first_flip={any} distinct={d}/{d} identical_batch_slots={d}/{d} max_abs={d:.7}\n", .{
+        row.id, first_flip, distinct, row.generated_ids.len, equal_slots, (count - 1) * row.generated_ids.len, max_diff,
+    });
+}
+
 /// Export the last prompt position's complete target distribution for cross-build comparisons.
 pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8, paged: bool) !void {
     const a = gpu.gpa;

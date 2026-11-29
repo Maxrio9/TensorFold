@@ -55,6 +55,7 @@ pub const nvcc_133_after = @import("flashnext_tile_records.zig").cuda_133 ++
 pub const cuda_pending = @import("qwen_whole_records.zig").records ++
     @import("flashnext_tile_records.zig").pending ++
     @import("exl3_prompt_pending.zig").records ++
+    @import("inkling2_experts_records.zig").gm_pending ++
     @import("nemotron_draw_records.zig").records ++
     @import("cuda_lane_pending.zig").records ++
     @import("moss_image_encoder_records.zig").records ++

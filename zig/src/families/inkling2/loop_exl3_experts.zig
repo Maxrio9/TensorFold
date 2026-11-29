@@ -28,13 +28,14 @@ const Gm = struct {
     rows: u32,
     gate_shared: u32,
     down_shared: u32,
+    combine: ?cuda.Function,
 
     const tile = 64;
     const wide_tile = 88;
     const cols = 128;
     const threads = 256;
 
-    fn load(image: cuda.Module, mode: GmMode, wide: bool) !?Gm {
+    fn load(image: cuda.Module, mode: GmMode, wide: bool, ordered: bool) !?Gm {
         switch (mode) {
             .off => return null,
             inline else => |selected| {
@@ -42,11 +43,19 @@ const Gm = struct {
                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
                 const rows: u32 = if (wide) wide_tile else tile;
                 const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
-                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else "tf_ink2_exl3_gm_down" ++ suffix);
+                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
                 const gate_shared = sharedBytes(2, selected, rows);
                 const down_shared = sharedBytes(1, selected, rows);
                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
-                return .{ .rot = rot, .gateup = gate, .down = down, .rows = rows, .gate_shared = gate_shared, .down_shared = down_shared };
+                return .{
+                    .rot = rot,
+                    .gateup = gate,
+                    .down = down,
+                    .rows = rows,
+                    .gate_shared = gate_shared,
+                    .down_shared = down_shared,
+                    .combine = if (ordered) try image.function("tf_ink2_exl3_gm_combine") else null,
+                };
             },
         }
     }
@@ -71,12 +80,12 @@ const MxExperts = struct {
     const gate_shared = 3 * 2 * (tile / 2 * 33 + 8 * tile_bytes);
     const bytes = 2 * 128 * 2304 * 1152 / 512 * tile_bytes;
 
-    fn load(image: cuda.Module) !MxExperts {
+    fn load(image: cuda.Module, ordered: bool) !MxExperts {
         const gateup = try image.function("tf_ink2_exl3_mxfp8_gateup");
         return .{
             .dequant = try image.function("tf_ink2_exl3_dequant_mxfp8_experts"),
             .gateup = gateup,
-            .down = try image.function("tf_ink2_exl3_mxfp8_down"),
+            .down = try image.function(if (ordered) "tf_ink2_exl3_mxfp8_down_ordered" else "tf_ink2_exl3_mxfp8_down"),
         };
     }
 
@@ -283,14 +292,16 @@ pub const Kernels = struct {
             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
             const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
-            gm = try Gm.load(batch.?, mode, false);
-            if (mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
-                gm_wide = try Gm.load(batch.?, mode, true);
+            // Ordered (deterministic) sums have no wide variant; the wide tiles stay off in that mode.
+            const ordered = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_ORDERED", false);
+            gm = try Gm.load(batch.?, mode, false, ordered);
+            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
+                gm_wide = try Gm.load(batch.?, mode, true, false);
             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
             else
                 false;
-            if (expert_scratch and mode == .mxfp8) mx = try MxExperts.load(batch.?);
+            if (expert_scratch and mode == .mxfp8) mx = try MxExperts.load(batch.?, ordered);
             const dense = if (try scratchFlag("TF_INKLING2_PFDENSE_MXFP8"))
                 try MxDense.load(batch.?)
             else
@@ -498,8 +509,12 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
     }, s, &args);
 
     // Inkling's EXL3 convolution reads FP32 and does the BF16 rounding itself.
-    const dst: cuda.DeviceBuffer = .{ .d = s.d, .ptr = out, .len = rows * l.dims * 4, .borrowed = true };
-    try dst.fill32(0, s.handle);
+    if (gm.combine != null) {
+        project.out = sc.y;
+    } else {
+        const dst: cuda.DeviceBuffer = .{ .d = s.d, .ptr = out, .len = rows * l.dims * 4, .borrowed = true };
+        try dst.fill32(0, s.handle);
+    }
     project.x0 = sc.xd;
     project.t0 = l.down;
     project.k2_0 = l.down_k2;
@@ -515,6 +530,20 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         .block = .{ .x = Gm.threads },
         .shared = if (mx != null) MxExperts.shared else gm.down_shared,
     }, s, &args);
+    if (gm.combine) |combine| {
+        args = .{};
+        args.add(sc.y);
+        args.add(pick);
+        args.add(out);
+        args.add(project.pairs);
+        args.add(project.slots);
+        args.add(project.experts);
+        args.add(@as(i32, @intCast(rows)));
+        try launch.launch(combine, .{
+            .grid = .{ .x = @intCast((rows + 3) / 4), .y = @intCast(l.dims / Gm.cols) },
+            .block = .{ .x = 128 },
+        }, s, &args);
+    }
 }
 
 test "experts: Mini expert shapes have built grouped tiles at 2304 by 1152" {

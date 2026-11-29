@@ -47,6 +47,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_F16ACC_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (report FP16 accumulator peaks; diagnostic)" },
     .{ .name = "TF_INKLING2_F16ACC_64", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; fold every 64 K elements)" },
     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
+    .{ .name = "TF_INKLING2_EXL3_GM_ORDERED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 sums Mini EXL3 grouped prompt expert outputs in slot order)" },
+    .{ .name = "TF_INKLING2_DECODE_STABLE_ARITHMETIC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 avoids prompt projection and router rounding changes in batched Mini decode)" },
     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },

@@ -29,6 +29,8 @@ const fp8_shapes = [_]c.Shape{
     .{ .rows = 3, .n = n_out, .k = 3073 },
     .{ .rows = 65, .n = n_out, .k = 16385 },
 };
+// The repeat gate uses the first shape, capped at 64 rows. Exercise the Blackwell pipeline there.
+const fp8_prompt_shapes = [_]c.Shape{ fp8_shapes[2], fp8_shapes[0], fp8_shapes[1] };
 const fp8_split_shapes = [_]c.Shape{ fp8_shapes[0], fp8_shapes[1], .{ .rows = 8, .n = n_out, .k = 16385 } };
 const prefetch_shapes = [_]c.Shape{ fp8_shapes[0], .{ .rows = 1, .n = n_out, .k = 1 }, fp8_shapes[1], fp8_split_shapes[2] };
 const batched_shapes = [_]c.Shape{ fp8_shapes[0], fp8_shapes[1], fp8_split_shapes[2], .{ .rows = 16, .n = n_out, .k = 4096 } };
@@ -184,6 +186,7 @@ pub const Attn = struct {
             s.replaces = if (self.path == .split or self.path == .prompt) fp8_fold_name else null;
             s.served = switch (self.path) {
                 .split => &fp8_split_shapes,
+                .prompt => &fp8_prompt_shapes,
                 .sliding_prompt => &sliding_prompt_shapes,
                 else => &fp8_shapes,
             };

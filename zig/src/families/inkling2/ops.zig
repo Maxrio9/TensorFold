@@ -64,6 +64,7 @@ pub const Kernels = struct {
     rowdot_mma: bool,
     rowdot_tiles: cuda.Function,
     rowdot_tiles_bf16: ?cuda.Function,
+    stable_decode_arithmetic: bool,
     prompt_tail: cuda.Function,
     embed: cuda.Function,
     mix: cuda.Function,
@@ -84,6 +85,7 @@ pub const Kernels = struct {
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+        const stable_decode_arithmetic = try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_STABLE_ARITHMETIC", false);
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_ops);
         errdefer mod.unload();
         var rows_mod = try cuda.Module.load(d, cuda.kernels.inkling2_rows);
@@ -93,6 +95,7 @@ pub const Kernels = struct {
         return .{
             .mod = mod,
             .rowdot_mma = rowdot_mma,
+            .stable_decode_arithmetic = stable_decode_arithmetic,
             .rows_mod = rows_mod,
             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
             .rowdot_tiles_bf16 = if (rowdot_mma)
@@ -154,6 +157,12 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
 /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
     return rowdotWithTiles(k, s, x, w, out, rows, j, c, out_bf16, sigmoid, 32);
+}
+
+/// The router and dynamic convolution taps can keep the solo row's sums across decode widths.
+pub fn rowdotDecode(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, sigmoid: bool, decode: bool) !void {
+    const tiled_from: usize = if (decode and k.stable_decode_arithmetic) std.math.maxInt(usize) else 32;
+    return rowdotWithTiles(k, s, x, w, out, rows, j, c, false, sigmoid, tiled_from);
 }
 
 pub fn unembed(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, decode: bool) !void {

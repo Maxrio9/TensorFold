@@ -20,6 +20,8 @@ pub fn main(init: std.process.Init) !void {
         return @import("inkling2_mini_d2.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-contract"))
         return @import("contract_inkling2_mini_exl3.zig").run(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-repeat"))
+        return @import("contract_inkling2_mini_exl3.zig").repeat(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-regressions"))
         return regressions(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-dspark-contract"))
@@ -34,6 +36,8 @@ pub fn main(init: std.process.Init) !void {
         return promptContract(gpu, true);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-head-contract"))
         return headContract(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-rowdot-contract"))
+        return rowdotContract(gpu);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-teacher"))
         return @import("inkling2_mini_exl3_teacher.zig").run(gpu, args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-dflash2-export"))
@@ -51,6 +55,8 @@ pub fn main(init: std.process.Init) !void {
         return @import("inkling2_mini_exl3_track4.zig").micro(gpu, args[2]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-greedy-decode-logits"))
         return @import("inkling2_mini_verify.zig").decodeLogits(gpu, args[2], args[3], args[4]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-concurrent-margin"))
+        return @import("inkling2_mini_verify.zig").concurrentMargin(gpu, args[2], args[3]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-verify"))
         return @import("inkling2_mini_verify.zig").run(gpu, args[2], args[3], args[4]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-draft-acceptance"))
@@ -130,6 +136,23 @@ fn headContract(gpu: check.Gpu) !void {
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
     std.debug.print("MINI HEAD CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
     try check.expect(tally.kernels == 3 and tally.problems() == 0, "Mini head and router contract", .{});
+}
+
+fn rowdotContract(gpu: check.Gpu) !void {
+    var stream = try cuda.Stream.init(gpu.d, false);
+    defer stream.deinit();
+    var kernels: std.ArrayList(gates.Kernel) = .empty;
+    defer kernels.deinit(gpu.gpa);
+    var set: @import("contract_inkling2_ops.zig").Set = .{};
+    try set.init(gpu, stream, gpu.gpa, &kernels);
+    defer set.deinit();
+    @import("contract_after.zig").keep(&kernels, &.{"inkling2 ops tf_ink2_rowdot"});
+    var tally: gates.Tally = .{};
+    try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
+    std.debug.print("MINI ROWDOT CONTRACT {d}/{d} kernels, {d}/{d} controls, {d} problems\n", .{
+        tally.passed, tally.kernels, tally.caught, tally.controls, tally.problems(),
+    });
+    try check.expect(tally.kernels != 0 and tally.problems() == 0, "Mini row-dot contract", .{});
 }
 
 fn cacheContract(gpu: check.Gpu) !void {

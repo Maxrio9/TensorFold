@@ -317,7 +317,19 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
     }
 }
 
-template <int MATS, bool MX, int Rows>
+template <bool Ordered>
+__device__ __forceinline__ void down_store(
+    const ProjectArgs& a, int pair, int col, int lane, const float (&v)[4]) {
+    const float4 value = make_float4(v[0], v[1], v[2], v[3]);
+    if constexpr (Ordered) {
+        // One writer per slot. Keep each column tile contiguous across the slots.
+        *reinterpret_cast<float4*>(a.out + (size_t(col) * a.pairs + pair) * COLS + 4 * lane) = value;
+    } else {
+        atomicAdd(reinterpret_cast<float4*>(a.out + size_t(pair / a.slots) * D + col * COLS + 4 * lane), value);
+    }
+}
+
+template <int MATS, bool MX, int Rows, bool Ordered>
 __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const int* members, int cnt, int expert,
                                         int col, int mat, int slice, int lane, const float (&acc)[MATS][Rows / 8][4]) {
     using C = Config<MATS, MX, Rows>;
@@ -374,14 +386,13 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const 
                 const float weight = a.wts[pair];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]) * weight;
-                atomicAdd(reinterpret_cast<float4*>(a.out + size_t(pair / a.slots) * C::N + c),
-                          make_float4(v[0], v[1], v[2], v[3]));
+                down_store<Ordered>(a, pair, col, lane, v);
             }
         }
     }
 }
 
-template <int MATS, bool MX, int Rows>
+template <int MATS, bool MX, int Rows, bool Ordered = false>
 __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
     using C = Config<MATS, MX, Rows>;
     const int item = blockIdx.x, col = blockIdx.y;
@@ -413,7 +424,7 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
         tf_common::cp_wait<1>();
         __syncthreads();
     }
-    epilogue<MATS, MX, Rows>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
+    epilogue<MATS, MX, Rows, Ordered>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
 }
 
 template <bool MX>

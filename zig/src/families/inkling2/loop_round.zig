@@ -126,7 +126,7 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
 }
 
 /// Stage a decode graph's inputs. Sparse head rows are available only to eligible greedy or bounded top-k draws.
-pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
+pub fn prepareDecode(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
     shape.prompt_last_pos = null;
@@ -136,7 +136,8 @@ pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: us
         } else true;
     }
     if (m.lazy_head) |head| {
-        const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
+        // The certified greedy head uses the scalar score order at every width.
+        const max_heads: usize = if (lazy_k == 1 and !k.glue.stable_decode_arithmetic) 16 else @import("loop_lazy_head.zig").max_rows;
         if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
     }
     return shape;
@@ -253,7 +254,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             break;
         }
         if (lw.attn.exl3) |a| {
-            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1);
+            try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1, shape.decode);
         } else {
             try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
@@ -266,7 +267,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const conv_width = @as(usize, layer.heads.kv) * config.conv_taps;
         if (dynamic) for (0..2) |kind| {
             const dyn_out = if (kind == 0) m.s.k_dynamic else m.s.v_dynamic;
-            try ops.rowdot(&k.glue, s, if (kind == 0) u_k else u_v, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn_out, rows, conv_width, h, false, false);
+            try ops.rowdotDecode(&k.glue, s, if (kind == 0) u_k else u_v, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn_out, rows, conv_width, h, false, shape.decode);
             try loop_math.roundBf16(&k.loop, s, dyn_out, dyn_out, rows * conv_width);
         };
         const stride = attention.slotsFor(geometry, m.context);
@@ -365,7 +366,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + head_off, m.s.gate + q_off, m.s.attn_heads + q_off);
         }
         if (lw.attn.exl3) |a|
-            try k.project(s, a.o, m.s.attn_heads, rows, m.s.attn_out)
+            try k.project(s, a.o, m.s.attn_heads, rows, m.s.attn_out, shape.decode)
         else
             try ops.rowdot(&k.glue, s, m.s.attn_heads, lw.attn.wo, m.s.attn_out, rows, h, q_width, true, false);
 
@@ -393,7 +394,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         }
-        try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, false, true);
+        try ops.rowdotDecode(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, true, shape.decode);
         try ops.topkWithWarp(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, shape.decode and m.w.c.exl3 and k.glue.warp_router);
         switch (lw.experts) {
             .modelopt => |e| try modelopt.run(&k.moe.modelopt, s, e, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch),
@@ -447,8 +448,8 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
     const conv_width = @as(usize, layer.heads.kv) * config.conv_taps;
     const a = lw.attn.exl3.?;
     m.slot = part.slot;
-    try k.project(s, a.k, uk, rows, m.s.k_raw);
-    try k.project(s, a.v, uv, rows, m.s.v_raw);
+    try k.project(s, a.k, uk, rows, m.s.k_raw, false);
+    try k.project(s, a.v, uv, rows, m.s.v_raw, false);
     for (0..2) |kind| {
         const dyn = if (kind == 0) m.s.k_dynamic else m.s.v_dynamic;
         try ops.rowdot(&k.glue, s, if (kind == 0) uk else uv, if (kind == 0) lw.attn.k_dynamic else lw.attn.v_dynamic, dyn, rows, conv_width, h, false, false);
@@ -474,8 +475,8 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
     const all: attention.Rows = .{ .rows = part.rows, .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles, .n_tiles = part.tiles[1], .last_pos = @intCast(m.context - 1) };
     try attention.prepKvOnly(&k.attn, s, all, geometry, cfg, .{ m.s.k_conv, m.s.v_conv }, cache);
     const xq = uq + tail * h * 2;
-    try k.project(s, a.q, xq, tn, m.s.q_raw);
-    try k.project(s, a.gate, xq, tn, m.s.gate);
+    try k.project(s, a.q, xq, tn, m.s.q_raw, false);
+    try k.project(s, a.gate, xq, tn, m.s.gate, false);
     try ops.rowdot(&k.glue, s, xq, lw.attn.wr, m.s.rel_raw, tn, layer.heads.q * c.d_rel, h, true, false);
     try ops.rowdot(&k.glue, s, xq, lw.attn.sink, m.s.sink, tn, layer.heads.q, h, true, false);
     const empty: [prompt_rows]u32 = @splat(0);
@@ -484,7 +485,7 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
     try attention.prepQOnly(&k.attn, s, tr, geometry, cfg, .{ m.s.q_raw, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
     try attention.relTable(&k.attn, s, tr, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
     try attention.attend(&k.attn, s, tr, geometry, stride, m.promptRows() * layer.heads.q * stride, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
-    try k.project(s, a.o, m.s.attn_heads, tn, m.s.attn_out);
+    try k.project(s, a.o, m.s.attn_heads, tn, m.s.attn_out, false);
     try ops.conv(&k.glue, s, .{ .x = m.s.attn_out, .state = m.convOf(visit.cache_slot, 2), .w = lw.attn_conv, .base = partial + tail * h * 2, .resid = m.s.t, .x_bf16 = 1, .c = @intCast(h), .rows = @intCast(tn), .mode = 1 }, 1);
     var mix = m.mixArgs(m.s.blocks[0..n_blocks], m.s.t, m.w.mlp_queries[visit.layer], .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, tn);
     for (mix.blocks[0..n_blocks]) |*b| b.* += tail * h * 2;

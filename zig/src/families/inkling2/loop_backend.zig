@@ -160,7 +160,7 @@ pub const Backend = struct {
 
     fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy_k: u8) !void {
         if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy_k);
-        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy_k));
+        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.k, b.s, chains, rows, taps, lazy_k));
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *Model, k: *Kernels, s: cuda.Stream) !Backend {

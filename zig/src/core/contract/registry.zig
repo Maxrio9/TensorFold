@@ -500,6 +500,9 @@ test {
 test "unmeasured CUDA records cannot pass a compiled resource check" {
     for (cuda_pending) |r| {
         if (!std.meta.eql(none, r.usage)) continue;
-        try std.testing.expectEqual(limits.sms.len, try checkCuda(std.testing.allocator, &.{r}, true));
+        var served: usize = 0;
+        for (limits.sms, r.usage) |sm, usage| served += @intFromBool(targetDecision(r, sm, usage) == .applicable);
+        try std.testing.expect(served != 0);
+        try std.testing.expectEqual(served, try checkCuda(std.testing.allocator, &.{r}, true));
     }
 }

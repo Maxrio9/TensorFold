@@ -1,5 +1,40 @@
 //! Inkling 2's inkling2_experts, inkling2_vision images: every SM's compile records (nvcc 13.0, 13.2, 13.3).
 const registry = @import("registry.zig");
+const limits = @import("limits.zig");
+
+const gm_f16 = "tf_ink2_exl3_gm_down_f16_ordered";
+const gm_mxfp8 = "tf_ink2_exl3_gm_down_mxfp8_ordered";
+const gm_packed = "tf_ink2_exl3_mxfp8_down_ordered";
+const gm_combine = "tf_ink2_exl3_gm_combine";
+
+fn gmLaunch(symbol: []const u8, threads: u32, dynamic: u32) registry.CudaRecord {
+    return .{
+        .launch = .{ .name = symbol, .symbol = symbol, .image = "inkling2_exl3_batch", .threads = threads, .dynamic = dynamic, .min_sm = 120 },
+        .usage = registry.none,
+    };
+}
+
+fn gmUsage(regs: u32, shared: u32, threads: u32) [limits.sms.len]limits.Usage {
+    var usage = registry.none;
+    usage[3] = .{ .regs = regs, .static = shared, .bound = threads };
+    usage[4] = usage[3];
+    return usage;
+}
+
+/// Ordered prompt expert down and slot combine, compiled with nvcc 13.4.92 on sm_120a and sm_121a.
+pub const gm_134 = [_]registry.Override{
+    .{ .name = gm_f16, .usage = gmUsage(92, 256, 256) },
+    .{ .name = gm_mxfp8, .usage = gmUsage(110, 256, 256) },
+    .{ .name = gm_packed, .usage = gmUsage(123, 512, 256) },
+    .{ .name = gm_combine, .usage = gmUsage(44, 0, 128) },
+};
+
+pub const gm_pending = [_]registry.CudaRecord{
+    gmLaunch(gm_f16, 256, 16896),
+    gmLaunch(gm_mxfp8, 256, 16896),
+    gmLaunch(gm_packed, 256, 25344),
+    gmLaunch(gm_combine, 128, 0),
+};
 
 /// nvcc 13.0's usage (nvcc -cubin per SM at the images' flags); 13.2 pending, 13.3 in measurements/pending_133.zig.
 pub const cuda = [_]registry.CudaRecord{
