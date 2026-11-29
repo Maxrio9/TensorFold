@@ -31,6 +31,7 @@ const fp8_shapes = [_]c.Shape{
 };
 const fp8_split_shapes = [_]c.Shape{ fp8_shapes[0], fp8_shapes[1], .{ .rows = 8, .n = n_out, .k = 16385 } };
 const prefetch_shapes = [_]c.Shape{ fp8_shapes[0], .{ .rows = 1, .n = n_out, .k = 1 }, fp8_shapes[1], fp8_split_shapes[2] };
+const batched_shapes = [_]c.Shape{ fp8_shapes[0], fp8_shapes[1], fp8_split_shapes[2], .{ .rows = 16, .n = n_out, .k = 4096 } };
 const fp8_sliding_name = "inkling2 attn FP8 sliding";
 const fp8_fold_name = "inkling2 attn FP8 global fold";
 pub const slide_prompt_name = "inkling2 attn sliding prompt";
@@ -43,6 +44,7 @@ const paged_shapes = [_]c.Shape{
     .{ .rows = 1, .n = n_out, .k = 256 },
     .{ .rows = 3, .n = n_out, .k = 257 },
 };
+const batched_paged_shapes = [_]c.Shape{ paged_shapes[0], fp8_shapes[0], fp8_shapes[1], batched_shapes[3] };
 
 pub const fold_name = "inkling2 attn tf_ink2_attn_fold + tf_ink2_merge (global layers, 16,384-key chunks)";
 
@@ -123,6 +125,9 @@ pub const Attn = struct {
     prefetch: bool = false,
     paged: bool = false,
     fused_bias: bool = false,
+    batched: bool = false,
+    batch: K.DecodeParts = undefined,
+    tiles_per_part: u32 = 0,
     shape: c.Shape = undefined,
     fill: g.Fill = .random,
     layer: K.Layer = undefined,
@@ -208,6 +213,12 @@ pub const Attn = struct {
             s.served = if (self.paged) &fused_global_shapes else &fused_slide_shapes;
             s.replaces = if (self.paged) "inkling2 attn paged FP8 prompt" else slide_prompt_fp8_name;
         }
+        if (self.batched) {
+            s.replaces = s.name;
+            s.name = if (self.prefetch) "inkling2 batched decode FP8 prefetch" else if (self.fp8) "inkling2 batched decode FP8" else "inkling2 batched decode BF16";
+            s.served = if (self.paged) &batched_paged_shapes else &batched_shapes;
+            s.tiles = @splat(.{});
+        }
         return .{ .spec = s, .ctx = self, .vt = &vt, .control = if (self.plant == .none) null else .shapes };
     }
 
@@ -231,6 +242,8 @@ pub const Attn = struct {
         }
         if (shape.n != n_out or shape.rows == 0 or shape.k < shape.rows) return false;
         if (self.path == .split and shape.rows > K.split_rows) return false;
+        if (self.batched and (shape.rows < 2 or shape.rows > 16)) return false;
+        if (self.paged and shape.k > global_ring) return false;
         self.free();
         self.rig.reset();
         self.shape = shape;
@@ -277,6 +290,16 @@ pub const Attn = struct {
         d.pos = try self.rig.input(std.mem.sliceAsBytes(pos32[0..rows]));
         d.seg_of = try self.rig.input(std.mem.sliceAsBytes(pos32[rows..]));
         if (self.paged) try self.pageMap().bind(&self.rig, segs[0..self.streams]);
+        if (self.batched) {
+            self.batch = std.mem.zeroes(K.DecodeParts);
+            for (segs[0..self.streams], self.batch.part[0..self.streams]) |seg, *part| {
+                part.k_cache = d.kc;
+                part.v_cache = d.vc;
+                part.row0 = @intCast(seg.row0);
+                part.rows = @intCast(seg.n);
+            }
+            self.tiles_per_part = @intCast(K.tileCount(n0, ref.group));
+        }
         d.segs = try self.rig.input(std.mem.sliceAsBytes(segs[0..self.streams]));
         d.tiles = try self.rig.input(std.mem.sliceAsBytes(tiles[0..self.n_tiles]));
         try self.planted();
@@ -285,7 +308,7 @@ pub const Attn = struct {
         d.po = try self.rig.scratch(parts * D * 4);
         d.pml = try self.rig.scratch(parts * 8);
         d.out = try self.rig.output(rows * n_out * 2);
-        if (self.fused_bias or (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt)))
+        if (self.fused_bias or self.batched or (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt)))
             d.base = try self.rig.scratch(rows * n_out * 2);
         return true;
     }
@@ -470,14 +493,44 @@ pub const Attn = struct {
     }
 
     pub fn run(self: *Attn) !void {
-        try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch, self.fused_bias);
+        if (self.batched) {
+            const d = self.dev;
+            var k = self.k.*;
+            if (!self.prefetch) k.decode_attn_prefetch = null;
+            const r: K.Rows = .{
+                .rows = @intCast(self.shape.rows),
+                .heads = heads,
+                .kv_heads = kv,
+                .pos = d.pos,
+                .seg_of = d.seg_of,
+                .segs = d.segs,
+                .tiles = d.tiles,
+                .n_tiles = self.tiles_per_part,
+                .last_pos = @intCast(self.shape.k - 1),
+                .streams = @intCast(self.streams),
+                .decode = true,
+            };
+            var layer = self.layer;
+            if (self.paged) layer.ring = @intCast(self.pageMap().ring());
+            try K.attendDecode(&k, self.rig.s, r, layer, K.slotsFor(self.layer, self.shape.k), .{
+                .q = d.q,
+                .tab = d.tab,
+                .part_o = d.po,
+                .part_ml = d.pml,
+                .sink = d.sink,
+                .gate = d.gate,
+                .out = d.out,
+            }, self.batch, self.fp8);
+        } else {
+            try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch, self.fused_bias);
+        }
         try self.rig.s.synchronize();
     }
 
     /// The reference launch on the identical inputs: synchronous chunks for prefetch, fold for split and prompt.
     pub fn replaced(self: *Attn) ![]const u8 {
-        const path = if (self.prefetch or self.fused_bias) self.path else .fold;
-        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, false, false);
+        const path = if (self.batched or self.prefetch or self.fused_bias) self.path else .fold;
+        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, self.batched and self.prefetch, false);
         return self.rig.bytes(self.dev.base, self.count() * 2);
     }
 

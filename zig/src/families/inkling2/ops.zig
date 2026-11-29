@@ -74,6 +74,7 @@ pub const Kernels = struct {
     warp_router: bool,
     gateup: cuda.Function,
     conv: cuda.Function,
+    decode_conv: cuda.Function,
     softcap: cuda.Function,
     top1: cuda.Function,
     tobf: cuda.Function,
@@ -108,6 +109,7 @@ pub const Kernels = struct {
             .warp_router = warp_router,
             .gateup = try mod.function("tf_ink2_gateup"),
             .conv = try mod.function("tf_ink2_conv"),
+            .decode_conv = try mod.function("tf_ink2_decode_conv"),
             .softcap = try mod.function("tf_ink2_softcap"),
             .top1 = try mod.function("tf_ink2_top1"),
             .tobf = try mod.function("tf_ink2_tobf"),
@@ -214,6 +216,17 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
     try go(k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+}
+
+pub const ConvPart = extern struct { state: u64, hist: u64, row0: i32, rows: i32 };
+pub const ConvParts = extern struct { part: [@import("loop.zig").max_slots]ConvPart };
+
+/// Decode parts each run one chronological convolution block along the row dimension.
+pub fn convDecode(k: *const Kernels, s: cuda.Stream, c: ConvArgs, parts: ConvParts, streams: usize) !void {
+    var a: cuda.Args = .{};
+    a.add(c);
+    a.add(parts);
+    try go(k.decode_conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams) }, 128, &a);
 }
 
 /// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.

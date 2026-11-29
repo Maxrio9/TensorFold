@@ -28,6 +28,7 @@ pub const Chain = struct {
     position: usize,
     tokens: []const u32,
     record: bool = false,
+    sampled: bool = false,
 };
 
 const Part = struct {
@@ -47,6 +48,7 @@ pub const Shape = struct {
     heads: usize,
     taps: bool,
     decode: bool = false,
+    all_sampled: bool = false,
     lazy_k: u8 = 0,
     prompt_last_pos: ?u32 = null,
 };
@@ -128,6 +130,11 @@ pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: us
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
     shape.prompt_last_pos = null;
+    if (chains.len > 1) {
+        shape.all_sampled = for (chains) |chain| {
+            if (!chain.sampled) break false;
+        } else true;
+    }
     if (m.lazy_head) |head| {
         const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
         if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
@@ -145,6 +152,17 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const h: usize = c.hidden;
     const rows = shape.rows;
     const parts = shape.parts[0..shape.count];
+    const batch_allowed = switch (k.attn.decode_batch) {
+        .off => false,
+        .sampled => shape.all_sampled,
+        .all => true,
+    };
+    // Global decode uses one partial per sub-chunk. The prompt allocation also covers this packed round.
+    const batched = shape.decode and m.w.c.exl3 and shape.count > 1 and batch_allowed and
+        rows * attention.subs <= m.promptRows();
+    const single_decode = shape.decode and m.w.c.exl3 and shape.count == 1 and rows <= window_rows;
+    const fused_prep = (batched or single_decode) and k.attn.decode_conv_prep;
+    const gate_roles = if (single_decode and h == 2304) k.loop.decode_gates else null;
     const selected = m.slot;
     defer m.slot = selected;
     const conv_at = m.layout.at(0).conv_offset;
@@ -189,15 +207,33 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const raw_stride = rows * h * 4;
         const norm_stride = rows * h * 2;
         if (messages) {
-            if (nq == 3) {
-                try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
+            if (gate_roles) |f| {
+                try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows));
+                var args: [3]loop_math.DecodeGateRole = undefined;
+                for (&args, lw.controllers[0..3], 0..) |*arg, ctl, role| {
+                    arg.* = .{
+                        .state = m.s.raw + (if (nq == 1) 0 else role) * raw_stride,
+                        .message = m.s.messages + role * raw_stride,
+                        .down = ctl.down,
+                        .forget = ctl.forget,
+                        .gain = ctl.gain,
+                        .zeta = m.s.gate_inputs + role * rows * loop_math.rank * 2,
+                        .norm = lw.attn.norms[role],
+                        .out = m.s.normalized + role * norm_stride,
+                    };
+                }
+                try loop_math.gateNormRoles(f, s, args, @intCast(rows), c.eps);
             } else {
-                // A sliding layer stores one query; each gated role gets its own AR result from that query.
-                try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
-            }
-            for (0..3) |role| {
-                const state = m.s.raw + role * raw_stride;
-                try gateNorm(m, k, s, lw.controllers[role], state, m.s.messages + role * raw_stride, lw.attn.norms[role], m.s.normalized + role * norm_stride, rows);
+                if (nq == 3) {
+                    try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
+                } else {
+                    // A sliding layer stores one query; each gated role gets its own AR result from that query.
+                    try loop_math.arRoles(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 1, true, rows));
+                }
+                for (0..3) |role| {
+                    const state = m.s.raw + role * raw_stride;
+                    try gateNorm(m, k, s, lw.controllers[role], state, m.s.messages + role * raw_stride, lw.attn.norms[role], m.s.normalized + role * norm_stride, rows);
+                }
             }
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(blocks, partial, query, lw.attn.norms, m.s.normalized, nq, true, rows));
@@ -236,26 +272,72 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const stride = attention.slotsFor(geometry, m.context);
         const part_capacity = m.promptRows() * layer.heads.q * stride;
         const prep: attention.Prep = .{ .qk_clip = c.qk_clip, .rel_clip = c.rel_clip, .floor = @floatFromInt(c.log_floor), .alpha = c.log_alpha, .eps = c.eps };
-        for (parts, 0..) |part, i| {
+        if (batched or fused_prep) {
+            var desc: attention.DecodeParts = std.mem.zeroes(attention.DecodeParts);
+            var widest: u32 = 0;
+            var tiles: u32 = 0;
+            const kind: usize = @intFromBool(dynamic);
+            for (parts, desc.part[0..parts.len]) |part, *d| {
+                m.slot = part.slot;
+                const cache = m.cacheOf(visit.cache_slot);
+                if (!fused_prep) try convKv(m, k, s, lw, part, visit.cache_slot, dynamic, kv_width, conv_width, layer.heads.kv);
+                d.* = .{
+                    .k_cache = cache.k,
+                    .v_cache = cache.v,
+                    .k_state = if (fused_prep) m.convOf(visit.cache_slot, 0) else 0,
+                    .v_state = if (fused_prep) m.convOf(visit.cache_slot, 1) else 0,
+                    .k_hist = if (fused_prep and part.record) m.histOf(visit.cache_slot, 0) else 0,
+                    .v_hist = if (fused_prep and part.record) m.histOf(visit.cache_slot, 1) else 0,
+                    .row0 = part.row0,
+                    .rows = part.rows,
+                };
+                widest = @max(widest, part.rows);
+                tiles = @max(tiles, part.tiles[kind]);
+            }
+            const r: attention.Rows = .{
+                .rows = @intCast(rows),
+                .heads = layer.heads.q,
+                .kv_heads = layer.heads.kv,
+                .pos = m.s.pos,
+                .seg_of = m.s.seg_of,
+                .segs = m.s.segs + (if (dynamic and m.pages != null) @as(usize, engine.max_slots) * @sizeOf(attention.Seg) else 0),
+                .tiles = m.s.tiles + tileOffset(shape.count, 0, kind, m.promptRows()) * @sizeOf(attention.Tile),
+                .n_tiles = tiles,
+                .last_pos = @intCast(m.context - 1),
+                .streams = @intCast(parts.len),
+                .decode = true,
+            };
+            const fp8 = m.layout.format == .fp8;
+            try attention.prepDecode(&k.attn, s, r, geometry, prep, .{
+                .raw = .{ m.s.q_raw, if (fused_prep) m.s.k_raw else m.s.k_conv, if (fused_prep) m.s.v_raw else m.s.v_conv, m.s.rel_raw },
+                .scales = .{ lw.attn.q_scale, lw.attn.rel_scale },
+                .q = m.s.q_prepared,
+                .rel = m.s.rel_prepared,
+                .weights = .{ lw.attn.k_conv, lw.attn.v_conv },
+                .dynamic = if (dynamic) .{ m.s.k_dynamic, m.s.v_dynamic } else .{ 0, 0 },
+            }, desc, widest, fp8);
+            try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+            if (batched) {
+                try attention.attendDecode(&k.attn, s, r, geometry, stride, .{
+                    .q = m.s.q_prepared,
+                    .tab = m.s.rel_table,
+                    .part_o = m.s.part_o,
+                    .part_ml = m.s.part_ml,
+                    .sink = m.s.sink,
+                    .gate = m.s.gate,
+                    .out = m.s.attn_heads,
+                }, desc, fp8);
+            } else {
+                try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, m.cacheOf(visit.cache_slot), m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
+            }
+        } else for (parts, 0..) |part, i| {
             m.slot = part.slot;
             const r0: usize = part.row0;
             const q_off = r0 * q_width * 2;
             const kv_off = r0 * kv_width * 2;
             const rel_off = r0 * layer.heads.q * c.d_rel * 2;
             const head_off = r0 * layer.heads.q * 2;
-            for (0..2) |kind| try ops.conv(&k.glue, s, .{
-                .x = (if (kind == 0) m.s.k_raw else m.s.v_raw) + kv_off,
-                .state = m.convOf(visit.cache_slot, kind),
-                .w = if (kind == 0) lw.attn.k_conv else lw.attn.v_conv,
-                .dyn = if (dynamic) (if (kind == 0) m.s.k_dynamic else m.s.v_dynamic) + r0 * conv_width * 4 else 0,
-                .out = (if (kind == 0) m.s.k_conv else m.s.v_conv) + kv_off,
-                .hist = if (part.record) m.histOf(visit.cache_slot, kind) else 0,
-                .x_bf16 = 1,
-                .heads = @intCast(layer.heads.kv),
-                .c = @intCast(kv_width),
-                .rows = part.rows,
-                .mode = 0,
-            }, 1);
+            try convKv(m, k, s, lw, part, visit.cache_slot, dynamic, kv_width, conv_width, layer.heads.kv);
             const kind: usize = @intFromBool(dynamic);
             const r: attention.Rows = .{
                 .rows = part.rows,
@@ -291,22 +373,17 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             try m.copy(s, m.s.blocks[n_blocks], partial, rows * h * 2);
             n_blocks += 1;
         }
-        for (parts) |part| {
-            m.slot = part.slot;
-            const r0: usize = part.row0;
-            try ops.conv(&k.glue, s, .{
-                .x = m.s.attn_out + r0 * h * 2,
-                .state = m.convOf(visit.cache_slot, 2),
-                .w = lw.attn_conv,
-                .base = if (layer.boundary) 0 else partial + r0 * h * 2,
-                .resid = m.s.t + r0 * h * 4,
-                .hist = if (part.record) m.histOf(visit.cache_slot, 2) else 0,
-                .x_bf16 = 1,
-                .c = @intCast(h),
-                .rows = part.rows,
-                .mode = 1,
-            }, 1);
-        }
+        try convResidual(m, k, s, parts, visit.cache_slot, 2, batched, .{
+            .x = m.s.attn_out,
+            .state = 0,
+            .w = lw.attn_conv,
+            .base = if (layer.boundary) 0 else partial,
+            .resid = m.s.t,
+            .x_bf16 = 1,
+            .c = @intCast(h),
+            .rows = 0,
+            .mode = 1,
+        });
 
         const mlp_query = m.w.mlp_queries[visit.layer];
         const mlp_blocks = m.s.blocks[0..n_blocks];
@@ -322,23 +399,18 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             .modelopt => |e| try modelopt.run(&k.moe.modelopt, s, e, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch),
             .exl3 => |e| try exl3_experts.runDecode(&k.moe.exl3, s, e.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, e.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, m.s.exl3_scratch.?, shape.decode),
         }
-        for (parts) |part| {
-            m.slot = part.slot;
-            const r0: usize = part.row0;
-            try ops.conv(&k.glue, s, .{
-                .x = m.s.moe_out + r0 * h * (if (m.w.c.exl3) @as(usize, 4) else 2),
-                .state = m.convOf(visit.cache_slot, 3),
-                .w = lw.mlp_conv,
-                .resid = m.s.t + r0 * h * 4,
-                .out = next + r0 * h * 2,
-                .hist = if (part.record) m.histOf(visit.cache_slot, 3) else 0,
-                .x_bf16 = @intFromBool(!m.w.c.exl3),
-                .round_in = @intFromBool(m.w.c.exl3),
-                .c = @intCast(h),
-                .rows = part.rows,
-                .mode = 2,
-            }, 1);
-        }
+        try convResidual(m, k, s, parts, visit.cache_slot, 3, batched, .{
+            .x = m.s.moe_out,
+            .state = 0,
+            .w = lw.mlp_conv,
+            .resid = m.s.t,
+            .out = next,
+            .x_bf16 = @intFromBool(!m.w.c.exl3),
+            .round_in = @intFromBool(m.w.c.exl3),
+            .c = @intCast(h),
+            .rows = 0,
+            .mode = 2,
+        });
         std.mem.swap(u64, &partial, &next);
 
         if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
@@ -420,8 +492,55 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
     try ops.rowdot(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, tn, c.experts, h, false, true);
     try ops.topkWithWarp(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, tn, c.experts, c.topk, c.route_scale, false);
     const experts = lw.experts.exl3;
-    try exl3_experts.run(&k.moe.exl3, s, experts.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, experts.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, tn, m.s.moe_out, m.s.exl3_scratch.?);
+    try exl3_experts.run(&k.moe.exl3, s, experts.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, experts.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, tn, m.s.moe_out, m.s.exl3_scratch.?, false);
     try ops.conv(&k.glue, s, .{ .x = m.s.moe_out, .state = m.convOf(visit.cache_slot, 3), .w = lw.mlp_conv, .resid = m.s.t, .out = next + tail * h * 2, .x_bf16 = 0, .round_in = 1, .c = @intCast(h), .rows = @intCast(tn), .mode = 2 }, 1);
+}
+
+fn convKv(m: *Model, k: *Kernels, s: cuda.Stream, lw: *const @import("loop_weights.zig").Layer, part: Part, visit: u32, dynamic: bool, width: usize, taps: usize, heads: u32) !void {
+    const r0: usize = part.row0;
+    const offset = r0 * width * 2;
+    for (0..2) |kind| try ops.conv(&k.glue, s, .{
+        .x = (if (kind == 0) m.s.k_raw else m.s.v_raw) + offset,
+        .state = m.convOf(visit, kind),
+        .w = if (kind == 0) lw.attn.k_conv else lw.attn.v_conv,
+        .dyn = if (dynamic) (if (kind == 0) m.s.k_dynamic else m.s.v_dynamic) + r0 * taps * 4 else 0,
+        .out = (if (kind == 0) m.s.k_conv else m.s.v_conv) + offset,
+        .hist = if (part.record) m.histOf(visit, kind) else 0,
+        .x_bf16 = 1,
+        .heads = @intCast(heads),
+        .c = @intCast(width),
+        .rows = part.rows,
+        .mode = 0,
+    }, 1);
+}
+
+fn convResidual(m: *Model, k: *Kernels, s: cuda.Stream, parts: []const Part, visit: u32, site: usize, batched: bool, args: ops.ConvArgs) !void {
+    if (batched) {
+        var desc: ops.ConvParts = std.mem.zeroes(ops.ConvParts);
+        for (parts, desc.part[0..parts.len]) |part, *d| {
+            m.slot = part.slot;
+            d.* = .{
+                .state = m.convOf(visit, site),
+                .hist = if (part.record) m.histOf(visit, site) else 0,
+                .row0 = part.row0,
+                .rows = part.rows,
+            };
+        }
+        return ops.convDecode(&k.glue, s, args, desc, parts.len);
+    }
+    for (parts) |part| {
+        m.slot = part.slot;
+        const offset = @as(usize, part.row0) * @as(usize, @intCast(args.c));
+        var a = args;
+        a.x += offset * (if (a.x_bf16 != 0) @as(usize, 2) else 4);
+        a.state = m.convOf(visit, site);
+        a.hist = if (part.record) m.histOf(visit, site) else 0;
+        a.rows = part.rows;
+        if (a.base != 0) a.base += offset * 2;
+        a.resid += offset * 4;
+        if (a.out != 0) a.out += offset * 2;
+        try ops.conv(&k.glue, s, a, 1);
+    }
 }
 
 fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {

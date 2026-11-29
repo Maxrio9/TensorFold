@@ -11,6 +11,43 @@ const dflash_weights = @import("dflash2_weights.zig");
 const core = @import("core");
 const fp8 = @import("draft_fp8.zig");
 
+pub fn verifyCapEnabled() bool {
+    return @import("sys").environment.read(bool, "TF_INKLING2_VERIFY_CAP", false) catch false;
+}
+
+// Zbigniew Majewski, knapcio/Inkling-2-Mini-1x-DGX-Spark 426bc928f46a, overlay/inkling_vcap (MIT).
+
+/// Limit the next proposal using only acceptance recorded before that proposal.
+pub fn withVerifyCap(comptime Backend: type, table: @import("lanes").backend.Backend.VTable) @TypeOf(table) {
+    const Cap = struct {
+        fn get(ptr: *anyopaque, stream: *@import("lanes").Stream) u32 {
+            const b: *const Backend = @ptrCast(@alignCast(ptr));
+            if (b.drafter == null or b.drafter.? != .dflash2) return std.math.maxInt(u32);
+            return verifyCapacity(b.streams[0..], stream);
+        }
+    };
+    var capped = table;
+    capped.draft_capacity = Cap.get;
+    return capped;
+}
+
+fn verifyCapacity(streams: []const ?*@import("lanes").Stream, stream: *const @import("lanes").Stream) u32 {
+    const unlimited = std.math.maxInt(u32);
+    if (stream.sampling == null) return unlimited;
+    var active: usize = 0;
+    for (streams) |s| {
+        if (s) |live| active += @intFromBool(!live.paused and !live.finished);
+    }
+    if (active < 4) return unlimited;
+    const prior = stream.depth orelse return unlimited;
+    var chance: f64 = 1.0;
+    for (prior.p, 0..) |p, i| {
+        chance *= p;
+        if (i >= 2 and chance < 0.30) return @intCast(i);
+    }
+    return unlimited;
+}
+
 pub const max_batch = dflash.max_batch;
 
 pub const Kind = enum {

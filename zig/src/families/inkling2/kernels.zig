@@ -116,6 +116,11 @@ pub const Kernels = struct {
     mod: cuda.Module,
     prep: cuda.Function,
     prep_fp8: cuda.Function,
+    decode_batch: enum { off, sampled, all },
+    decode_conv_prep: bool,
+    decode_prep: [2]cuda.Function,
+    decode_attn: [2]cuda.Function,
+    decode_attn_prefetch: ?cuda.Function = null,
     rel_table: cuda.Function,
     rel_table_tiles: ?cuda.Function = null,
     attn: cuda.Function,
@@ -152,6 +157,7 @@ pub const Kernels = struct {
         const sm = try d.currentCapability();
         const tiled = sm == 121 or (sm == 120 and try environment.read(bool, "TF_INKLING2_REL_TABLE_TILED", false));
         const pipeline = sm >= 120;
+        const decode_batch = try @import("sys").environment.read(?bool, "TF_INKLING2_DECODE_BATCH", null);
         var k: Kernels = .{
             .mod = mod,
             .pmod = pmod,
@@ -162,6 +168,11 @@ pub const Kernels = struct {
             .attn_slide = attn_slide,
             .prep = try mod.function("tf_ink2_prep"),
             .prep_fp8 = try mod.function("tf_ink2_prep_fp8"),
+            // Faster rounds can change Draft's verify widths, which can flip a near tie in greedy decoding.
+            .decode_batch = if (decode_batch) |on| (if (on) .all else .off) else if (sm >= 120) .sampled else .off,
+            .decode_conv_prep = try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_KV_CONV_PREP", sm >= 120),
+            .decode_prep = .{ try mod.function("tf_ink2_decode_prep"), try mod.function("tf_ink2_decode_prep_fp8") },
+            .decode_attn = .{ try mod.function("tf_ink2_decode_attn"), try mod.function("tf_ink2_decode_attn_fp8") },
             .rel_table = try mod.function("tf_ink2_rel_table"),
             .rel_table_tiles = if (tiled) try mod.function("tf_ink2_rel_table_tiles") else null,
             .attn = try mod.function("tf_ink2_attn"),
@@ -205,6 +216,9 @@ pub const Kernels = struct {
         const f = try k.mod.function("tf_ink2_attn_fp8_prefetch");
         try f.allowDynamicShared(prefetch_shared_fp8);
         k.attn_fp8_prefetch = f;
+        const batched = try k.mod.function("tf_ink2_decode_attn_fp8_prefetch");
+        try batched.allowDynamicShared(prefetch_shared_fp8);
+        k.decode_attn_prefetch = batched;
     }
 
     pub fn unload(k: *Kernels) void {
@@ -289,6 +303,65 @@ pub fn prepQOnly(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, 
     a.add(int(@intFromBool(l.tau)));
     for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
     try go(if (kv.format == .fp8) k.prep_fp8 else k.prep, s, .{ .x = r.rows, .y = r.heads }, 32, &a);
+}
+
+/// Graph nodes own a copy of these addresses and row ranges. Segment positions and page tables are replay inputs.
+pub const DecodePart = extern struct {
+    k_cache: u64,
+    v_cache: u64,
+    k_state: u64,
+    v_state: u64,
+    k_hist: u64,
+    v_hist: u64,
+    row0: i32,
+    rows: i32,
+};
+
+pub const DecodeParts = extern struct {
+    part: [@import("loop.zig").max_slots]DecodePart,
+};
+
+pub const DecodePrep = struct {
+    raw: [4]u64,
+    scales: [2]u64,
+    q: u64,
+    rel: u64,
+    weights: [2]u64,
+    dynamic: [2]u64,
+};
+
+pub fn prepDecode(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, c: Prep, d: DecodePrep, parts: DecodeParts, widest: u32, fp8: bool) !void {
+    var a: cuda.Args = .{};
+    for (d.raw ++ d.scales ++ [_]u64{ r.segs, d.q, d.rel }) |v| a.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, @intFromBool(l.tau) }) |v| a.add(int(v));
+    for ([_]f32{ c.qk_clip, c.rel_clip, c.floor, c.alpha, c.eps }) |v| a.add(v);
+    for (d.weights ++ d.dynamic) |v| a.add(v);
+    a.add(parts);
+    try go(k.decode_prep[@intFromBool(fp8)], s, .{ .x = widest, .y = r.heads + 2 * r.kv_heads, .z = r.streams }, 32, &a);
+}
+
+pub const DecodeAttention = struct { q: u64, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64 };
+
+/// Each part has its own tiles, but all use disjoint slices indexed by the original packed row number.
+pub fn attendDecode(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, d: DecodeAttention, parts: DecodeParts, fp8: bool) !void {
+    const per: u32 = if (l.window == 0) subs else 1;
+    const slots_rh = stride * per;
+    const z = if (l.window == 0) slots_rh else tileChunks(r.heads / r.kv_heads, l);
+    var a: cuda.Args = .{};
+    for ([_]u64{ d.q, d.tab, r.segs, d.part_o, d.part_ml }) |v| a.add(v);
+    for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, slots_rh }) |v| a.add(int(v));
+    a.add(@as(f32, 1.0 / @sqrt(@as(f32, head_dim))));
+    a.add(int(@intFromBool(per > 1)));
+    a.add(int(r.n_tiles));
+    a.add(parts);
+    const grid: cuda.Dim3 = .{ .x = r.n_tiles * r.streams, .y = r.kv_heads, .z = z };
+    const prefetch = if (fp8) k.decode_attn_prefetch else null;
+    if (prefetch) |f| {
+        try goShared(f, s, grid, 128, prefetch_shared_fp8, &a);
+    } else {
+        try go(k.decode_attn[@intFromBool(fp8)], s, grid, 128, &a);
+    }
+    try merge(k, s, r, l, slots_rh, per, d.part_o, d.part_ml, d.sink, d.gate, d.out);
 }
 
 /// The bias table of each (row, head): its rel vector against the layer's rel_logits_proj [16][1024].
@@ -376,6 +449,10 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         a.add(scale);
         try go(if (kv.format == .fp8) k.attn_fold_fp8 else k.attn_fold, s, .{ .x = r.n_tiles, .y = r.kv_heads, .z = stride }, 128, &a);
     }
+    try merge(k, s, r, l, slots_rh, per, part_o, part_ml, sink, gate, out);
+}
+
+fn merge(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, slots_rh: u32, per: u32, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
     var b: cuda.Args = .{};
     for ([_]u64{ part_o, part_ml, sink, gate, r.pos, out }) |v| b.add(v);
     for ([_]u32{ r.heads, l.window, l.chunk, 0, slots_rh, per }) |v| b.add(int(v));

@@ -53,6 +53,12 @@ fn servedAt(comptime C: usize) []const c.Shape {
     return &.{ .{ .rows = 16, .n = C, .k = 1 }, .{ .rows = 1, .n = C, .k = 1 }, .{ .rows = 64, .n = C, .k = 4 }, .{ .rows = 128, .n = C, .k = 8 }, .{ .rows = 8, .n = C, .k = 8 }, .{ .rows = 2048, .n = C, .k = 1 } };
 }
 
+const batched_shapes = [_]c.Shape{
+    .{ .rows = 7, .n = ref.hidden, .k = 2 },
+    .{ .rows = 45, .n = ref.hidden, .k = 16 },
+    .{ .rows = 128, .n = ref.hidden, .k = 16 },
+};
+
 /// Rows of the call x the site's width x streams (each its rows, its state slot): decode, windows, prompt chunks.
 pub fn convSpec(f: Form, v: View, fault: Fault) c.Spec {
     const served = if (width(f) == ref.kv_width) servedAt(ref.kv_width) else servedAt(ref.hidden);
@@ -79,6 +85,7 @@ pub const Conv = struct {
     form: Form,
     view: View = .out,
     fault: Fault = .none,
+    batched: bool = false,
     shape: c.Shape = undefined,
     x: []f32 = &.{}, // [parts][rows][C]
     w: []u16 = &.{}, // static [C][4], dynamic [4][C]
@@ -93,7 +100,13 @@ pub const Conv = struct {
     pub const sums = {};
 
     pub fn spec(self: *const Conv) c.Spec {
-        return convSpec(self.form, self.view, self.fault);
+        var s = convSpec(self.form, self.view, self.fault);
+        if (self.batched) {
+            s.replaces = s.name;
+            s.name = if (self.form == .attn) "inkling2 batched decode attention residual conv" else "inkling2 batched decode MLP residual conv";
+            s.served = &batched_shapes;
+        }
+        return s;
     }
 
     pub fn control(self: *const Conv) ?g.Gate {
@@ -113,6 +126,7 @@ pub const Conv = struct {
     pub fn prepare(self: *Conv, a: std.mem.Allocator, rig: *rig_.Rig, shape: c.Shape, fill: g.Fill, rng: std.Random) !bool {
         const C = width(self.form);
         if (shape.rows == 0 or shape.n != C or shape.k == 0) return false;
+        if (self.batched and (shape.rows > 128 or shape.k > 16 or shape.rows > 16 * shape.k)) return false;
         self.free(a);
         self.shape = shape;
         const rows = shape.rows;
@@ -150,7 +164,12 @@ pub const Conv = struct {
         var row0: usize = 0;
         const tri = ns * (ns + 1) / 2;
         for (self.segs, run_segs, 0..) |*sg, *rs, i| {
-            const n = if (i + 1 == ns) rows - row0 else 1 + (rows - ns) * (i + 1) / tri;
+            const n = if (self.batched)
+                rows / ns + @intFromBool(i < rows % ns)
+            else if (i + 1 == ns)
+                rows - row0
+            else
+                1 + (rows - ns) * (i + 1) / tri;
             sg.* = .{ @intCast(row0), @intCast(n), @intCast(ns - i), 0 };
             rs.* = sg.*;
             if (self.fault == .one_slot) rs[2] = 0; // the control's kernel only: the reference keeps each stream's slot
@@ -188,7 +207,30 @@ pub const Conv = struct {
 
     pub fn run(self: *Conv, rig: *rig_.Rig) !void {
         try ref.restore(rig, self.args.state, std.mem.sliceAsBytes(self.state));
+        if (self.batched) {
+            var batch: ops.ConvParts = std.mem.zeroes(ops.ConvParts);
+            var a = self.args;
+            a.segs = 0;
+            const row_bytes = width(self.form) * 4;
+            for (self.segs, batch.part[0..self.streams]) |sg, *part| {
+                part.* = .{
+                    .state = a.state + @as(usize, @intCast(sg[2])) * 3 * row_bytes,
+                    .hist = a.hist + @as(usize, @intCast(sg[0])) * row_bytes,
+                    .row0 = sg[0],
+                    .rows = sg[1],
+                };
+            }
+            try ops.convDecode(self.kern, rig.s, a, batch, self.streams);
+        } else {
+            try ops.conv(self.kern, rig.s, self.args, self.streams);
+        }
+    }
+
+    pub fn replaced(self: *Conv, rig: *rig_.Rig) ![]const u8 {
+        try ref.restore(rig, self.args.state, std.mem.sliceAsBytes(self.state));
         try ops.conv(self.kern, rig.s, self.args, self.streams);
+        const attn = mode(self.form) == 1;
+        return rig.bytes(if (attn) self.args.resid else self.args.out, self.count() * @as(usize, if (attn) 4 else 2));
     }
 
     pub fn count(self: *const Conv) usize {

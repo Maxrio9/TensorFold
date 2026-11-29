@@ -62,6 +62,11 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
         }
     };
     var kern: k.Kernels = .{
+        .decode_batch = .off,
+        .decode_conv_prep = false,
+        .decode_prep = .{ fun.of(&d, 1), fun.of(&d, 5) },
+        .decode_attn = .{ fun.of(&d, 3), fun.of(&d, 6) },
+        .decode_attn_prefetch = fun.of(&d, 9),
         .mod = .{ .d = &d, .handle = null },
         .pmod = .{ .d = &d, .handle = null },
         .prep = fun.of(&d, 1),
@@ -151,6 +156,27 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
     try k.attend(&kern, s, decode, l, 64, all, 0, fp8, 0, 0, 0, 0, 0, 0);
     try t.expectEqual([3]u32{ 1, 4, 64 * k.subs }, Fake.grids[8]);
     try t.expect(!k.split(.{ .rows = 65, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 7, .last_pos = 100 }, 1, 1 << 30));
+
+    var batch = decode;
+    batch.rows = 19;
+    batch.streams = 3;
+    batch.n_tiles = 2;
+    const parts = std.mem.zeroes(k.DecodeParts);
+    const zeros = [2]u64{ 0, 0 };
+    const before = Fake.count;
+    try k.prepDecode(&kern, s, batch, l, .{ .qk_clip = 22.6, .rel_clip = 8, .floor = 128000, .alpha = 0.1, .eps = 1e-6 }, .{
+        .raw = @splat(0),
+        .scales = zeros,
+        .q = 0,
+        .rel = 0,
+        .weights = zeros,
+        .dynamic = zeros,
+    }, parts, 12, true);
+    try k.attendDecode(&kern, s, batch, l, 64, std.mem.zeroes(k.DecodeAttention), parts, true);
+    try t.expectEqual(before + 3, Fake.count);
+    try t.expectEqual([3]u32{ 12, 32, 3 }, Fake.grids[4]);
+    try t.expectEqual([3]u32{ 6, 4, 64 * k.subs }, Fake.grids[8]);
+    try t.expectEqual([3]u32{ 19 * 24, 1, 1 }, Fake.grids[3]);
 }
 
 test "inkling2 kernels: a stream's caches are 256 bytes a key head and token" {

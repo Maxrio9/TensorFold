@@ -34,7 +34,7 @@ const Slot = struct {
         if (slot.page_table) |*b| b.free();
     }
 };
-pub const max_slots = 16;
+pub const max_slots = loop.max_slots;
 
 pub fn slotAllocs(layout: *const loop.CacheLayout, n_visits: u32) [4]usize {
     const conv = layout.bytes - layout.at(0).conv_offset;

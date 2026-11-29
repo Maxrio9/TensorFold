@@ -60,6 +60,11 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_TOPK_WARP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 uses the Mini warp router)" },
     .{ .name = "TF_INKLING2_LAZY_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 prunes certified losers in Mini greedy decode)" },
     .{ .name = "TF_INKLING2_ATTN_FP8_PREFETCH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 prefetches Mini FP8 KV in decode)" },
+    .{ .name = "TF_INKLING2_DECODE_BATCH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (batch Mini EXL3 decode attention and residual conv over streams, defaults to sampled-only on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fuse Mini EXL3 decode K/V convolution and cache preparation, default 1 on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_DECODE_GATES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (batch Mini single-stream attention controller roles, default 1 on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_EXPERT_SENTINEL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (omit no-assignment expert IDs from Mini decode groups)" },
+    .{ .name = "TF_INKLING2_VERIFY_CAP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (cap Mini sampled verify width using prior acceptance)" },
     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 gives Mini shared verify its own graph cache)" },
     .{ .name = "TF_INKLING2_DRAFT_FP8_LAYERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft projections; default 1 for DFlash2 on Blackwell)" },
     .{ .name = "TF_INKLING2_DRAFT_FP8_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft head weights; default 1 for DFlash2 on Blackwell)" },
@@ -514,7 +519,6 @@ pub fn checkScope(scope: Scope, environment: anytype) Error!void {
         _ = try checked(r.name, environment.get(r.name));
     };
 }
-
 fn masked(r: Rule, environment: anytype) bool {
     return if (r.alias_of) |canonical| environment.get(canonical) != null else false;
 }

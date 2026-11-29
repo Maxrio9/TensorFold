@@ -10,6 +10,7 @@ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
 }
 
+pub const max_slots = 16;
 pub const modelopt_prompt_rows: usize = 2048;
 pub const exl3_prompt_rows: usize = 8192;
 

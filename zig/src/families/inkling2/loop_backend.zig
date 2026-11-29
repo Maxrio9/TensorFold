@@ -218,7 +218,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(b: *Backend) be.Backend {
-        return .{ .ptr = b, .vtable = &vtable, .draft_grammar = false };
+        return .{ .ptr = b, .vtable = if (draft_runtime.verifyCapEnabled()) &capped_vtable else &vtable, .draft_grammar = false };
     }
 
     pub fn facts(b: *const Backend) lanes.Model {
@@ -413,6 +413,7 @@ pub const Backend = struct {
         .release = release,
         .reports_fill = true,
     };
+    const capped_vtable = draft_runtime.withVerifyCap(Backend, vtable);
 
     fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         const b = self(ptr);
@@ -496,7 +497,7 @@ pub const Backend = struct {
             }
             try l.rows.appendSlice(b.gpa, w.tokens);
             for (w.positions, 0..) |position, i| if (position != l.base + i + 1) return error.PositionMismatch;
-            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1 };
+            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1, .sampled = l.sampled };
             rows += n;
             taps = taps or b.m.capture_taps;
             const k = if (w.masks.len == 0) lazy_head.decodeTopK(w.stream, l.sampled) else 0;

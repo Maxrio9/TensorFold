@@ -65,7 +65,7 @@ pub fn micro(gpu: check.Gpu, model: []const u8) !void {
             const out = o.model.s.moe_out;
 
             try cuda.graph.beginCapture(o.stream, .thread_local);
-            try ink.loop_exl3_experts.run(k, o.stream, e.layer, caps, e.bits, x, h, dtype, pick, weight, rows, out, sc);
+            try ink.loop_exl3_experts.run(k, o.stream, e.layer, caps, e.bits, x, h, dtype, pick, weight, rows, out, sc, false);
             base[i] = try finish(o.stream);
             base_count += 1;
             try cuda.graph.beginCapture(o.stream, .thread_local);

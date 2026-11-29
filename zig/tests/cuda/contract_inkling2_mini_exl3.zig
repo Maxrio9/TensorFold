@@ -124,7 +124,7 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
     defer got.free();
     try k.main.run(s, l, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, want.ptr, sc);
-    try ink.loop_exl3_experts.run(k, s, l, caps, bits, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
+    try ink.loop_exl3_experts.run(k, s, l, caps, bits, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc, false);
     try s.synchronize();
     const wr = try a.alloc(f32, rows * hidden);
     defer a.free(wr);
@@ -165,6 +165,18 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
             try got.download(0, std.mem.sliceAsBytes(gr));
             try check.sameBytes("fused sentinel row", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
             check.pass("fused MoE byte-equal on five graph replays and an all-sentinel row, rows={d}", .{rows});
+        }
+        if (rows == 8 and k.main.live_combine != null) {
+            @memset(picks[slots..], experts);
+            @memset(weights[slots..], std.math.nan(f32));
+            try pick.upload(0, std.mem.sliceAsBytes(picks));
+            try weight.upload(0, std.mem.sliceAsBytes(weights));
+            try ink.loop_exl3_experts.run(k, s, l, caps, bits, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc, true);
+            try s.synchronize();
+            try got.download(0, std.mem.sliceAsBytes(gr));
+            try check.sameBytes("live row beside phantom rows", std.mem.sliceAsBytes(gr[0..hidden]), std.mem.sliceAsBytes(wr[0..hidden]));
+            try check.expect(std.mem.allEqual(f32, gr[hidden..], 0.0), "phantom expert rows must produce zero", .{});
+            check.pass("no-assignment expert: live row byte-equal, seven phantom rows zero", .{});
         }
         return;
     }
