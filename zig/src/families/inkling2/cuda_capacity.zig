@@ -343,7 +343,7 @@ test "Mini capacity: shared, first-slot and additional-slot allocations across c
                 const layout = try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, request.prompt_rows);
                 var m: engine.Model = .{ .gpa = a, .d = d, .w = &w, .context = context, .layout = layout };
                 defer m.deinit();
-                try m.initScratch();
+                try m.initScratch(s);
                 try r.expect(c.model_working);
 
                 m.slots[0] = try m.newSlot();

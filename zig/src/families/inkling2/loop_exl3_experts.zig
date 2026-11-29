@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const ex = cuda.exl3_experts;
 const grouped = cuda.grouped;
 const launch = cuda.launch;
+pub const fused = @import("loop_exl3_moe.zig");
 
 /// The two SwiGLU softcaps (config.json mlp_gate_softcap, mlp_up_softcap).
 pub const Caps = struct { gate: f32, up: f32 };
@@ -244,6 +245,7 @@ pub const Kernels = struct {
     mod: cuda.Module,
     batch: ?cuda.Module,
     router: grouped.Router,
+    moe_fused: ?fused.Kernels = null,
     resident: ?ex.Resident = null,
     gm: ?Gm = null,
     gm_wide: ?Gm = null,
@@ -301,11 +303,14 @@ pub const Kernels = struct {
             if (try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_EXPERTS", false))
                 main.prefill_128 = try batch.?.function("tf_exl3_grouped_prefill_128_2");
         }
+        var moe_fused = try fused.Kernels.load(d, sm);
+        errdefer if (moe_fused) |*f| f.mod.unload();
         return .{
             .main = main,
             .mod = mod,
             .batch = batch,
             .router = try grouped.Router.resolve(mod),
+            .moe_fused = moe_fused,
             .resident = resident,
             .gm = gm,
             .gm_wide = gm_wide,
@@ -315,12 +320,24 @@ pub const Kernels = struct {
     }
 
     pub fn unload(k: *Kernels) void {
+        if (k.moe_fused) |*f| f.mod.unload();
         if (k.mx_scratch) |scratch| scratch.destroy();
         if (k.batch) |*batch| batch.unload();
         k.mod.unload();
         k.main.unload();
     }
 };
+
+pub fn runDecode(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool) !void {
+    if (decode and rows <= sc.rows and bits.lo >= 6 and bits.lo <= bits.hi and bits.hi <= 8) {
+        if (e.moe_fused) |f| {
+            var c = l;
+            c.caps = .{ caps.gate, caps.up };
+            if (try f.run(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc)) return;
+        }
+    }
+    try runWith(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, null);
+}
 
 fn scratchFlag(name: [:0]const u8) !bool {
     const raw = @import("sys").environment.Process.get(.{}, name) orelse "1";
@@ -361,6 +378,10 @@ fn planAt(l: ex.Layer, sc: ex.Scratch) grouped.Plan {
 
 /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
 pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {
+    try runWith(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, null);
+}
+
+fn runWith(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, projection: ?ex.Resident.Projection) !void {
     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
     if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
@@ -392,6 +413,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         .tile = tile,
         .resident = resident,
         .vector = mini and bits.lo >= 6 and bits.hi <= 8,
+        .projection = projection,
     };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
 }

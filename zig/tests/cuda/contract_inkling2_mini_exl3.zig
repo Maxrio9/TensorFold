@@ -107,15 +107,18 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
     const weights = try a.alloc(f32, picks.len);
     defer a.free(weights);
     @memset(weights, 1.0 / @as(f32, slots));
-    for (picks, 0..) |*e, i| e.* = @intCast((i / slots + i % slots) % experts);
+    const fused = k.moe_fused != null and rows <= ink.loop_exl3_experts.fused.max_rows;
+    // The 128-row fused case fills eight 16-member tiles of each active expert.
+    for (picks, 0..) |*e, i| e.* = @intCast(if (fused and rows == 128) i % slots else (i / slots + i % slots) % experts);
     if (rows == 2048) picks[0] = 8; // 127- and 129-member experts straddle the 128-row item boundary.
     var pick = try fill(gpu, std.mem.sliceAsBytes(picks));
     defer pick.free();
     var weight = try fill(gpu, std.mem.sliceAsBytes(weights));
     defer weight.free();
-    var buf = try cuda.DeviceBuffer.alloc(gpu.d, try ink.loop_exl3_experts.scratchBytes(l, rows, slots));
+    const capacity = if (fused) ink.loop_exl3_experts.fused.max_rows else rows;
+    var buf = try cuda.DeviceBuffer.alloc(gpu.d, try ink.loop_exl3_experts.scratchBytes(l, capacity, slots));
     defer buf.free();
-    const sc = try ex.scratch(buf.ptr, l, rows, slots);
+    var sc = try ex.scratch(buf.ptr, l, capacity, slots);
     var want = try cuda.DeviceBuffer.alloc(gpu.d, rows * hidden * 4);
     defer want.free();
     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
@@ -132,6 +135,37 @@ fn compare(gpu: check.Gpu, s: cuda.Stream, k: *const ink.loop_exl3_experts.Kerne
     if (rows <= 128) {
         try check.sameBytes("x3ld vs tf_exl3_grouped_2", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
         check.pass("x3ld byte-equal rows={d}, K2={d}..{d}", .{ rows, bits.lo, bits.hi });
+        if (fused) {
+            try ink.loop_exl3_experts.fused.prepare(gpu.d, s, l, &sc);
+            var graph = capture: {
+                try cuda.graph.beginCapture(s, .thread_local);
+                errdefer if (cuda.graph.endCapture(s)) |g| {
+                    var doomed = g;
+                    doomed.deinit();
+                } else |_| {};
+                const launched = try k.moe_fused.?.run(s, l, x.ptr, hidden, .f16, pick.ptr, weight.ptr, rows, got.ptr, sc);
+                try check.expect(launched, "Mini fused MoE accepts this shape", .{});
+                break :capture try cuda.graph.endCapture(s);
+            };
+            defer graph.deinit();
+            try check.expect(try graph.nodeCount() == 2, "Mini fused MoE captures two nodes", .{});
+            var exec = try graph.instantiate();
+            defer exec.deinit();
+            for (0..5) |_| {
+                try exec.launchOn(s);
+                try s.synchronize();
+                try got.download(0, std.mem.sliceAsBytes(gr));
+                try check.sameBytes("fused vs x3ld", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
+            }
+            @memset(picks[0..slots], experts);
+            try pick.upload(0, std.mem.sliceAsBytes(picks));
+            @memset(wr[0..hidden], 0);
+            try exec.launchOn(s);
+            try s.synchronize();
+            try got.download(0, std.mem.sliceAsBytes(gr));
+            try check.sameBytes("fused sentinel row", std.mem.sliceAsBytes(gr), std.mem.sliceAsBytes(wr));
+            check.pass("fused MoE byte-equal on five graph replays and an all-sentinel row, rows={d}", .{rows});
+        }
         return;
     }
     var max_err: f32 = 0;

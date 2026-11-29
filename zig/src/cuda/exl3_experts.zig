@@ -61,6 +61,7 @@ pub const Items = struct {
     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
     resident: ?Resident = null, // one ordered item per expert
     vector: bool = false,
+    projection: ?Resident.Projection = null, // a decode projection in the vector path's layout
 };
 
 fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
@@ -92,6 +93,7 @@ pub const Scratch = struct {
     members: u64, // int32 [min(P, E), rows], row * 32 + slot, -1 after the last member
     rows: usize, // the row capacity the buffers hold
     slots: usize, // slots a row, at most 32
+    arrival: u64 = 0, // Mini decode's counters in its unused core plan, zeroed on the execution stream
 };
 
 /// The byte size of the scratch buffers for a layer and row capacity, or error.TileNotBuilt when plan() fails.
@@ -267,7 +269,8 @@ pub const Experts = struct {
         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
         const vector = if (use_vector) e.x3ld else null;
-        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+        const override = if (vector != null) it.?.projection else null;
+        const proj = if (override) |o| o.function else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,
@@ -340,7 +343,7 @@ pub const Experts = struct {
         try launch_.launch(gate_proj, .{
             .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * g_sk * mtu),
             .block = .{ .x = threads, .y = 1, .z = 1 },
-            .shared = if (resident) |r_cfg| r_cfg.gateup.shared else 0,
+            .shared = if (resident) |r_cfg| r_cfg.gateup.shared else if (override) |o| o.shared else 0,
             .pdl = vector != null,
         }, s, &g);
 
@@ -389,7 +392,7 @@ pub const Experts = struct {
         try launch_.launch(proj, .{
             .grid = projectionGrid(resident != null, nx, d / if (resident) |r_cfg| r_cfg.down.columns else cols, d_sk * down_tiles),
             .block = .{ .x = threads, .y = 1, .z = 1 },
-            .shared = if (resident) |r_cfg| r_cfg.down.shared else 0,
+            .shared = if (resident) |r_cfg| r_cfg.down.shared else if (override) |o| o.shared else 0,
             .pdl = vector != null,
         }, s, &dn);
 

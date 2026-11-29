@@ -120,6 +120,7 @@ pub const ricursive: []const u8 = if (available) &Blob("fatbin_ricursive").bytes
 pub const ricursive_prep: []const u8 = if (available) &Blob("fatbin_ricursive_prep").bytes else &.{};
 pub const inkling2_experts: []const u8 = if (available) &Blob("fatbin_inkling2_experts").bytes else &.{};
 pub const inkling2_exl3_batch: []const u8 = if (available) &Blob("fatbin_inkling2_exl3_batch").bytes else &.{};
+pub const inkling2_exl3_moe: []const u8 = if (available) &Blob("fatbin_inkling2_exl3_moe").bytes else &.{};
 pub const inkling2_modelopt: []const u8 = if (available) &Blob("fatbin_inkling2_modelopt").bytes else &.{};
 pub const inkling2_loop_math: []const u8 = if (available) &Blob("fatbin_inkling2_loop_math").bytes else &.{};
 pub const inkling2_dspark: []const u8 = if (available) &Blob("fatbin_inkling2_dspark").bytes else &.{};

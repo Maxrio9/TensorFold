@@ -49,6 +49,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },
     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables paired Mini EXL3 prompt projections)" },
     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables 128-member Mini EXL3 prompt expert blocks)" },
+    .{ .name = "TF_INKLING2_EXL3_MOE_FUSED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables the experimental two-launch Mini EXL3 decode MoE)" },
     .{ .name = "TF_CUDA_POOL_AFTER_WARMUP", .scope = .cuda, .kind = .flag, .blank_default = false, .forms = "0 or 1 (default 0; size an idle Qwen DFlash2 device pool after warm-up)" },
     .{ .name = "TF_QWEN_KV_HOST_GIB", .scope = .cuda, .kind = .u64, .min = 1, .max = std.math.maxInt(u64) >> 30, .forms = "positive whole GiB fitting an unsigned 64-bit byte count; blank or unset: one full KV window" },
     .{ .name = "TF_CACHE_EVICT", .scope = .common, .kind = .word, .words = &.{ "main", "decayed_resume" }, .forms = "main or decayed_resume (default main)" },
@@ -348,7 +349,6 @@ pub fn retired(name: []const u8, version: []const u8) ?Rule {
     };
     return null;
 }
-
 pub fn rule(name: []const u8) Rule {
     for (rules) |r| if (std.mem.eql(u8, name, r.name)) return r;
     @panic("unregistered strict environment parser");
@@ -462,7 +462,6 @@ fn checked(name: [:0]const u8, raw: ?[]const u8) Error!?u64 {
         return error.InvalidEnvironment;
     };
 }
-
 pub fn check(name: [:0]const u8, raw: ?[]const u8) Error!void {
     _ = try checked(name, raw);
 }

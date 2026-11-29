@@ -157,6 +157,57 @@ fn pagedPrefill(gpu: check.Gpu, loaded: ink.native.Loaded, row: Row, logits: []f
         _ = try b.read(try b.queue(&request, .{ .value = id }, row.prompt_ids.len + i));
 }
 
+/// Dump 64 full-vocab distributions and 256 greedy picks per prompt, optionally on a fixed history.
+pub fn decodeLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8) !void {
+    const greedy_steps = 256;
+    const logit_steps = 64;
+    const Input = struct { id: []const u8, prompt_ids: []const u32, generated_ids: []const u32 = &.{} };
+    const a = gpu.gpa;
+    const dir = std.Io.Dir.cwd();
+    const data = try dir.readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+    defer a.free(data);
+    const rows = try std.json.parseFromSlice([]const Input, a, data, .{});
+    defer rows.deinit();
+    var context: usize = 0;
+    for (rows.value) |row| {
+        if (row.prompt_ids.len == 0 or (row.generated_ids.len != 0 and row.generated_ids.len != greedy_steps)) return error.BadTeacherFixture;
+        context = @max(context, row.prompt_ids.len + greedy_steps);
+    }
+    if (context == 0) return error.BadTeacherFixture;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    defer loaded.deinit(loaded.ctx);
+    const o = loaded.target;
+    const vocab = o.weights.c.text.unpadded_vocab;
+    const logits = try a.alloc(f32, vocab);
+    defer a.free(logits);
+    const live: cuda.DeviceBuffer = .{ .d = gpu.d, .ptr = o.model.s.logits, .len = logits.len * @sizeOf(f32) };
+    const f = try dir.createFile(gpu.io, output, .{});
+    defer f.close(gpu.io);
+    var buffer: [4096]u8 = undefined;
+    var writer = f.writer(gpu.io, &buffer);
+    try writer.interface.writeInt(u32, vocab, .little);
+    for (rows.value) |row| {
+        var tokens: [greedy_steps]u32 = undefined;
+        try fill(o, row.prompt_ids, true);
+        for (&tokens, 0..) |*token, step| {
+            try o.stream.synchronize();
+            try live.download(0, std.mem.sliceAsBytes(logits));
+            if (step > 0 and step <= logit_steps) try writer.interface.writeAll(std.mem.sliceAsBytes(logits));
+            var best: usize = 0;
+            for (logits, 0..) |value, i| {
+                if (!std.math.isFinite(value)) return error.NonfiniteLogit;
+                if (value > logits[best]) best = i;
+            }
+            token.* = @intCast(best);
+            if (step + 1 == tokens.len) break;
+            const next = if (row.generated_ids.len == 0) token.* else row.generated_ids[step];
+            try o.backend.decode(&.{next}, row.prompt_ids.len + step, false);
+        }
+        std.debug.print("T4 TOKENS {s} {any}\n", .{ row.id, tokens });
+    }
+    try writer.interface.flush();
+}
+
 pub fn run(gpu: check.Gpu, model: []const u8, drafter: []const u8, fixture: []const u8) !void {
     const a = gpu.gpa;
     const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));

@@ -47,6 +47,10 @@ pub fn main(init: std.process.Init) !void {
     const paged_logits = std.mem.eql(u8, args[1], "inkling2-mini-paged-prefill-logits");
     if (args.len == 5 and (paged_logits or std.mem.eql(u8, args[1], "inkling2-mini-prefill-logits")))
         return @import("inkling2_mini_verify.zig").prefillLogits(gpu, args[2], args[3], args[4], paged_logits);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "inkling2-mini-track4-micro"))
+        return @import("inkling2_mini_exl3_track4.zig").micro(gpu, args[2]);
+    if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-greedy-decode-logits"))
+        return @import("inkling2_mini_verify.zig").decodeLogits(gpu, args[2], args[3], args[4]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-verify"))
         return @import("inkling2_mini_verify.zig").run(gpu, args[2], args[3], args[4]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-draft-acceptance"))

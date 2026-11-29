@@ -94,6 +94,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_EXL3_MOE_FUSED", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_EXL3_MOE_FUSED", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_DRAFT_FP8_LAYERS", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_DRAFT_FP8_HEAD", .raw = "1", .n = 1 },

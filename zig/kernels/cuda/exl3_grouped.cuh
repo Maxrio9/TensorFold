@@ -131,7 +131,7 @@ struct WarpTrellis {
 template <int K2, int NT, int MT>
 __device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
         const half* (&x0)[MT], const half* (&x1)[MT], const int (&r0)[MT], const int (&r1)[MT],
-        int lane, uint32_t* stage, float (&acc)[MT][NT][2][4]) {
+        int lane, uint32_t* stage, float (&acc)[MT][NT][2][4], int activation_kt0 = 0) {
     using Trellis = WarpTrellis<K2, NT>;
     constexpr int TW = Trellis::TW, LW = Trellis::LW;
     Trellis weights{ {}, T + (static_cast<size_t>(kt0) * ntiles + nt0) * TW,
@@ -144,7 +144,7 @@ __device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int 
             if (step >= nkt) break;
             uint32_t words[NT][LW];
             weights.gather(d, step, nkt, words);
-            const int k = (kt0 + step) * 16;
+            const int k = (kt0 + step - activation_kt0) * 16;
             uint32_t a[MT][4];
 #pragma unroll
             for (int m = 0; m < MT; ++m) {

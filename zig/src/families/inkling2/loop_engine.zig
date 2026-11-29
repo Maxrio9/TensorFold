@@ -189,17 +189,19 @@ pub const Model = struct {
         errdefer m.deinitBuffers();
         if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format, last_loop));
         errdefer if (m.pages) |*p| p.deinit();
-        try m.initScratch();
+        try m.initScratch(s);
         try m.addSlots(s, 1);
         return m;
     }
 
-    pub fn initScratch(m: *Model) !void {
+    pub fn initScratch(m: *Model, s: cuda.Stream) !void {
         const expert = switch (m.w.layers[0].experts) {
             .modelopt => null,
             .exl3 => |e| e.layer,
         };
         m.s = try scratchAlloc(m, m.w.c.text, m.context, m.promptRows(), expert, m.pages != null);
+        if (expert) |l| if (try @import("loop_exl3_moe.zig").enabled())
+            try @import("loop_exl3_moe.zig").prepare(m.d, s, l, &m.s.exl3_scratch.?);
     }
 
     pub fn planScratch(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer) !usize {
