@@ -301,7 +301,7 @@ fn syntheticCache(a: Allocator, io: std.Io) ![]const u8 {
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1" }));
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs" }));
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/refs/main" }), .data = "rev1" });
-    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}}" });
+    try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Flash/snapshots/rev1/config.json" }), .data = "{\"model_type\": \"inkling2_loop\", \"quantization\": {\"bits\": 6, \"group_size\": 32}}" });
     try w.createDirPath(io, try std.fs.path.join(a, &.{ root, "models--Org--Draft/snapshots/rev2" }));
     try w.writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ root, "models--Org--Draft/snapshots/rev2/config.json" }), .data = "{\"model_type\": \"gemma3n\"}" });
     return root;
@@ -312,11 +312,6 @@ fn mac(chip: []const u8, cores: u32, memory: u64) Machine {
     m.setChip(chip);
     m.bandwidth = machine.bandwidthFor(chip, cores);
     return m;
-}
-
-fn pick(repo: []const u8, format: []const u8) *const Entry {
-    for (&catalog.entries) |*e| if (std.mem.eql(u8, e.repo, repo) and std.mem.eql(u8, e.format, format)) return e;
-    unreachable;
 }
 
 test "models lists serve-able checkpoints and skips families Zig cannot serve" {
@@ -331,80 +326,8 @@ test "models lists serve-able checkpoints and skips families Zig cannot serve" {
     const code = try run(a, io, &out.writer, null, root, .{}, mac("Apple M5 Max", 40, 128 * gib));
     try std.testing.expectEqual(@as(u8, 0), code);
     const listed = out.written();
-    try std.testing.expect(has(listed, "Org/Flash: Qwen3.8 Flash Next (qwen4_exp)"));
+    try std.testing.expect(has(listed, "Org/Flash: Inkling 2 Mini (inkling2_loop)"));
     try std.testing.expect(std.mem.indexOf(u8, listed, "Org/Draft") == null);
-}
-
-test "an M5 Max lists what fits largest first, measured and estimated speeds, and hides the rest without --all" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const io = std.testing.io;
-    const missing = try std.fmt.allocPrint(a, ".tf-models-none-{d}", .{std.Io.Clock.awake.now(io).toNanoseconds()});
-
-    var out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &out.writer, null, missing, .{}, mac("Apple M5 Max", 40, 128 * gib)));
-    const text = out.written();
-    try std.testing.expect(has(text, "Apple M5 Max, 40-core GPU, 128 GiB memory: Metal may hold 107.5 GiB, 614 GB/s."));
-    try std.testing.expect(has(text, "Models that fit this Mac, largest first:"));
-    try std.testing.expect(has(text, "Qwen3.8-27B, MLX 4-bit + DFlash2"));
-    try std.testing.expect(has(text, "64 tok/s, measured on M5 Max"));
-    try std.testing.expect(has(text, "    memory  quality  speed, one stream\n"));
-    try std.testing.expect(has(text, "19.3 GiB      84%  263 tok/s, measured on M5 Max")); // Lightning's receipt: 192 of 228
-    try std.testing.expect(has(text, "GiB        -  speed not measured yet")); // an unrated, unmeasured checkpoint
-    try std.testing.expect(has(text, "Quality is the share of TensorFold Web's 228-item quality suite"));
-    try std.testing.expect(has(text, "tensorfold pull TensorFold/Qwen3.8-27B-MLX-4bit && tensorfold pull z-lab/Qwen3.8-27B-DFlash2"));
-    try std.testing.expect(has(text, "est. from M5 Ultra"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "MLX 6-bit + MTP") == null); // 147 GiB of Flash Next does not fit
-    try std.testing.expect(std.mem.indexOf(u8, text, "NVFP4") == null); // CUDA only
-    try std.testing.expect(has(text, "more need more memory, two machines or the other backend: tensorfold models --all"));
-    try std.testing.expect(std.mem.indexOf(u8, text, "Qwen3.8 Flash Next, MLX 4-bit") == null or
-        std.mem.indexOf(u8, text, "Qwen3.8 Flash Next, MLX 4-bit").? < std.mem.indexOf(u8, text, "Qwen3.8-27B").?); // largest first
-
-    var all: std.Io.Writer.Allocating = .init(a);
-    _ = try run(a, io, &all.writer, null, missing, .{ .all = true }, mac("Apple M5 Max", 40, 128 * gib));
-    try std.testing.expect(has(all.written(), "The rest, with what each needs:"));
-    try std.testing.expect(has(all.written(), "MLX 6-bit + MTP"));
-    try std.testing.expect(has(all.written(), "served by two machines"));
-    try std.testing.expect(has(all.written(), "CUDA only"));
-    try std.testing.expect(has(all.written(), "more than the GPU may hold"));
-}
-
-test "the fit rule: comfortable, tight, a raised Mac limit, too big, untested, and the other backend" {
-    const small = mac("Apple M4 Pro", 0, 24 * gib); // 16 GiB for the GPU
-    try std.testing.expectEqual(Fit.fits, fitOf(pick("mlx-community/Qwen3.5-2B-MLX-4bit", "MLX 4-bit"), &small));
-    try std.testing.expectEqual(Fit.too_big, fitOf(pick("TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit", "MLX 4-bit + MTP"), &small)); // 19.3 GiB leaves macOS under 8
-    try std.testing.expectEqual(Fit.too_big, fitOf(pick("TensorFold/Qwen3.8-Flash-Next-MLX-6bit-MTP", "MLX 6-bit + MTP"), &small));
-    try std.testing.expectEqual(Fit.other_backend, fitOf(pick("Aleph-Alpha/Kolibri-1", "block FP8"), &small));
-    try std.testing.expectEqual(Fit.pair, fitOf(pick("TensorFold/GLM-5.3-Flash-MLX-4bit-MTP", "MLX 4-bit + MTP"), &mac("Apple M5 Ultra", 0, 512 * gib)));
-
-    const m32 = mac("Apple M5 Max", 32, 32 * gib); // 21.3 GiB for the GPU; the 27B's floor is 20.5 GiB
-    try std.testing.expectEqual(Fit.tight, fitOf(pick("TensorFold/Qwen3.8-27B-MLX-4bit", "MLX 4-bit + DFlash2"), &m32));
-    try std.testing.expectEqual(Fit.raise_limit, fitOf(pick("mlx-community/gemma-4-31B-it-4bit", "MLX 4-bit + DFlash"), &m32)); // 22.0 GiB
-    try std.testing.expectEqual(Fit.untested, fitOf(pick("RecursiveSI/flint-int4", "MLX INT4"), &mac("Apple M3 Ultra", 0, 256 * gib)));
-    try std.testing.expectEqual(Fit.fits, fitOf(pick("RecursiveSI/flint-int4", "MLX INT4"), &mac("Apple M5 Max", 40, 128 * gib)));
-
-    var spark: Machine = .{ .memory = 128 * gib };
-    machine.applyNvidia(&spark, "NVIDIA GB10, [N/A]\n");
-    try std.testing.expectEqual(Fit.fits, fitOf(pick("TensorFold/Qwen3.8-Flash-Next-MLX-4bit-MTP", "MLX 4-bit + MTP"), &spark));
-    try std.testing.expectEqual(Fit.other_backend, fitOf(pick("TensorFold/Qwen3.8-Flash-Next-MLX-6bit-MTP", "MLX 6-bit + MTP"), &spark));
-}
-
-test "speeds: measured on this chip, scaled by bandwidth from the same generation, plain before M5, none unmeasured" {
-    const max = mac("Apple M5 Max", 40, 128 * gib);
-    const here = estimate(pick("TensorFold/Qwen3.8-27B-MLX-4bit", "MLX 4-bit + DFlash2"), &max).?;
-    try std.testing.expect(here.measured and here.tok_s == 64);
-
-    const gemma = pick("mlx-community/gemma-4-31B-it-4bit", "MLX 4-bit + DFlash");
-    const scaled = estimate(gemma, &max).?; // 150 on an M5 Ultra at 1,200 GB/s, here 614
-    try std.testing.expect(!scaled.measured and !scaled.plain and std.math.approxEqAbs(f64, scaled.tok_s, 150.0 * 614.0 / 1200.0, 1e-6));
-    const old = estimate(gemma, &mac("Apple M3 Ultra", 0, 256 * gib)).?; // drafts need M5: the plain 51
-    try std.testing.expect(old.plain and std.math.approxEqAbs(f64, old.tok_s, 51.0 * 819.0 / 1200.0, 1e-6));
-
-    const lfm = estimate(pick("LiquidAI/LFM2.5-24B-A2B-MLX-4bit", "MLX 4-bit"), &max).?;
-    try std.testing.expectEqualStrings("M5 Ultra", lfm.from); // same generation beats the nearer M3 Ultra bandwidth
-    try std.testing.expectEqual(@as(?Estimate, null), estimate(pick("mlx-community/Qwen3.5-2B-MLX-4bit", "MLX 4-bit"), &max));
-    try std.testing.expectEqual(@as(?Estimate, null), estimate(pick("TensorFold/Qwen3.8-27B-MLX-4bit", "MLX 4-bit + DFlash2"), &mac("Apple M9", 0, 64 * gib)));
 }
 
 test "models --json keeps schema 1's cached checkpoints and adds the machine and the catalog" {
@@ -423,32 +346,12 @@ test "models --json keeps schema 1's cached checkpoints and adds the machine and
     const models = parsed.value.object.get("models").?.array.items;
     try std.testing.expectEqual(@as(usize, 1), models.len);
     try std.testing.expectEqualStrings("Org/Flash", models[0].object.get("repo").?.string);
-    try std.testing.expectEqualStrings("Qwen3.8 Flash Next", models[0].object.get("family").?.string);
-    try std.testing.expectEqualStrings("qwen4_exp", models[0].object.get("model_type").?.string);
+    try std.testing.expectEqualStrings("Inkling 2 Mini", models[0].object.get("family").?.string);
+    try std.testing.expectEqualStrings("inkling2_loop", models[0].object.get("model_type").?.string);
     try std.testing.expectEqualStrings("metal", parsed.value.object.get("machine").?.object.get("backend").?.string);
     const items = parsed.value.object.get("catalog").?.array.items;
-    try std.testing.expectEqual(catalog.entries.len, items.len);
-    try std.testing.expectEqualStrings("fits", items[0].object.get("fit").?.string);
-    var rated: usize = 0;
-    for (items) |item| switch (item.object.get("quality").?) {
-        .null => {},
-        .object => |q| {
-            rated += 1;
-            try std.testing.expectEqualStrings(catalog.quality_digest, q.get("digest").?.string);
-            if (std.mem.eql(u8, item.object.get("repo").?.string, "TensorFold/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-MLX-4bit"))
-                try std.testing.expectEqual(@as(i64, 192), q.get("passed").?.integer);
-        },
-        else => return error.TestUnexpectedResult,
-    };
-    try std.testing.expect(rated > 0 and rated < items.len);
-
-    var none: std.Io.Writer.Allocating = .init(a);
-    const missing = try std.fs.path.join(a, &.{ root, "missing" });
-    try std.testing.expectEqual(@as(u8, 0), try run(a, io, &none.writer, null, missing, .{ .json = true }, .{}));
-    var empty = try std.json.parseFromSlice(std.json.Value, a, none.written(), .{});
-    defer empty.deinit();
-    try std.testing.expectEqual(@as(usize, 0), empty.value.object.get("models").?.array.items.len);
-    try std.testing.expectEqualStrings("unknown", empty.value.object.get("catalog").?.array.items[0].object.get("fit").?.string);
+    try std.testing.expectEqual(@as(usize, 1), items.len);
+    try std.testing.expectEqualStrings("Maxrio/Inkling-2-Mini-exl3", items[0].object.get("repo").?.string);
 }
 
 test "onDisk sizes the checkpoints models lists, and an absent cache has none" {
@@ -461,7 +364,7 @@ test "onDisk sizes the checkpoints models lists, and an absent cache has none" {
     const found = try onDisk(a, io, null, root);
     try std.testing.expectEqual(@as(usize, 1), found.len);
     try std.testing.expectEqualStrings("Org/Flash", found[0].repo);
-    try std.testing.expectEqualStrings("qwen4_exp", found[0].model_type);
+    try std.testing.expectEqualStrings("inkling2_loop", found[0].model_type);
     try std.testing.expect(found[0].bytes > 0); // its config.json
     try std.testing.expectEqual(@as(usize, 0), (try onDisk(a, io, null, try std.fs.path.join(a, &.{ root, "missing" }))).len);
 }

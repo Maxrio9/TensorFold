@@ -189,7 +189,7 @@ test "runtime library: installation copy names the platform loader environment" 
 }
 
 test "runtime library: native entry points defer the catalog warning to their refusal" {
-    for ([_][]const u8{ @embedFile("src/native/cuda.zig"), @embedFile("src/native/hip.zig"), @embedFile("src/native/metal.zig") }) |source| {
+    for ([_][]const u8{ @embedFile("src/native/cuda.zig"), @embedFile("src/native/metal.zig") }) |source| {
         const at = std.mem.indexOf(u8, source, "pub fn open(").?;
         const brace = std.mem.indexOfScalarPos(u8, source, at, '{').?;
         const body = std.mem.trimStart(u8, source[brace + 1 ..], " \t\r\n");

@@ -482,7 +482,6 @@ pub fn warnCapacity(facts: ?api.PromptCacheCapacity, disabled: bool, taken: u64,
 test {
     _ = @import("cuda_cache_capacity_test.zig");
     _ = @import("cuda_streams.zig");
-    _ = @import("cuda_keep_others_test.zig");
 }
 
 test "KV admission: a refusal prices the running states beside the fixed part and KV page" {
@@ -578,26 +577,4 @@ test "kv pages: a family that keeps no prompts plans no cache, so its streams ta
         const loaded = .{ .layout = @as(?kv_pool.Layout, tight), .engine_paged = paged, .free_streams = @as(u32, 1) };
         try std.testing.expect(fits(Promptless, loaded, o, 3 << 29, 8192, 0) and !fits(struct {}, loaded, o, 3 << 29, 8192, 0));
     }
-}
-test "kv pages: LFM2-MoE keeps prompts without snapshot slots: its default cache plans as before, the store holds what the plan set aside, reserved at load" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var problem: []const u8 = "";
-    const lfm = @import("lfm2_moe_cuda").native;
-    try std.testing.expect(!keepsNoPrompts(lfm) and @hasDecl(lfm, "snap_save") and !@hasDecl(lfm, "snap_slots") and keepsNoPrompts(Promptless));
-    const l: kv_pool.Layout = .{ .fixed_bytes = 180 << 20, .token_bytes = 13_056, .page_tokens = 512, .snap_bytes = 0 };
-    const o: api.Open = .{ .dir = "", .model_type = "lfm2_moe", .lanes = 8 };
-    // as any family that keeps prompts: main's default cache, scaled by the room the streams leave
-    const p = (try plan(lfm, arena.allocator(), l, 3 << 29, o, 8192, &problem, false, false, 0, null)).?;
-    try std.testing.expectEqual(try kv_pool.plan(l, budgetOf(struct {}, l, 3 << 29, o, 8192, false, false, 0, null)), p);
-    // on pages the store holds the plan's budget as pool pages; on fixed pages (TENSORFOLD_LFM2_KV_PAGES=0) the room's
-    const q = (try plan(lfm, arena.allocator(), l, 40 << 30, o, 8192, &problem, false, false, 0, null)).?;
-    try std.testing.expect(q.copied + q.kept > 0);
-    try std.testing.expectEqual(q.copied + q.kept, kept(lfm, .{}, q, o, 40 << 30, 0, 0, false).copied);
-    const k = kept(lfm, .{}, null, o, 40 << 30, 0, 0, false);
-    try std.testing.expectEqual(budget.cacheBytes(null, 40 << 30, 0), k.copied);
-    // the startup line says the cache is reserved at load; a family without `snap_reserved` doesn't
-    const want = try std.fmt.allocPrint(arena.allocator(), ", a {d:.1} GiB prompt cache, reserved at load", .{toGib(k.copied)});
-    try std.testing.expectEqualStrings(want, (try text(lfm, arena.allocator(), 1 << 30, null, null, false, false, 32768, k, false))[1]);
-    try std.testing.expectEqualStrings(want[0 .. want.len - ", reserved at load".len], (try text(struct {}, arena.allocator(), 1 << 30, null, null, false, false, 32768, k, false))[1]);
 }

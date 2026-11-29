@@ -248,7 +248,7 @@ pub const Model = struct {
         m.loop = try loop.Pipelines.load(m.device);
         errdefer m.loop.deinit();
         {
-            const lib = try mtl.Library.fromSource(m.device, sources.spark25_glue, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
+            const lib = try mtl.Library.fromSource(m.device, sources.inkling2_dense, .{ .language = mtl.CompileOptions.mlx().language, .math_functions = .precise });
             defer lib.deinit();
             var made: usize = 0;
             errdefer for (m.dense[0..made]) |p| p.deinit();

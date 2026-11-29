@@ -380,6 +380,5 @@ test {
     _ = @import("idle_unload_cases.zig");
     _ = @import("idle_unload_carry_test.zig");
     _ = @import("idle_unload_deadline_test.zig");
-    _ = @import("idle_unload_policy.zig");
     _ = @import("idle_unload_review_test.zig");
 }

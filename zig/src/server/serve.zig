@@ -195,11 +195,8 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
     defer if (journal) |j| j.close(); // after the server's own deinit, which runs first
     const config: server_mod.Config = .{
         .browser = .{ .allowed_hosts = args.allowed_host, .allowed_origins = args.allowed_origin, .cors_origins = args.cors_origin },
-        .allowed_controls = args.allowed_controls,
-        .redraw = args.redraw,
         .served_name = s.served,
         .model_dir = s.model_dir,
-        .voice = .{ .dir = args.voices, .default = args.default_voice, .inline_voices = args.voice.inline_voices, .manage = args.voice.manage },
         .model_ids = ids.items,
         .background_ids = backgrounds,
         .default_max_tokens = args.max_tokens,
@@ -221,9 +218,6 @@ pub fn run(gpa: Allocator, io: std.Io, args: cli.Args, s: Setup) u8 {
         .vision_urls = args.vision_urls,
         .vision_pdf = args.vision_pdf,
         .seed_salt = salt,
-        .silence_mid = args.silence.mid_seconds != null,
-        .silence_guard = args.silence.enabled(),
-        .cfg = args.cfg.options(),
         .prompt_seed = args.prompt_seed,
         .cache_salt_per_key = args.cache_salt_per_key,
         .sse_keepalive_s = keepalive_s,

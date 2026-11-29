@@ -10,13 +10,9 @@ pub const CompactAt = union(enum) { auto, fraction: f64 };
 
 pub const Config = struct {
     browser: request_guard.Policy = .{},
-    allowed_controls: ?@import("drama_allow.zig").Policy = null,
-    redraw: @import("speech_redraw.zig").Policy = .{},
     sse_keepalive_s: f64 = 15,
     served_name: []const u8,
     model_dir: []const u8 = "",
-    /// --voices, --default-voice, --request-voices and --manage-voices; the last two off keep the startup catalog.
-    voice: @import("voice_cli.zig").Config = .{},
     /// The served name first, then aliases, without repeats.
     model_ids: []const []const u8,
     /// Ids a request may name for background priority by default (--name-priority); each is in model_ids.
@@ -45,11 +41,6 @@ pub const Config = struct {
     /// --vision-pdf: file/input_file and data:application/pdf parts are rendered via PDFium (pdf.zig).
     vision_pdf: bool = false,
     seed_salt: i64 = 0,
-    silence_mid: bool = false,
-    silence_guard: bool = false,
-    cfg: ?@import("drama_cfg.zig").Options = null,
-    /// The flock a voice holds while it synthesizes, so batch work on this GPU gives way (gpu_turn.zig).
-    speech_lock: []const u8 = @import("gpu_turn.zig").path,
     prompt_seed: bool = false, // --prompt-seed: historical prompt-keyed sampling when a request omits its seed
     cache_salt_per_key: bool = false, // --cache-salt-per-key: the matched API key salts each request's prompt cache
     /// TENSORFOLD_REQUEST_LOG: where chat and completion bodies are appended; null: nowhere.

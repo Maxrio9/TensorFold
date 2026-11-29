@@ -1,7 +1,7 @@
 //! Count-checked M3 source mutations: every shader entry has a genuine arithmetic control.
 const std = @import("std");
 const src = @import("inkling2_metal");
-const g = @import("contract").gates;
+const g = @import("core").contract.gates;
 
 pub const Mutation = enum {
     none,

@@ -160,101 +160,6 @@ fn receiptHas(r: *Run, out: []const u8, field: []const u8) !bool {
     return std.mem.indexOf(u8, text, field) != null;
 }
 
-test "--drafter auto passes the family's drafter only when it is cached and says which; only --serial adds --no-drafts" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var r = try Run.init(a, &tmp);
-    const m = try cli.managedWorld(a, false);
-    defer m.stop();
-    r.self_exe = try cli.standIn(&r, m.port);
-    const hub = try r.path("hub");
-    try r.env.put("HF_HUB_CACHE", hub);
-    const big = try r.path("big-checkpoint");
-    try std.Io.Dir.cwd().createDirPath(io, big);
-    const config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}";
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ big, "config.json" }), .data = config });
-    const drafter = "z-lab/Qwen3.8-27B-DFlash2";
-    const uncached = "This run passes no drafter: " ++ drafter ++ " is not in the Hugging Face cache; " ++
-        "the native engine does not download: run tensorfold pull " ++ drafter ++ " first.\n";
-    const named = "This run passes the cached drafter " ++ drafter ++ "; --drafter none runs without it.\n";
-    const out = try r.path("run.json");
-    const repo_null = "\"drafter_repo_id\":null";
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--output", out })));
-    try std.testing.expect(std.mem.count(u8, r.out.written(), uncached) == 1 and !r.has(named));
-    try std.testing.expect(try noDrafter(&r) and !try passed(&r, "--no-drafts"));
-    try std.testing.expect(try receiptHas(&r, out, repo_null) and try receiptHas(&r, out, "\"serial\":false"));
-    try cache(a, hub, drafter);
-    const snapshot = try std.fs.path.join(a, &.{ hub, "models--z-lab--Qwen3.8-27B-DFlash2", "snapshots", sha });
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--output", out })));
-    const text = r.out.written();
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, named));
-    try std.testing.expect(std.mem.indexOf(u8, text, named).? < std.mem.indexOf(u8, text, "code T=0 warm-up").?);
-    try std.testing.expectEqualStrings(snapshot, (try passedValue(&r, "--drafter")).?);
-    try std.testing.expect(!try passed(&r, "--no-drafts") and !r.has("passes no drafter"));
-    try std.testing.expect(try receiptHas(&r, out, "\"drafter_repo_id\":\"" ++ drafter ++ "\""));
-    try std.testing.expect(try receiptHas(&r, out, "\"serial\":false"));
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--serial", "--output", out })));
-    try std.testing.expect(try passed(&r, "--no-drafts") and try noDrafter(&r) and !r.has("drafter"));
-    try std.testing.expect(try receiptHas(&r, out, repo_null) and try receiptHas(&r, out, "\"serial\":true"));
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--drafter", "none" })));
-    try std.testing.expect(try noDrafter(&r) and !try passed(&r, "--no-drafts") and !r.has("drafter"));
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--drafter", drafter })));
-    try std.testing.expectEqualStrings(snapshot, (try passedValue(&r, "--drafter")).?);
-    try std.testing.expect(!try passed(&r, "--no-drafts") and !r.has("drafter"));
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{try r.path("private-checkpoint")})));
-    try std.testing.expect(try noDrafter(&r) and !try passed(&r, "--no-drafts") and !r.has("drafter"));
-    try std.testing.expectEqual(@as(u8, 0), try r.command(try argv(&r, &.{ big, "--serial", "--drafter", drafter })));
-    const unused = "--serial passes no drafter, so --drafter " ++ drafter ++ " is not used.";
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, r.out.written(), unused));
-    try std.testing.expect(!r.has(named) and try noDrafter(&r) and try passed(&r, "--no-drafts"));
-}
-
-test "a rocm run passes a named --drafter for qwen3_5 and refuses one for another family; auto names none on rocm" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const io = std.testing.io;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var r = try Run.init(a, &tmp);
-    r.families = &.{ .{ .model_type = "qwen3_5", .formats = &.{} }, .{ .model_type = "qwen3_5_moe", .formats = &.{} } };
-    const m = try cli.managedWorld(a, false);
-    defer m.stop();
-    r.self_exe = try cli.standIn(&r, m.port);
-    const hub = try r.path("hub");
-    try r.env.put("HF_HUB_CACHE", hub);
-    const drafter = "z-lab/Qwen3.8-27B-DFlash2";
-    try cache(a, hub, drafter);
-    const big = try r.path("big-checkpoint");
-    try std.Io.Dir.cwd().createDirPath(io, big);
-    const config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}";
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ big, "config.json" }), .data = config });
-    // a named drafter passes; this host build's serve then refuses --backend rocm itself (a HIP build serves it)
-    const flags = "the managed server refuses its flags: --backend rocm";
-    for ([_][]const u8{ drafter, try r.path("hub") }) |named| {
-        try std.testing.expectEqual(@as(u8, 1), try r.command(try argv(&r, &.{ big, "--backend", "rocm", "--drafter", named })));
-        try std.testing.expect(r.has(flags) and !r.has(benchmark.rocm_drafter) and m.count() == 0);
-    }
-    // the sparse family has no DFlash2 drafter on HIP: refused before the run starts
-    const moe = try r.path("moe-checkpoint");
-    try std.Io.Dir.cwd().createDirPath(io, moe);
-    const moe_config = "{\"model_type\": \"qwen3_5_moe\", \"hidden_size\": 2048, \"num_hidden_layers\": 40}";
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ moe, "config.json" }), .data = moe_config });
-    for ([_][]const u8{ drafter, try r.path("hub") }) |named| {
-        try std.testing.expectEqual(@as(u8, 1), try r.command(try argv(&r, &.{ moe, "--backend", "rocm", "--drafter", named })));
-        try std.testing.expect(r.has(benchmark.rocm_drafter) and !r.has("This generates model replies") and m.count() == 0);
-        try missing(try r.path("pid"));
-        try missing(try r.path(".tensorfold"));
-    }
-    const parsed = (try json.parse(a, config)).ok;
-    try std.testing.expectEqualStrings(drafter, benchmark.autoDrafter(parsed, "cuda", false).?);
-    try std.testing.expect(benchmark.autoDrafter(parsed, "rocm", false) == null and benchmark.autoDrafter(parsed, "cuda", true) == null);
-}
-
 test "a greedy-only engine's refusal is printed once with its reason and what to run instead, never saved" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();
@@ -421,25 +326,26 @@ test "the draft counts beside the receipt show whether a passed drafter drafted,
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     var r = try Run.init(a, &tmp);
+    r.families = &.{.{ .model_type = "inkling2_loop", .formats = &.{"exl3"} }};
     const hub = try r.path("hub");
     try r.env.put("HF_HUB_CACHE", hub);
-    const drafter = "z-lab/Qwen3.8-27B-DFlash2";
+    const drafter = "Owner/Inkling-2-Mini-DFlash2";
     try cache(a, hub, drafter);
     const big = try r.path("big-checkpoint");
     try std.Io.Dir.cwd().createDirPath(io, big);
-    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ big, "config.json" }), .data = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}" });
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = try std.fs.path.join(a, &.{ big, "config.json" }), .data = "{\"model_type\": \"inkling2_loop\"}" });
     const out = try r.path("run.json");
     const counts = try r.path("run.drafts.json");
     const Case = struct { speculative: []const u8, drafter: []const u8, line: []const u8, fields: []const []const u8, unproven: bool };
     const cases = [_]Case{
-        .{ .speculative = "\"rounds\": 3, \"drafted\": 4, \"accepted\": 3, \"acceptance_rate\": 0.75", .drafter = "auto", .line = "Draft counts: 6 of 8 drafted tokens accepted over 6 rounds (2 of 2 attempts reported them); saved: ", .fields = &.{ "\"drafter_passed\":true", "\"drafter_repo_id\":\"" ++ drafter ++ "\"", "\"accepted\":3,\"completion_tokens\":4,\"drafted\":4", "\"totals\":{\"accepted\":6,\"attempts\":2,\"drafted\":8,\"reported\":2,\"rounds\":6}" }, .unproven = false },
-        .{ .speculative = "\"rounds\": 4, \"drafted\": 0, \"accepted\": 0", .drafter = "auto", .line = "Draft counts: 0 of 0 drafted tokens accepted over 8 rounds (2 of 2 attempts reported them); saved: ", .fields = &.{"\"drafter_passed\":true"}, .unproven = true },
+        .{ .speculative = "\"rounds\": 3, \"drafted\": 4, \"accepted\": 3, \"acceptance_rate\": 0.75", .drafter = drafter, .line = "Draft counts: 6 of 8 drafted tokens accepted over 6 rounds (2 of 2 attempts reported them); saved: ", .fields = &.{ "\"drafter_passed\":true", "\"drafter_repo_id\":\"" ++ drafter ++ "\"", "\"accepted\":3,\"completion_tokens\":4,\"drafted\":4", "\"totals\":{\"accepted\":6,\"attempts\":2,\"drafted\":8,\"reported\":2,\"rounds\":6}" }, .unproven = false },
+        .{ .speculative = "\"rounds\": 4, \"drafted\": 0, \"accepted\": 0", .drafter = drafter, .line = "Draft counts: 0 of 0 drafted tokens accepted over 8 rounds (2 of 2 attempts reported them); saved: ", .fields = &.{"\"drafter_passed\":true"}, .unproven = true },
         .{ .speculative = "\"rounds\": 4, \"drafted\": 0, \"accepted\": 0", .drafter = "none", .line = "Draft counts: 0 of 0 drafted tokens accepted over 8 rounds", .fields = &.{ "\"drafter_passed\":false", "\"drafter_repo_id\":null" }, .unproven = false },
-        .{ .speculative = "", .drafter = "auto", .line = "Draft counts: the server reported none; saved: ", .fields = &.{ "\"reported\":0", "\"rounds\":null" }, .unproven = false },
+        .{ .speculative = "", .drafter = drafter, .line = "Draft counts: the server reported none; saved: ", .fields = &.{ "\"reported\":0", "\"rounds\":null" }, .unproven = false },
         // accepted past drafted is no count at all
-        .{ .speculative = "\"rounds\": 1, \"drafted\": 1, \"accepted\": 2", .drafter = "auto", .line = "Draft counts: the server reported none; saved: ", .fields = &.{"\"reported\":0"}, .unproven = false },
+        .{ .speculative = "\"rounds\": 1, \"drafted\": 1, \"accepted\": 2", .drafter = drafter, .line = "Draft counts: the server reported none; saved: ", .fields = &.{"\"reported\":0"}, .unproven = false },
         // two attempts' valid counts near 2^64 sum past it: no totals, each attempt's counts kept, and the run goes on
-        .{ .speculative = "\"rounds\": 9223372036854775808, \"drafted\": 18446744073709551615, \"accepted\": 18446744073709551000", .drafter = "auto", .line = "Draft counts: no totals, as a sum passes 64 bits (2 of 2 attempts reported counts); saved: ", .fields = &.{ "\"totals\":{\"accepted\":null,\"attempts\":2,\"drafted\":null,\"reported\":2,\"rounds\":null}", "\"accepted\":18446744073709551000,\"completion_tokens\":4,\"drafted\":18446744073709551615" }, .unproven = false },
+        .{ .speculative = "\"rounds\": 9223372036854775808, \"drafted\": 18446744073709551615, \"accepted\": 18446744073709551000", .drafter = drafter, .line = "Draft counts: no totals, as a sum passes 64 bits (2 of 2 attempts reported counts); saved: ", .fields = &.{ "\"totals\":{\"accepted\":null,\"attempts\":2,\"drafted\":null,\"reported\":2,\"rounds\":null}", "\"accepted\":18446744073709551000,\"completion_tokens\":4,\"drafted\":18446744073709551615" }, .unproven = false },
     };
     for (cases) |c| {
         const m = try cli.draftedWorld(a, c.speculative);

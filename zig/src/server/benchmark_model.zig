@@ -99,7 +99,6 @@ fn hexDigest(a: Allocator, bytes: []const u8) ![]const u8 {
 
 // the drafter table serve pairs from as well (drafter.zig)
 pub const modelType = @import("drafter.zig").modelType;
-pub const knownDrafter = @import("drafter.zig").knownDrafter;
 
 const methods = [_][]const u8{ "mlx", "exl3", "modelopt", "compressed-tensors", "awq", "gptq", "bitsandbytes" };
 const details = [_][]const u8{ "nvfp4", "mxfp4", "mxfp8", "fp8", "fp4", "mixed_precision", "affine", "float-quantized", "pack-quantized", "int-quantized", "w4a16_nvfp4" };

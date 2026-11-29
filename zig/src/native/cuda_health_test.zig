@@ -104,7 +104,7 @@ fn eager(comptime Host: type, comptime serve: anytype) !void {
 /// Real native readiness composes the context fault with family readiness and the LaneHost admission check.
 pub fn context(comptime H: type, comptime serve: anytype) !void {
     const cuda = @import("cuda");
-    const Gpu = @import("cuda_load_gpu.zig").Gpu;
+    const Gpu = @import("cuda.zig").Gpu;
     const Fake = struct {
         fn device(out: *cuda.abi.Device, _: c_int) callconv(.c) cuda.abi.Result {
             out.* = 0;

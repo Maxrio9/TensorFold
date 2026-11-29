@@ -4,7 +4,6 @@ const models = @import("models.zig");
 const info = @import("info.zig");
 const pull = @import("pull.zig");
 const plan = @import("plan.zig");
-const pull_exlr8 = @import("pull_exlr8.zig");
 const rm = @import("rm.zig");
 const journal_log = @import("journal_log.zig");
 const lora_merge = @import("core").lora_merge;
@@ -16,7 +15,6 @@ const usage =
     \\       tensorfold info MODEL [--context N] [--parallel N|auto]
     \\       tensorfold rm REPO[@REVISION] [--yes] [--dry-run]
     \\       tensorfold pull REPO[@REVISION]
-    \\       tensorfold pull REPO[@REVISION] --exlr8 PROFILE --node R/N --dir DIR
     \\                (a gated or private REPO: set HF_TOKEN, or log in with `hf auth login`)
     \\       tensorfold plan MODEL [--memory-gb GIB] [--ram GB]...
     \\       tensorfold plan MODEL --device-mib N --parallel 1..16 [--unified] [--free-mib F] [--drafter DIR]
@@ -68,11 +66,10 @@ pub fn main(init: std.process.Init, argv: []const [:0]const u8) !u8 {
             try err.interface.writeAll(usage);
             return 2;
         }
-        const node = pull_exlr8.parseFlags(args[2..]) catch {
+        if (args.len != 2) {
             try err.interface.writeAll(usage);
             return 2;
-        };
-        if (node) |o| return pull_exlr8.run(a, init.io, &out.interface, &err.interface, env, args[1], o);
+        }
         return pull.run(a, init.io, &out.interface, &err.interface, env, null, args[1]);
     }
     if (std.mem.eql(u8, args[0], "rm")) {

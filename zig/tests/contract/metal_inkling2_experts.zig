@@ -1,13 +1,13 @@
 //! Inkling 2 Mini M3 contracts: independent FP64 decode/dot/activation and ascending-expert combine.
 const std = @import("std");
 const mtl = @import("metal");
-const contract = @import("contract");
+const contract = @import("core").contract;
 const c = contract.spec;
 const g = contract.gates;
 const rows = contract.rows;
 const bf = contract.bf16_round.bf16;
 const rig_ = @import("rig.zig");
-const host = @import("tensorfold").inkling2_metal_host.experts;
+const host = @import("inkling2_native").metal_launchers.experts;
 const controls = @import("metal_inkling2_experts_controls.zig");
 const src = @import("inkling2_metal");
 

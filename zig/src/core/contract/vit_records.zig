@@ -1,4 +1,4 @@
-//! RADIO's fused epilogue launch, measured with the release fatbins' nvcc.
+//! The shared ViT bias/activation epilogue launch, measured with the release fatbins' nvcc.
 const std = @import("std");
 const registry = @import("registry.zig");
 
@@ -7,7 +7,7 @@ pub const record: registry.CudaRecord = .{
     .usage = .{ .{ .regs = 15, .static = 0, .bound = 256 }, .{ .regs = 16, .static = 0, .bound = 256 }, .{ .regs = 16, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 }, .{ .regs = 14, .static = 0, .bound = 256 } },
 };
 
-test "RADIO fused epilogue is in the live registry and fits every SM" {
+test "ViT fused epilogue is in the live registry and fits every SM" {
     var found: usize = 0;
     for (registry.all_cuda) |active| if (std.mem.eql(u8, active.launch.symbol, record.launch.symbol)) {
         try std.testing.expectEqualDeep(record, active);

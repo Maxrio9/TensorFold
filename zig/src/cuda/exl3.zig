@@ -578,8 +578,6 @@ test "candidate selection refuses layouts it cannot represent" {
     try std.testing.expectError(error.CandidateFormat, Dense.candidateWeight(w));
 }
 
-pub const block = @import("exl3_block.zig");
-
 test {
     _ = @import("exl3_dense_test.zig");
 }

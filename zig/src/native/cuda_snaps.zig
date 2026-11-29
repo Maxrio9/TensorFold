@@ -188,57 +188,6 @@ test "only a family whose passes cut at request starts asks the server for them"
     try std.testing.expectEqual(@as(u32, 4096), requestStepFor(Qwen, "1"));
 }
 
-test "request starts: one family's switch turns only that family on; Qwen starts are default-on, opt-in families stay off when unset" {
-    const sys = @import("sys");
-    const profile = @import("profile");
-    const Other = struct {
-        pub const snap_grid: u32 = 2048;
-        pub const request_starts = true;
-        pub const request_starts_switch = "TF_SNAPS_TEST_REQUEST_STARTS";
-    };
-    const Unnamed = struct {
-        pub const snap_grid: u32 = 2048;
-        pub const request_starts = true;
-    };
-    const names = [_][:0]const u8{ "TF_QWEN_REQUEST_STARTS", "TF_GLM_REQUEST_STARTS", Other.request_starts_switch };
-    var saved: [names.len]?[:0]u8 = @splat(null);
-    for (names, &saved) |n, *s| if (sys.getenv(n)) |v| {
-        s.* = try std.testing.allocator.dupeSentinel(u8, v, 0);
-    };
-    defer for (names, saved) |n, s| if (s) |old| {
-        _ = sys.env.setenv(n, old, 1);
-        std.testing.allocator.free(old);
-    } else {
-        _ = sys.env.unsetenv(n);
-    };
-    const registry = @import("cuda.zig").registry;
-    var named = [_]usize{ 0, 0 }; // registry entry points naming Qwen's switch, GLM's
-    inline for (registry) |F| if (@hasDecl(F, "request_starts_switch")) {
-        const glm = std.mem.eql(u8, F.request_starts_switch, names[1]);
-        try std.testing.expect(std.mem.startsWith(u8, F.model_type, if (glm) "glm5_next" else "qwen3_5"));
-        try std.testing.expect(glm or std.mem.eql(u8, F.request_starts_switch, names[0]));
-        const id = profile.registered(F.request_starts_switch) orelse return error.UnreviewedSwitch;
-        try std.testing.expect(profile.entry(id).applies(F.model_type, "cuda"));
-        named[@intFromBool(glm)] += 1;
-    };
-    try std.testing.expectEqual([_]usize{ 2, 1 }, named); // Qwen's dense and MoE entry points, GLM's one
-    for (0..names.len + 1) |on| { // on == names.len: every switch unset
-        for (names, 0..) |n, i| try std.testing.expectEqual(@as(c_int, 0), if (i == on) sys.env.setenv(n, "1", 1) else sys.env.unsetenv(n));
-        inline for (registry ++ .{ Other, Unnamed }) |F| {
-            const switched = @hasDecl(F, "request_starts_switch");
-            const opted = switched and on < names.len and std.mem.eql(u8, F.request_starts_switch, names[on]);
-            const default_on = switched and @hasDecl(F, "request_starts_default_on") and F.request_starts_default_on;
-            const invariant = @hasDecl(F, "snap_cut_invariant") and F.snap_cut_invariant;
-            const on_now = opted or default_on or invariant; // unset arms leave default-on and invariant families on
-            const grid: u32 = if (@hasDecl(F, "snap_grid")) F.snap_grid else if (@hasDecl(F, "prompt_rows")) F.prompt_rows else 0;
-            try std.testing.expect(!switched or grid > 0);
-            try std.testing.expectEqual(if (on_now) grid else 0, requestStep(F));
-            const glm = on_now and switched and std.mem.eql(u8, F.request_starts_switch, names[1]); // GLM keeps 256 apart, as measured; Qwen and the test family keep every start
-            try std.testing.expectEqual(@as(u32, if (on_now and !glm) 1 else 256), requestMinimum(F));
-        }
-    }
-}
-
 test "request starts: snap_cut_invariant: a chunk-invariant family keeps every message start by default" {
     const Nemotron = struct { // unplanned: uses its pass size as the step
         pub const snap_cut_invariant = true;
@@ -312,5 +261,4 @@ test "request starts: opt in is explicit, eligible and independent of cache rule
     const before = cacheRules(Qwen);
     _ = requestStepFor(Qwen, "1");
     try std.testing.expectEqualDeep(before, cacheRules(Qwen));
-    try std.testing.expectEqual(@import("profile").Class.arithmetic, @import("profile").entry(.TF_QWEN_REQUEST_STARTS).class);
 }

@@ -1,7 +1,7 @@
 //! Inkling 2 Mini Metal suites and the lifetimes of their contract probes.
 const std = @import("std");
 const mtl = @import("metal");
-const g = @import("contract").gates;
+const g = @import("core").contract.gates;
 
 pub const Suites = struct {
     attention: @import("metal_inkling2_attention.zig").Suite,
@@ -39,3 +39,23 @@ pub const Suites = struct {
         s.dspark.deinit();
     }
 };
+
+pub fn main(init: std.process.Init) !u8 {
+    const a = init.gpa;
+    const device = try mtl.Device.init();
+    defer device.deinit();
+    const queue = try device.queue();
+    defer queue.deinit();
+
+    var kernels: std.ArrayList(g.Kernel) = .empty;
+    defer kernels.deinit(a);
+    var suites = try Suites.create(a, device, queue, &kernels, null);
+    defer suites.deinit();
+
+    var tally: g.Tally = .{};
+    try g.runAll(a, kernels.items, 0x6b63, &tally);
+    std.debug.print("SUMMARY Inkling 2 Mini Metal: {d}/{d} kernels passed, {d}/{d} controls caught, {d} problems\n", .{
+        tally.passed, tally.kernels, tally.caught, tally.controls, tally.problems(),
+    });
+    return if (tally.kernels > 0 and tally.problems() == 0) 0 else 1;
+}

@@ -1,6 +1,6 @@
 //! Count-checked, discriminating source edits for every Inkling 2 attention shader entry point.
 const std = @import("std");
-const contract = @import("contract");
+const contract = @import("core").contract;
 
 pub const Which = enum { prep_sliding, prep_global, rel_table, decode_sliding, decode_global, prompt_m5, prompt_pre_m5 };
 pub fn function(w: Which) []const u8 {

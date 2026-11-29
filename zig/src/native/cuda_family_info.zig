@@ -34,6 +34,4 @@ test "the Info openWith serves carries each family's reasoning declaration over 
     const kept = familyInfo(Plain, .{ .lanes = 6, .context_window = 8192, .startup = "plan" });
     try std.testing.expect(kept.lanes == 6 and kept.context_window == 8192 and std.mem.eql(u8, kept.startup, "plan"));
     inline for (registry) |F| try std.testing.expectEqual(reasoning(F), familyInfo(F, .{ .reasoning = !reasoning(F) }).reasoning);
-    const bare = familyInfo(@import("ricursive_cuda").native, .{}); // Ripple's think rules: <think> optional, no budget
-    try std.testing.expect(bare.reasoning_optional and !bare.thinking_budget);
 }

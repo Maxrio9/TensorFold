@@ -96,7 +96,7 @@ fn send(io: Io, conn: net.Stream, bytes: []const u8) void {
 }
 
 const sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb1";
-const config = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
+const config = "{\"model_type\": \"inkling2_loop\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
 var weights_storage: [4000]u8 = @splat(0x3C);
 const weights: []const u8 = &weights_storage;
 

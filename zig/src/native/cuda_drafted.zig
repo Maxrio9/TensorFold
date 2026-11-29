@@ -106,29 +106,6 @@ pub fn wrap(comptime F: type, a: Allocator, gpa: Allocator, io: std.Io, loaded: 
     return s;
 }
 
-test "--drafter: a family that loads its own drafter (GLM's DFlash2) serves as it loaded, and one with neither refuses" {
-    const F = @import("glm_cuda").native;
-    try std.testing.expect(@hasField(F.Options, "drafter") and !@hasDecl(F, "openDrafter"));
-    const Loaded = struct { backend: lanes.backend.Backend, facts: lanes.Model, stream_bytes: usize, draft_kind: ?[]const u8 = null };
-    var loaded: Loaded = undefined;
-    loaded.stream_bytes = 7;
-    loaded.draft_kind = "DFlash2";
-    const o: api.Open = .{ .dir = "glm", .model_type = F.model_type, .drafter = "cache/dflash2", .drafter_name = "example/DFlash2" };
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var problem: []const u8 = "";
-    const served = (try wrap(F, arena.allocator(), std.testing.allocator, std.testing.io, loaded, o, &problem)) orelse return error.TestUnexpectedResult;
-    try std.testing.expect(served.held == null and served.stream_bytes == 7);
-    try std.testing.expectEqualStrings("DFlash2", served.source.?.kind);
-    try std.testing.expectEqualStrings("example/DFlash2", served.source.?.name);
-    const Plain = struct {
-        pub const model_type = "plain";
-        pub const Options = struct { context: usize };
-    };
-    try std.testing.expect((try wrap(Plain, arena.allocator(), std.testing.allocator, std.testing.io, loaded, o, &problem)) == null);
-    try std.testing.expectEqualStrings("--drafter: plain checkpoints load no draft model on CUDA", problem);
-}
-
 test "--mtp-drafts 0 reaches drafter selection so an MTP refusal does not suppress other drafter kinds" {
     var called = false;
     const Opened = struct {

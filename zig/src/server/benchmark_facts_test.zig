@@ -141,24 +141,6 @@ test "a manifest's GPU cores reach the attached receipt; cores past the board's 
     try std.testing.expect((try manifest.parse(a, too_many, "rocm")) == null);
 }
 
-test "a known drafter is named only for a target of its family and shape" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const cases = [_]struct { config: []const u8, drafter: ?[]const u8 }{
-        .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}", .drafter = "z-lab/Qwen3.8-27B-DFlash2" },
-        .{ .config = "{\"text_config\": {\"model_type\": \"qwen3_5\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}}", .drafter = "z-lab/Qwen3.8-27B-DFlash2" },
-        .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 2048, \"num_hidden_layers\": 40}", .drafter = null },
-        .{ .config = "{\"model_type\": \"qwen3_5\", \"hidden_size\": 5120}", .drafter = null },
-        .{ .config = "{\"model_type\": \"nemotron_h\", \"hidden_size\": 5120, \"num_hidden_layers\": 64}", .drafter = null },
-        .{ .config = "[]", .drafter = null },
-    };
-    for (cases) |c| {
-        const got = model.knownDrafter((try json.parse(a, c.config)).ok);
-        if (c.drafter) |d| try std.testing.expectEqualStrings(d, got.?) else try std.testing.expect(got == null);
-    }
-}
-
 test "the tokenizer hash covers the chat template and not the weights; malformed config is refused" {
     var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
     defer arena.deinit();

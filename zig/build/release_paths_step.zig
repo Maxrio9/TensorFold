@@ -10,7 +10,7 @@ pub fn binary(b: *std.Build, tool: *std.Build.Step.Compile, bin: std.Build.LazyP
     return privacy.directory(b, tool, stage.getDirectory()).cast(std.Build.Step.Run).?;
 }
 
-pub fn steps(b: *std.Build, tool: *std.Build.Step.Compile, ids: *std.Build.Module, options: *std.Build.Step.Options, sdk_override: ?[]const u8) void {
+pub fn steps(b: *std.Build, tool: *std.Build.Step.Compile, options: *std.Build.Step.Options, sdk_override: ?[]const u8) void {
     const step = b.step("check-release-paths", "Build this host's release server as dist does and run the release path check on it");
     const host = b.graph.host.result;
     for (dist.platforms) |p| {
@@ -19,7 +19,7 @@ pub fn steps(b: *std.Build, tool: *std.Build.Step.Compile, ids: *std.Build.Modul
             step.dependOn(&b.addFail("check-release-paths needs the macOS SDK: install Xcode or pass -Ddist-macos-sdk=DIR").step);
             return;
         };
-        step.dependOn(&binary(b, tool, dist.server(b, b.resolveTargetQuery(p.query), ids, options, sdk, null).getEmittedBin()).step);
+        step.dependOn(&binary(b, tool, dist.server(b, b.resolveTargetQuery(p.query), options, sdk, null).getEmittedBin()).step);
         return;
     }
     step.dependOn(&b.addFail("check-release-paths: dist ships no server for this host (macOS arm64, Linux x86_64 or aarch64)").step);

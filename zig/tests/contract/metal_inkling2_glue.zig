@@ -2,11 +2,11 @@
 const std = @import("std");
 const mtl = @import("metal");
 const controls = @import("metal_inkling2_glue_controls.zig");
-const contract = @import("contract");
+const contract = @import("core").contract;
 const c = contract.spec;
 const g = contract.gates;
 const rig_ = @import("rig.zig");
-const host = @import("tensorfold").inkling2_metal_host.glue;
+const host = @import("inkling2_native").metal_launchers.glue;
 const p = host.plan;
 const sources = @import("inkling2_metal");
 

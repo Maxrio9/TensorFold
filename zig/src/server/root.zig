@@ -18,13 +18,7 @@ pub const Config = server.Config;
 
 test {
     _ = @import("cache_flush.zig");
-    _ = @import("drafter_test.zig");
     _ = @import("startup_receipt.zig");
-    _ = @import("kimi_prompt_test.zig");
-    _ = @import("kimi_text_test.zig");
-    _ = @import("kimi_reply_test.zig");
-    _ = @import("kimi_stream_test.zig");
-    _ = @import("kimi_http_test.zig");
     _ = @import("inkling2_chat_test.zig");
     _ = @import("inkling2_reply_test.zig");
     _ = @import("inkling2_boundary_test.zig");
@@ -42,9 +36,7 @@ test {
     _ = @import("vision_markers_test.zig");
     _ = @import("embedding_protocol_test.zig");
     _ = @import("embedding_service_test.zig");
-    _ = @import("readout_service_test.zig");
     _ = @import("http_limits_test.zig");
-    _ = @import("env_defaults_test.zig");
     _ = @import("done_times_test.zig");
     _ = @import("unread_test.zig");
     _ = @import("drain_test.zig");
@@ -83,7 +75,6 @@ test {
     _ = @import("tool_grammar_lfm2.zig");
     _ = @import("tool_grammar_lfm2_test.zig");
     _ = @import("tool_required_test.zig");
-    _ = @import("tool_think_test.zig");
     _ = @import("structure_field_test.zig");
     _ = @import("grammar.zig");
     _ = @import("grammar_compile_test.zig");
@@ -110,30 +101,8 @@ test {
     _ = @import("status_routes.zig");
     _ = @import("models_input_types_test.zig");
     _ = @import("models_id_test.zig");
-    _ = @import("speech.zig");
-    _ = @import("images_generations.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("images_batch_test.zig"); // uses a socketpair test
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("images_progress_test.zig"); // the same
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("images_sequence_progress_test.zig"); // the same
-    _ = @import("drama_cfg.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_cfg_test.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_stream_test.zig"); // over a Unix socket pair
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("images_generations_test.zig"); // over a Unix socket pair
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_lane_release_test.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_voices_test.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_speakers_test.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_sampling_test.zig");
-    _ = @import("drama_voice_tool.zig");
-    _ = @import("speech_redraw.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_redraw_test.zig"); // over a Unix socket pair
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_register_test.zig"); // over a Unix socket pair
     if (comptime @import("builtin").os.tag != .windows) _ = @import("pdf_worker.zig"); // spawns /bin/sh workers
-    _ = @import("drama_prompt.zig");
     _ = @import("health_test.zig");
-    _ = @import("clef_encode_test.zig");
-    _ = @import("clef_tokens_test.zig");
-    _ = @import("clef_answer_test.zig");
-    _ = @import("clef_systemone_test.zig");
     _ = @import("memory_routes.zig");
     _ = @import("process_memory.zig");
     _ = @import("process_resident.zig");
@@ -187,7 +156,6 @@ test {
     _ = @import("warm_reasoning_test.zig");
     _ = @import("stream_scan_stages.zig");
     _ = @import("think_tool_tail_test.zig");
-    _ = @import("deepseek_reply_test.zig");
     _ = @import("thinking_reserve_test.zig");
     _ = @import("loop_stop_test.zig");
     _ = @import("late_system_test.zig");
@@ -356,19 +324,11 @@ test {
     _ = @import("penalty_request_test.zig");
     _ = @import("choices_test.zig");
     _ = @import("cors_test.zig");
-    _ = @import("deepseek_fixture_test.zig");
-    _ = @import("uocr_chat_test.zig");
 }
 
 test {
     _ = @import("request_starts_turns_test.zig");
     _ = @import("thinking_request_test.zig");
-    _ = @import("voice_cli.zig");
-    _ = @import("drama_voice_store.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_voice_http_test.zig"); // over a Unix socket pair
-    _ = @import("audio_out.zig");
-    _ = @import("flac.zig");
-    if (comptime @import("builtin").os.tag != .windows) _ = @import("speech_format_http_test.zig"); // over a Unix socket pair
     _ = @import("grafana_dashboard_test.zig");
     _ = @import("ocr/types_test.zig");
     _ = @import("ocr/geometry_test.zig");

@@ -139,15 +139,6 @@ fn modelValue(a: Allocator, id: []const u8, info: api.Info, created: i64, reason
         try m.put(a, "context_length", try json.intValue(a, window));
         try m.put(a, "max_model_len", try json.intValue(a, window));
     }
-    if (info.speech) |sp| {
-        const speech = try json.newObject(a);
-        try speech.put(a, "max_assembled_prompt_rows", try json.intValue(a, sp.max_prompt_tokens));
-        try speech.put(a, "max_generated_acoustic_frames", try json.intValue(a, sp.max_frames));
-        try speech.put(a, "sample_rate_hz", try json.intValue(a, sp.sample_rate));
-        try speech.put(a, "samples_per_acoustic_frame", try json.intValue(a, sp.frame_length));
-        try speech.put(a, "max_input_code_points", try json.intValue(a, @import("speech.zig").max_input_chars));
-        try m.put(a, "speech", .{ .object = speech });
-    }
     if (info.capability(.reasoning)) if (reasoning) |r| try m.put(a, "reasoning", r);
     try m.put(a, "input_types", try inputs.value(a)); // last: the keys before it keep their order and bytes (#3004)
     return .{ .object = m };
@@ -326,30 +317,6 @@ test "model discovery omits an unspecified context and preserves the full u32 li
     try std.testing.expectEqual(@as(i64, std.math.maxInt(u32)), bounded.get("max_model_len").?.int64().?);
 }
 
-test "model discovery distinguishes speech row and frame budgets from context" {
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const info: api.Info = .{ .context_window = 8192, .speech = .{
-        .max_prompt_tokens = 4095,
-        .max_frames = 4096,
-        .sample_rate = 44100,
-        .frame_length = 2048,
-    } };
-    for ([_][]const u8{ "served", "alias" }) |id| {
-        const value = try modelValue(a, id, info, 0, null, .{});
-        const speech = value.get("speech").?;
-        try std.testing.expectEqual(@as(i64, 4095), speech.get("max_assembled_prompt_rows").?.int64().?);
-        try std.testing.expectEqual(@as(i64, 4096), speech.get("max_generated_acoustic_frames").?.int64().?);
-        try std.testing.expectEqual(@as(i64, 44100), speech.get("sample_rate_hz").?.int64().?);
-        try std.testing.expectEqual(@as(i64, 2048), speech.get("samples_per_acoustic_frame").?.int64().?);
-        try std.testing.expectEqual(@as(i64, 4096), speech.get("max_input_code_points").?.int64().?);
-        try std.testing.expectEqual(@as(i64, 8192), value.get("context_length").?.int64().?);
-    }
-    const text_only = try modelValue(a, "text", .{ .context_window = 8192 }, 0, null, .{});
-    try std.testing.expect(text_only.get("speech") == null);
-}
-
 test "model discovery adds reasoning to an entry only when the model has it" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
@@ -399,18 +366,6 @@ test "model discovery respects the loaded engine's reasoning refusal despite tem
     }
     const text = try modelValue(a, "text", .{ .reasoning = true }, 0, template, .{});
     try std.testing.expect(text.get("reasoning").?.get("default_enabled").?.bool);
-}
-
-test "Nemotron window: model discovery reports the real fallback" {
-    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena.deinit();
-    var info: api.Info = .{};
-    info.reported_context_window = @import("nemotron_limits").reported(0, @import("nemotron_limits").positions(0));
-    const value = try modelValue(arena.allocator(), "model", info, 0, null, .{});
-    try std.testing.expect(value.get("context_length") != null);
-    try std.testing.expectEqual(@as(i64, 262193), value.get("context_length").?.int64().?);
-    try std.testing.expectEqual(value.get("context_length").?.int64(), value.get("max_model_len").?.int64());
-    try std.testing.expectEqual(@as(u32, 0), info.context_window);
 }
 
 const EffortEngine = struct {

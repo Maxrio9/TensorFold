@@ -4,7 +4,6 @@ const Allocator = std.mem.Allocator;
 const pull = @import("pull.zig");
 const ranged = @import("pull_parts.zig");
 const single = @import("pull_file.zig");
-const exlr8_pull = @import("pull_exlr8.zig");
 const TestClient = @import("pull_test_client.zig").Client;
 
 /// A fake hub on 127.0.0.1: revision and tree APIs, ranged resolve endpoints, a body cut once, a repo ignoring ranges.
@@ -85,7 +84,7 @@ pub const FakeHub = struct {
         return std.fmt.bytesToHex(git.finalResult(), .lower);
     }
 
-    pub const config_body = "{\"model_type\": \"qwen4_exp\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
+    pub const config_body = "{\"model_type\": \"inkling2_loop\", \"quantization\": {\"bits\": 6, \"group_size\": 32}, \"max_position_embeddings\": 262144}";
     var weights_body_storage: [5000]u8 = @splat(0xA5);
     pub const weights_body: []const u8 = &weights_body_storage;
 
@@ -462,37 +461,6 @@ fn hexBytes(text: []const u8) ![32]u8 {
     var out: [32]u8 = undefined;
     _ = try std.fmt.hexToBytes(&out, text);
     return out;
-}
-
-test "an EXLR8 node's whole files land in a relative directory, small files and LFS pieces alike" {
-    var client_io: TestClient = undefined;
-    client_io.init();
-    defer client_io.deinit();
-    var arena_state = std.heap.ArenaAllocator.init(client_io.allocator());
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const io = client_io.io();
-    var fake_hub = FakeHub.open() catch return error.SkipZigTest;
-    fake_hub.start();
-    defer fake_hub.stopServer();
-    const dir = try std.fmt.allocPrint(a, ".tf-pull-exlr8-{d}", .{std.Io.Clock.awake.now(io).toNanoseconds()});
-    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    var sha256: [32]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&sha256, fake_hub.weights_sha_hex);
-    var git_sha1: [20]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&git_sha1, &fake_hub.config_git_hex);
-    const whole = [_]single.Entry{
-        .{ .path = "config.json", .size = FakeHub.config_body.len, .git_sha1 = git_sha1 },
-        .{ .path = "weights.safetensors", .size = FakeHub.weights_body.len, .sha256 = sha256 },
-    };
-    var client = @import("pull_http.zig").client(a, io);
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(a);
-    var err_out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectEqual(@as(u32, 2), try exlr8_pull.fetchWhole(a, io, &client, &out.writer, &err_out.writer, .{ .endpoint = try fake_hub.endpoint(a) }, "Org/Flash", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1", dir, &whole));
-    const cwd = std.Io.Dir.cwd();
-    try std.testing.expectEqualStrings(FakeHub.config_body, try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "config.json" }), a, .limited(1 << 20)));
-    try std.testing.expectEqualSlices(u8, FakeHub.weights_body, try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "weights.safetensors" }), a, .limited(1 << 20)));
 }
 
 test "security: a hub response cannot write beyond the manifest file size" {

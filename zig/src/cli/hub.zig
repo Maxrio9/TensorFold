@@ -8,37 +8,11 @@ pub const GiB: u64 = 1 << 30;
 /// One family the engine registry serves, with a display title.
 pub const Family = struct { model_type: []const u8, title: []const u8, formats: []const []const u8 };
 
-const titles = [_]struct { model_type: []const u8, title: []const u8 }{
-    .{ .model_type = "nemotron_h", .title = "Nemotron 3.5 Lightning" },
-    .{ .model_type = "nemotron_h_omni", .title = "Nemotron 3.5 Super VL" },
-    .{ .model_type = "qwen4_exp", .title = "Qwen3.8 Flash Next" },
-    .{ .model_type = "glm5_next", .title = "GLM-5.3-Flash" },
-    .{ .model_type = "mistral3", .title = "Mistral3 wrapper (LightOnOCR-3-1B only)" },
-    .{ .model_type = "lighton_ocr", .title = "LightOnOCR-3-1B" },
-    .{ .model_type = "qwen3_5", .title = "Qwen3.5-2B or Qwen3.8-27B" },
-    .{ .model_type = "qwen3_5_moe", .title = "Qwen3.5-MoE (Ornith-1.5-122B)" },
-    .{ .model_type = "gemma4", .title = "Gemma 4 31B" },
-    .{ .model_type = "gemma4_unified", .title = "Gemma 4 12B" },
-    .{ .model_type = "step5_vl", .title = "Step-5-Preview" },
-    .{ .model_type = "spark2_5", .title = "Spark-X2.6-4B" },
-    .{ .model_type = "minimax_m3_vl", .title = "MiniMax-M3.1-Flash" },
-    .{ .model_type = "llama", .title = "Llama architecture (Nanbeige4.3-33B)" },
-    .{ .model_type = "flint", .title = "Flint" },
-    .{ .model_type = "ricursive", .title = "Ripple-65B (ricursive)" },
-    .{ .model_type = "lfm2_moe", .title = "LFM2.5-24B-A2B" },
-    .{ .model_type = "unlimited-ocr", .title = "Unlimited-OCR-2" },
-};
-
-/// The family that serves `model_type` from the engine registry, or null when Zig cannot serve it (the 0.6 line may).
+/// The family that serves `model_type` from the engine registry, or null when Zig cannot serve it.
 pub fn family(model_type: []const u8) ?Family {
     for (engines.families) |f| {
         if (!std.mem.eql(u8, f.model_type, model_type)) continue;
-        var title: []const u8 = f.model_type;
-        for (titles) |t| if (std.mem.eql(u8, t.model_type, model_type)) {
-            title = t.title;
-            break;
-        };
-        return .{ .model_type = f.model_type, .title = title, .formats = f.formats };
+        return .{ .model_type = f.model_type, .title = "Inkling 2 Mini", .formats = f.formats };
     }
     return null;
 }
@@ -130,6 +104,14 @@ pub fn isRepoIdLike(text: []const u8) bool {
     return true;
 }
 
+pub fn quantizationMethod(a: Allocator, io: std.Io, dir: []const u8) ?[]const u8 {
+    const bytes = @import("checkpoint_config").optional(a, io, dir) orelse return null;
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, a, bytes, .{}) catch return null;
+    const config = if (parsed == .object) parsed.object.get("quantization_config") orelse return null else return null;
+    const method = if (config == .object) config.object.get("quant_method") orelse return null else return null;
+    return if (method == .string) method.string else null;
+}
+
 /// One integer field from the checkpoint's config.json.
 pub fn configInt(a: Allocator, io: std.Io, dir: []const u8, key: []const u8) ?u64 {
     const text = @import("checkpoint_config").optional(a, io, dir) orelse return null;
@@ -150,27 +132,19 @@ pub fn modelType(a: Allocator, io: std.Io, dir: []const u8) []const u8 {
     return if (t == .string) a.dupe(u8, t.string) catch "unknown" else "unknown";
 }
 
-const ConfigDetails = struct { is_bolt: bool, modelopt_formats: ?[]const []const u8 = null };
+const ConfigDetails = struct { modelopt_formats: ?[]const []const u8 = null };
 
-/// Bolt identity and sorted modelopt algorithms from one config.json read; formats live in the caller's allocator.
+/// Sorted ModelOpt algorithms from one config.json read; formats live in the caller's allocator.
 pub fn configDetails(a: Allocator, io: std.Io, dir: []const u8) ConfigDetails {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const temp = arena.allocator();
-    const text = @import("checkpoint_config").optional(temp, io, dir) orelse return .{ .is_bolt = false };
-    var parsed = std.json.parseFromSlice(std.json.Value, temp, text, .{}) catch return .{ .is_bolt = false };
+    const text = @import("checkpoint_config").optional(temp, io, dir) orelse return .{};
+    var parsed = std.json.parseFromSlice(std.json.Value, temp, text, .{}) catch return .{};
     defer parsed.deinit();
-    if (parsed.value != .object) return .{ .is_bolt = false };
+    if (parsed.value != .object) return .{};
     const root = parsed.value.object;
-    const is_bolt = blk: {
-        const model_type = root.get("model_type") orelse break :blk false;
-        if (model_type != .string or !std.mem.eql(u8, model_type.string, "nemotron_h_omni")) break :blk false;
-        const llm = root.get("llm_config") orelse break :blk false;
-        if (llm != .object) break :blk false;
-        const llm_type = llm.object.get("model_type") orelse break :blk false;
-        break :blk llm_type == .string and std.mem.eql(u8, llm_type.string, "nemotron_h_puzzle");
-    };
-    var result: ConfigDetails = .{ .is_bolt = is_bolt };
+    var result: ConfigDetails = .{};
     const qc = root.get("quantization_config") orelse return result;
     if (qc != .object) return result;
 
@@ -283,11 +257,8 @@ test "security: negative quantization metadata is refused without a cast trap" {
 }
 
 test "family detection matches the registry and refuses unknown types" {
-    try std.testing.expectEqualStrings("Nemotron 3.5 Lightning", family("nemotron_h").?.title);
-    try std.testing.expectEqualStrings("Qwen3.8 Flash Next", family("qwen4_exp").?.title);
-    // Every family the linked registry serves resolves; the titles are display names, so only their presence is fixed.
-    for (engines.families) |f| try std.testing.expect(family(f.model_type) != null);
-    try std.testing.expect(family("gemma3n") == null);
+    if (engines.families.len > 0) try std.testing.expectEqualStrings("Inkling 2 Mini", family("inkling2_loop").?.title);
+    try std.testing.expect(family("qwen4_exp") == null);
     try std.testing.expect(family("unknown") == null);
 }
 

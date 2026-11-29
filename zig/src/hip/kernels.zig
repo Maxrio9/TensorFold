@@ -2,27 +2,7 @@
 const objects = @import("hip_kernels");
 
 /// The source groups of zig/kernels/hip, in the order the build embeds them.
-pub const Group = enum {
-    ops,
-    act,
-    attention,
-    gated_delta,
-    prefill,
-    decode,
-    plan,
-    affine_tiles,
-    affine_dot2,
-    flashnext,
-    mamba,
-    glm_ocr,
-    joint_schema,
-    lighton_ocr,
-    qwen_vision,
-    draft,
-    exl3,
-    plan_rows,
-    inkling2,
-};
+pub const Group = enum { inkling2 };
 pub const group_count = @typeInfo(Group).@"enum".field_names.len;
 
 /// The architecture the objects were built for; the loader takes them only on that device.

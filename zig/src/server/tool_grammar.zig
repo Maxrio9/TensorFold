@@ -94,10 +94,10 @@ fn fits(cx: *Cx, once: []const u8) errors.Refused!void {
     if (once.len > max_text) return cx.fail(.request, "tools: the tools' names and schemas make a {d}-byte grammar, more than the {d} KiB a grammar may be", .{ once.len, max_text / 1024 });
 }
 
-/// TENSORFOLD_TOOL_GRAMMAR=1 (legacy TF_DSV41_TOOL_GRAMMAR): every auto tools request is held as strict tools are.
+/// TENSORFOLD_TOOL_GRAMMAR=1: every auto tools request is held as strict tools are.
 pub fn autoAllEnv() !bool {
     if (std.c.getenv("TENSORFOLD_TOOL_GRAMMAR")) |v| return std.mem.eql(u8, std.mem.trim(u8, std.mem.span(v), " "), "1");
-    return @import("sys").environment.read(bool, "TF_DSV41_TOOL_GRAMMAR", false);
+    return false;
 }
 
 /// Whether an auto reply offering `tools` gets a grammar: a tool marked "strict": true, or `all` are held.
@@ -330,6 +330,5 @@ test "GLM required tools keep their name, schema and parallel policy" {
 }
 
 test {
-    _ = @import("tool_grammar_deepseek_test.zig");
     _ = @import("tool_grammar_auto_test.zig");
 }

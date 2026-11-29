@@ -1,5 +1,4 @@
 //! Parsed ``tensorfold serve`` arguments, kept beside flag parsing and validation.
-const std = @import("std");
 const api = @import("engine_api");
 
 pub const Args = struct {
@@ -11,15 +10,12 @@ pub const Args = struct {
     unix_socket: ?[]const u8 = null,
     name: []const u8 = "",
     chat_template: ?[]const u8 = null,
-    voices: ?[]const u8 = null,
-    default_voice: []const u8 = "default",
     alias: []const []const u8 = &.{},
     name_priority: []const []const u8 = &.{},
     api_key: []const []const u8 = &.{},
     allowed_host: []const []const u8 = &.{},
     allowed_origin: []const []const u8 = &.{},
     cors_origin: []const []const u8 = &.{},
-    allowed_controls: ?@import("drama_allow.zig").Policy = null,
     api_key_file: ?[]const u8 = null,
     metrics_open: bool = false,
     dashboard: bool = false,
@@ -27,10 +23,6 @@ pub const Args = struct {
     context: ?i64 = null,
     profile: api.profile.Profile = .stable,
     max_frames: ?u32 = null,
-    silence: api.speech_guard.Config = .{},
-    cfg: @import("drama_cfg.zig").Flags = .{},
-    voice: @import("voice_cli.zig").Flags = .{},
-    redraw: @import("speech_redraw.zig").Policy = .{},
     speed_up: ?[]const u8 = null, // speed-up mode: this Mac's settings for the two-Mac link (Flash Next and the GLMs)
     // Kept prompt states' budget: 0 disables them; null uses RAM left after loading.
     prompt_cache_gib: ?f64 = null,

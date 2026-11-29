@@ -9,6 +9,14 @@ const device = @import("device/support.zig");
 const Gpu = @import("device/machine.zig").Gpu;
 
 pub const Opened = api.Opened;
+pub const unsupported = native.unsupported;
+
+pub fn supports(model_type: []const u8) bool {
+    for (native.families) |family| {
+        if (std.mem.eql(u8, model_type, family.model_type)) return true;
+    }
+    return false;
+}
 
 /// Refuse malformed settings before resolving checkpoints and again before an idle reload.
 pub fn environment(a: Allocator, args: cli.Args) !?[]const u8 {
@@ -17,7 +25,6 @@ pub fn environment(a: Allocator, args: cli.Args) !?[]const u8 {
     for (native.backends) |backend| {
         if (std.mem.eql(u8, backend, "cuda")) flags.cuda = true;
         if (std.mem.eql(u8, backend, "metal")) flags.metal = true;
-        if (std.mem.eql(u8, backend, "xpu")) flags.xpu = true;
     }
     return settings.refusal(a, settings.Process{}, flags);
 }
@@ -57,13 +64,6 @@ pub fn open(a: Allocator, gpa: Allocator, io: std.Io, dir: []const u8, model_typ
     if (try environment(a, args)) |why| {
         problem.* = why;
         return null;
-    }
-    if (args.idle_unload > 0) {
-        const world = if (std.c.getenv("TF_GLM_WORLD")) |value| std.mem.span(value) else null;
-        if (@import("idle_unload_policy.zig").refusal(native.backends, model_type, args.idle_unload, world, args.tp)) |why| {
-            problem.* = why;
-            return null;
-        }
     }
     if (args.record != null and !@hasDecl(native, "records")) {
         problem.* = "--record writes rows from the CUDA engine only so far: serve without --record";

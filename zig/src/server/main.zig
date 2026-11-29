@@ -36,10 +36,6 @@ const usage_line = "usage: tensorfold serve [-h] [--config FILE.toml] [--host HO
     " [--thinking-budget THINKING_BUDGET] [--thinking-reserve THINKING_RESERVE] [--loop-guard] [--loop-guard-stop] [--tool-think-close] [--no-drafts]" ++
     " [--drafter DRAFTER]" ++
     " [--last-loop-kv] [--host-embed | --no-host-embed] [--drafter-bits {0,4}] [--record RECORD] [--keep-warm SECONDS] [--idle-unload SECONDS]" ++
-    " [--silence-floor-dbfs DBFS] [--silence-seconds SECONDS]" ++
-    " [--silence-onset-s SECONDS] [--silence-onset-voiced-s SECONDS]" ++
-    " [--silence-mid-s SECONDS] [--silence-mid-min-voiced-s SECONDS] [--silence-redraws N]" ++
-    " [--silence-redraw-budget-s SECONDS] [--silence-redraw-controls LIST]" ++
     " [--short-reply-ratio R] [--short-reply-chars-per-s CPS]" ++
     " [--register-redraw-st ST] [--register-redraw-high PERCENT] [--register-high-hz HZ]" ++
     " [--compact-at COMPACT_AT] [--compact-keep COMPACT_KEEP]" ++
@@ -163,6 +159,7 @@ pub fn main(init: std.process.Init) !u8 {
         if (e == error.OutOfMemory) return e;
         return fail(problem);
     };
+    if (!engines.supports(model_type)) return fail(try engines.unsupported(a, model_type));
     const backend = if (std.mem.eql(u8, args.backend, "auto")) @import("benchmark_server.zig").buildBackend() else args.backend;
     const mini_cuda = std.mem.eql(u8, model_type, "inkling2_loop") and std.mem.eql(u8, backend, "cuda");
     if (mini_cuda and std.mem.eql(u8, args.drafter orelse "", "none")) args.no_drafts = true;
@@ -171,11 +168,9 @@ pub fn main(init: std.process.Init) !u8 {
     else if (mini_cuda and std.mem.eql(u8, args.drafter orelse "", "dspark"))
         drafter.Selection{ .dir = "dspark", .name = "dspark" }
     else
-        try drafter.select(a, io, init.environ_map, dir, args.drafter, args.no_drafts, backend, &problem) orelse return fail(problem);
+        try drafter.select(a, io, init.environ_map, args.drafter, &problem) orelse return fail(problem);
     args.drafter = draft.dir;
     args.drafter_name = draft.name;
-    if (draft.automatic) log.line("drafter {s}, found in the local cache (--drafter none serves without it)", .{draft.name.?});
-    if (args.silence.refusal(model_type) orelse args.redraw.refusal(model_type)) |why| return fail(why);
     // a current device profile's certain facts refuse a model this machine cannot run at all; otherwise nothing changes
     if (device_cli.serveRefusal(a, io, init.environ_map, model_type)) |why| return fail(why);
     // the model folder held while this process reads it, so a rollback refuses it: exclusive with --slide, else shared
@@ -204,7 +199,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer if (witness_binary) |b| b.close(io);
     const witness_text = if (args.execution_witness) witness.stampText(gpa, io, dir, args.chat_template) else null;
     defer if (witness_text) |w| w.deinit();
-    const up = startup.both(io, loadText, .{ gpa, io, dir, args.chat_template, text_arena.allocator(), &text_problem }, openEngine, .{ a, gpa, io, dir, model_type, &args, draft.automatic, &problem }) catch |e| {
+    const up = startup.both(io, loadText, .{ gpa, io, dir, args.chat_template, text_arena.allocator(), &text_problem }, openEngine, .{ a, gpa, io, dir, model_type, &args, &problem }) catch |e| {
         if (text_problem.len > 0) return fail(text_problem);
         if (problem.len > 0) return fail(problem); // an engine that failed after saying why
         return e;
@@ -245,9 +240,8 @@ pub fn main(init: std.process.Init) !u8 {
     });
 }
 
-/// engines.open; a drafter serve paired by itself that does not open leaves the target serving alone.
-fn openEngine(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: *cli.Args, automatic: bool, problem: *[]const u8) !?api.Opened {
-    return drafter.openOrPlain(engines.open, .{ a, gpa, io, dir, model_type }, args, automatic, problem);
+fn openEngine(a: std.mem.Allocator, gpa: std.mem.Allocator, io: std.Io, dir: []const u8, model_type: []const u8, args: *cli.Args, problem: *[]const u8) !?api.Opened {
+    return engines.open(a, gpa, io, dir, model_type, args.*, problem);
 }
 
 /// The reopen path the idle unload takes: the same open calls `main` made at startup.

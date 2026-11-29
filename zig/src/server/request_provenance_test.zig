@@ -3,7 +3,6 @@ const std = @import("std");
 const json = @import("json");
 const HfText = @import("hf_text.zig").HfText;
 const f = @import("control_tokens_fixture.zig");
-const mt = @import("model_text.zig");
 
 test "request provenance: ordinary added-id overlap reports a clear refusal" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -87,7 +86,7 @@ test "request provenance: every fixture added spelling in every request field an
         try sameAdded(hf, own, try appended.encode(hf.text(), a, &problem));
         try std.testing.expectEqualStrings(try std.mem.concat(a, u8, &.{ rendered.text, all.items }), appended.text);
     }
-    try std.testing.expectEqual([2]usize{ 3, 14 }, [2]usize{ f.names.len, field_paths.len });
+    try std.testing.expectEqual([2]usize{ 2, 14 }, [2]usize{ f.names.len, field_paths.len });
 }
 
 test "request provenance: a schema key cannot construct an added spelling" {

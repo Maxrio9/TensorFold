@@ -173,7 +173,7 @@ test "embeddings HTTP: generation routes refuse the encoder and consume only the
     var p: Provider = .{};
     const srv = try server(&p);
     defer srv.deinit();
-    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/audio/speech", "/v1/decisions", "/v1/systemone" }) |path| {
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/decisions", "/v1/systemone" }) |path| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
         var c = try http.Conn.init(t.allocator, -1, "fixture");

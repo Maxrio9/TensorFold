@@ -1,15 +1,12 @@
 """Served gate scripts against the fake served API: clean they pass, and each planted fault fails the gate by name."""
 # drafted == plain: no draft, plain drafting or empty replies fail; cancel: too late, a held lane or bad health fail.
 import contextlib
-import importlib
 import io
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
-import types
 import unittest
-from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -58,52 +55,6 @@ class DraftedEqualsPlainTests(unittest.TestCase):
         for fault in DRAFT_FAULTS:
             with self.subTest(fault=fault):
                 self.assertIs(self.vision(fault), False)
-
-    def video(self, fault=None):
-        ids = types.SimpleNamespace(tolist=lambda: [1, 2])
-
-        class Processor:
-            video_processor = None
-
-            def apply_chat_template(self, *_, **__):
-                return ""
-
-            def __call__(self, **_):
-                return {"input_ids": [ids]}
-        stubs = {"glm_video_fixtures": types.SimpleNamespace(load=lambda *_: (None, None)),
-                 "transformers": types.SimpleNamespace(AutoProcessor=types.SimpleNamespace(
-                     from_pretrained=lambda _: Processor()))}
-        with patch.dict(sys.modules, stubs), tempfile.TemporaryDirectory() as clips, fake(False, fault) as url:
-            for name in ("h264.mp4", "hevc.mp4", "h264-odd.mp4", "short.mp4"):
-                (Path(clips) / name).write_bytes(name.encode())
-            sys.modules.pop("video_served", None)
-            video_served = importlib.import_module("video_served")
-            out = io.StringIO()
-            argv = ["video_served.py", "--url", url, "--model", "fake", "--clips", clips, "--tokens", "8"]
-            with patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
-                video_served.main()
-            sys.modules.pop("video_served", None)
-        return named(out.getvalue(), 'drafted equals "draft": false with a video')
-
-    def test_video_served(self):
-        self.assertIs(self.video(), True)
-        for fault in DRAFT_FAULTS:
-            with self.subTest(fault=fault):
-                self.assertIs(self.video(fault), False)
-
-    def xpu(self, fault=None):
-        with fake(False, fault) as url:
-            code, out = script("xpu_draft_receipt", url, "fake", "--tokens", "8", "--reps", "1")
-        return code, out.splitlines()[-1]
-
-    def test_xpu_draft_receipt_exits_1_on_fail(self):
-        self.assertEqual(self.xpu(), (0, "DRAFT IDENTITY: PASS"))
-        for fault in (*DRAFT_FAULTS, "sampled_drafts"):
-            with self.subTest(fault=fault):
-                code, last = self.xpu(fault)
-                self.assertEqual(code, 1, last)
-                self.assertTrue(last.startswith("DRAFT IDENTITY: FAIL"), last)
-
 
 class ReuseCancelTests(unittest.TestCase):
     def cancel(self, fault=None, prefill=2.0):

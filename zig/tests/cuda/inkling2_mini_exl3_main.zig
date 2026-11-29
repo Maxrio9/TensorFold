@@ -16,8 +16,13 @@ pub fn main(init: std.process.Init) !void {
         return @import("inkling2_mini_d2.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-contract"))
         return @import("contract_inkling2_mini_exl3.zig").run(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-contract"))
+        return familyContract(gpu, null);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-regressions"))
-        return regressions(gpu);
+        return familyContract(gpu, &.{
+            "inkling2 Mini NVFP4 decode",           "inkling2 Mini MXFP8 decode",
+            "inkling2 loop tf_ink2_loop_gate_down", "inkling2 loop rank-64 gate",
+        });
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-dspark-contract"))
         return dsparkContract(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-kv-contract"))
@@ -52,23 +57,25 @@ pub fn main(init: std.process.Init) !void {
     return error.BadArguments;
 }
 
-fn regressions(gpu: check.Gpu) !void {
+fn familyContract(gpu: check.Gpu, names: ?[]const []const u8) !void {
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();
     var kernels: std.ArrayList(gates.Kernel) = .empty;
     defer kernels.deinit(gpu.gpa);
     const set = try @import("contract_inkling2.zig").Set.init(gpu, stream, gpu.gpa, &kernels);
     defer set.deinit();
-    @import("contract_after.zig").keep(&kernels, &.{
-        "inkling2 Mini NVFP4 decode",           "inkling2 Mini MXFP8 decode",
-        "inkling2 loop tf_ink2_loop_gate_down", "inkling2 loop rank-64 gate",
-    });
+    if (names) |selected| @import("contract_after.zig").keep(&kernels, selected);
     var tally: gates.Tally = .{};
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
-    std.debug.print("MINI REGRESSIONS {d}/{d} kernels, {d}/{d} controls\n", .{
-        tally.passed, tally.kernels, tally.caught, tally.controls,
+    std.debug.print("{s} {d}/{d} kernels, {d}/{d} controls\n", .{
+        if (names == null) "INKLING2 CONTRACT" else "MINI REGRESSIONS",
+        tally.passed,
+        tally.kernels,
+        tally.caught,
+        tally.controls,
     });
-    try check.expect(tally.kernels == 4 and tally.controls == 3 and tally.problems() == 0, "Mini regression contract", .{});
+    const coverage = if (names == null) tally.kernels > 0 and tally.controls > 0 else tally.kernels == 4 and tally.controls == 3;
+    try check.expect(coverage and tally.problems() == 0, "Inkling 2 kernel contract", .{});
 }
 
 fn dsparkContract(gpu: check.Gpu) !void {

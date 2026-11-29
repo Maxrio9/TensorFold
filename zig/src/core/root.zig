@@ -48,7 +48,6 @@ pub const norms_ref = @import("norms_ref.zig");
 pub const l2_ref = @import("l2_ref.zig");
 pub const act_ref = @import("act_ref.zig");
 pub const bf16_round = @import("bf16_round");
-pub const joint_schema = @import("joint_schema/joint_schema.zig");
 pub const rope_yarn = @import("rope_yarn.zig");
 /// transformers' default and proportional RoPE inverse frequencies in fp32, word for word.
 pub const rope_freq = @import("rope_freq.zig");
@@ -60,8 +59,6 @@ pub const nvfp4_csf32 = @import("nvfp4_csf32.zig");
 pub const modelopt = @import("modelopt.zig");
 /// Pictures as 0.6.6 loaded them: PNG, JPEG through the pinned libjpeg-turbo, orientation, the shared bicubic resizes.
 pub const picture = @import("picture/picture.zig");
-/// Qwen-VL image input every Qwen3.5-VL checkpoint shares: settings, geometry, M-RoPE positions, the tower's tables.
-pub const qwen_vl = @import("qwen_vl/qwen_vl.zig");
 pub const drafter_release = @import("drafter_release.zig");
 pub const drafter_layout = @import("drafter_layout.zig");
 pub const dspine = @import("dspine.zig");
@@ -109,7 +106,6 @@ test {
     _ = l2_ref;
     _ = act_ref;
     _ = bf16_round;
-    _ = joint_schema;
     _ = embed_ref;
     _ = contract;
     _ = tree_round;
@@ -145,7 +141,6 @@ test {
     _ = nvfp4_csf32;
     _ = modelopt;
     _ = picture;
-    _ = qwen_vl;
     _ = @import("nvfp4_fixture_test.zig");
     _ = @import("drafter_release_test.zig");
     _ = kv_pool;

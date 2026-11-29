@@ -60,7 +60,6 @@ pub const Server = struct {
     info: api.Info,
     text: model_text.Text,
     config: Config,
-    voices: @import("drama_voice_store.zig").Store = .{},
     keys: ?*auth.Store,
     late_system: []const u8 = "system",
     needs_user_after_tool: bool = false,
@@ -98,7 +97,6 @@ pub const Server = struct {
     /// The idle-unload manager (--idle-unload); null when off. Its thread parks the engine; a wake reloads it.
     idle_manager: ?*idle_unload.Manager = null,
     preparing: std.atomic.Value(i64) = .init(0),
-    speech_inflight: std.atomic.Value(u32) = .init(0),
     arena: std.heap.ArenaAllocator,
     /// Structured output's compiler, opened by the first structured request (Python's grammar.compiler).
     grammars: ?*api.grammar.Compiler = null,
@@ -136,7 +134,6 @@ pub const Server = struct {
             return error.InvalidVisionMarkers;
         };
         srv.video_decoder = @import("input_types.zig").decodes(srv.info.vision); // no decoder: video parts are a 400, never a 500
-        try @import("speech_voices.zig").start(srv, gpa, io, config);
         if (!srv.info.capability(.text_generation)) {
             if (config.cortheon) return error.CortheonRequiresTextGeneration;
             return srv;
@@ -197,7 +194,6 @@ pub const Server = struct {
         if (srv.grammars) |g| g.close();
         if (srv.tool_grammars) |g| if (g != srv.grammars) g.close();
         srv.metrics.deinit();
-        srv.voices.deinit();
         srv.arena.deinit();
         srv.store.deinit();
         srv.slide.deinit();
@@ -276,7 +272,7 @@ pub const Server = struct {
         errdefer srv.release(false, request.*); // a refused request frees what it compiled here
         const required = if (f.get("tool_call_required")) |r| r.truthy() else false;
         const one_call = if (f.get("tool_call_single")) |x| x.truthy() else false;
-        const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TF_DSV41_TOOL_GRAMMAR: expected 0 or 1", .{}));
+        const all = has_tools and !required and (tool_grammar.autoAllEnv() catch return cx.fail(.server, "invalid TENSORFOLD_TOOL_GRAMMAR: expected 0 or 1", .{}));
         const inkling_chat = srv.info.framed_structures and srv.text.native_inkling2 and chat_route;
         const spec = try grammar.spec(cx, f);
         if (inkling_chat and spec == null and !required and tool_grammar.autoWanted(tools, all))

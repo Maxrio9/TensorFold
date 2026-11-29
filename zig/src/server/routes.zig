@@ -1,6 +1,4 @@
 //! Method and path dispatch, as ``do_GET``, ``do_POST`` and ``do_DELETE`` route them.
-const speech = @import("speech.zig");
-const images = @import("images_generations.zig");
 const embeddings = @import("embeddings.zig");
 const std = @import("std");
 const api = @import("engine_api");
@@ -25,7 +23,6 @@ const recall = @import("recall_routes.zig");
 const imprint = @import("imprint_routes.zig");
 const flush = @import("cache_flush.zig");
 const slide_forget = @import("slide_forget.zig");
-const voice_routes = @import("drama_voice_routes.zig");
 const Server = @import("server.zig").Server;
 const request_gate = @import("request_gate.zig");
 const admission = @import("request_admission.zig");
@@ -36,8 +33,6 @@ const Allocator = std.mem.Allocator;
 
 /// DELETE's per-fact route: the fact's id follows it.
 const fact_path = "/v1/slide/fact/";
-/// DELETE's per-voice route under --manage-voices: the voice's name follows it.
-const voice_path = "/v1/voices/";
 
 pub fn dispatch(srv: *Server, conn: *Conn, a: Allocator) void {
     const m = conn.method;
@@ -56,7 +51,6 @@ pub fn dispatch(srv: *Server, conn: *Conn, a: Allocator) void {
         if (std.mem.startsWith(u8, route, fact_path)) return slide_forget.route(srv, conn, a, route[fact_path.len..]);
         if (std.mem.eql(u8, route, recall.path)) return recall.empty(srv, conn, a);
         if (std.mem.eql(u8, route, "/v1/imprint")) return imprint.forget(srv, conn, a);
-        if (srv.config.voice.manage and std.mem.startsWith(u8, route, voice_path)) return voice_routes.delete(srv, conn, a, route[voice_path.len..]);
         return responses.delete(srv, conn, a, responses.route(route));
     }
     const message = std.fmt.allocPrint(a, "Unsupported method ({s})", .{http_conn.pyRepr(a, m) catch m}) catch return;
@@ -92,11 +86,6 @@ pub fn unknown(conn: *Conn, a: Allocator) void {
 
 fn get(srv: *Server, conn: *Conn, a: Allocator) void {
     const route = auth.routePath(conn.path);
-    if (std.mem.eql(u8, route, "/v1/voices")) {
-        if (srv.info.speech == null) return unknown(conn, a);
-        const value = @import("speech_voices.zig").listing(srv, a) catch return;
-        return sendValue(conn, a, 200, value);
-    }
     if (std.mem.eql(u8, route, "/memory") or std.mem.eql(u8, route, "/v1/memory"))
         return memory.get(srv, conn, a) catch {};
     if (responses.route(route)) |rid| {
@@ -143,9 +132,6 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
         return flush.post(srv, conn, a);
     }
     for (tokens.paths) |r| if (std.mem.eql(u8, route, r)) return tokens.post(srv, conn, a, route);
-    const is_speech = std.mem.eql(u8, route, "/v1/audio/speech");
-    const is_voices = srv.config.voice.manage and std.mem.eql(u8, route, "/v1/voices");
-    const is_images = std.mem.eql(u8, route, "/v1/images/generations");
     const is_embedding = std.mem.eql(u8, route, "/v1/embeddings");
     const is_anthropic = anthropic.route(conn.path);
     const is_responses = if (responses.route(route)) |rid| rid.len == 0 else false;
@@ -160,21 +146,18 @@ fn post(srv: *Server, conn: *Conn, a: Allocator) void {
     const is_ollama_generate = std.mem.eql(u8, route, "/api/generate");
     const is_ollama_embed = std.mem.eql(u8, route, "/api/embed");
     const is_ollama_show = std.mem.eql(u8, route, "/api/show");
-    if (!is_voices and !is_ocr and !is_rerank and !is_embedding and !is_speech and !is_images and !is_slide and imprint_op == null and !is_anthropic and !is_responses and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
+    if (!is_ocr and !is_rerank and !is_embedding and !is_slide and imprint_op == null and !is_anthropic and !is_responses and !is_decisions and !is_systemone and !is_chat and !is_ollama_chat and !is_ollama_generate and !is_ollama_embed and !is_ollama_show and !std.mem.endsWith(u8, route, "/completions")) {
         discardBody(conn, a);
         return unknown(conn, a);
     }
-    const group: api.load_ledger.RouteGroup = if (is_chat or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed) .embeddings else if (is_speech) .speech else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
-    const is_text = is_ocr or is_speech or is_anthropic or is_responses or is_decisions or is_systemone or is_chat or is_ollama_chat or is_ollama_generate or std.mem.endsWith(u8, route, "/completions");
+    const group: api.load_ledger.RouteGroup = if (is_chat or is_ollama_chat or is_ollama_generate) .chat_completions else if (is_responses) .responses else if (is_anthropic) .messages else if (is_embedding or is_ollama_embed) .embeddings else if (std.mem.endsWith(u8, route, "/completions")) .completions else .other;
+    const is_text = is_ocr or is_anthropic or is_responses or is_decisions or is_systemone or is_chat or is_ollama_chat or is_ollama_generate or std.mem.endsWith(u8, route, "/completions");
     const kind: request_gate.RouteKind = .{ .text = is_text, .embedding = is_embedding or is_ollama_embed, .rerank = is_rerank, .systemone = is_systemone };
     var entered = request_gate.enter(srv, a, conn.key_digest, group, kind);
     defer entered.held.release();
     conn.lease = if (entered.held.lease) |*lease| lease else null; // n choices count each against the caps
     defer conn.lease = null;
     if (entered.refusal) |refusal| return refuse(conn, a, is_anthropic, refusal);
-    if (std.mem.eql(u8, route, "/v1/audio/speech")) return speech.post(srv, conn, a) catch {};
-    if (is_voices) return voice_routes.post(srv, conn, a);
-    if (is_images) return images.post(srv, conn, a) catch {};
     if (is_embedding) return embeddings.post(srv, conn, a);
     if (is_ollama_chat) return ollama.chat(srv, conn, a);
     if (is_ollama_generate) return ollama.generate(srv, conn, a);

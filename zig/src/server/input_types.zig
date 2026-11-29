@@ -41,6 +41,5 @@ pub fn media(srv: anytype) @import("messages.zig").Media {
     const taken = Inputs.of(srv.info.vision, srv.video_decoder);
     result.images = taken.image;
     result.videos = taken.video;
-    result.native_deepseek = srv.text.native_deepseek;
     return result;
 }

@@ -3,7 +3,6 @@ const std = @import("std");
 const cuda = @import("cuda");
 const api = @import("engine_api");
 const lanes = @import("lanes");
-const nemotron = @import("nemotron");
 const kv_pages = @import("cuda_kv_pool.zig");
 const family_memory = @import("cuda_family_memory.zig");
 pub const Hook = ?*const fn (*anyopaque, cuda.startup_watch.Phase) void;
@@ -35,7 +34,6 @@ pub fn serve(h: anytype, io: std.Io, facts: lanes.Model, rows: u32, info: api.In
     h.host.health = @import("cuda_readiness.zig").source(h);
     h.host.cache = h.store;
     h.host.warm_quiet = if (info.warm_turns) warm_quiet else 0;
-    if (h.lone != null) h.host.lone = .{ .ctx = h, .run = callbacks.loneRun, .sampled = true, .logprobs = h.inner.vtable.first_row != null, .structures = h.inner.vtable.first_masked != null, .min_budget = nemotron.native.lone_min_budget, .resumes = true };
     if (h.learn != null) h.host.learner = callbacks.learner(h);
     kv_pages.install(&h.kv, &h.host); // the pool's first census, before the engine thread owns the pool
     errdefer kv_pages.unwatch(&h.kv); // a host that never starts leaves the pool reporting to no one

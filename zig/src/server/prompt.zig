@@ -40,7 +40,7 @@ pub fn renderRequest(srv: *Server, cx: *Cx, messages: Value, tools: []const Valu
 /// `renderRequest`, and with `starts` the token where each message the template renders begins (sorted, past 0).
 pub fn renderStarts(srv: *Server, cx: *Cx, messages: Value, tools: []const Value, thinking: bool, effort: ?[]const u8, generation: bool, require_off: bool, starts: ?*[]const u32) errors.Refused![]const u32 {
     const messages_in = if (srv.text.vtable.format == .kimi) messages else try messages_mod.normalizeWith(cx, messages, srv.late_system, srv.needs_user_after_tool, srv.media());
-    const normalized = if (srv.text.vtable.format == .kimi or srv.text.native_deepseek) messages_in else try messages_mod.toolArguments(cx, messages_in);
+    const normalized = if (srv.text.vtable.format == .kimi) messages_in else try messages_mod.toolArguments(cx, messages_in);
     // Flash Next's positional tool_response blocks carry no call IDs.
     if (std.mem.eql(u8, srv.info.name, "flashnext-zig") and normalized == .array)
         try messages_mod.orderParallelResults(cx.a, normalized.array);

@@ -63,42 +63,10 @@ pub fn addTo(
     if (!m.import_table.contains("living")) m.addImport("living", b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     const j = json(b, target, optimize);
     m.addImport("json", j);
-    m.addImport("dsv41_chat", b.createModule(.{
-        .root_source_file = b.path("zig/src/families/deepseek_v41/serve/template.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "json", .module = j }},
-    }));
-    m.addImport("uocr_chat", b.createModule(.{ .root_source_file = b.path("zig/src/families/uocr/chat.zig"), .target = target, .optimize = optimize }));
-    const family = if (m.import_table.get("native_engines")) |engines| engines.import_table.get("drama3") else null;
-    if (family) |drama3| {
-        const source = b.addWriteFiles().add("drama_prompt.zig",
-            \\pub const Reference = @import("drama3").prompt.Reference;
-            \\pub const Built = @import("drama3").prompt.Built;
-            \\pub const build = @import("drama3").prompt.build;
-        );
-        m.addImport("drama_prompt", b.createModule(.{
-            .root_source_file = source,
-            .target = target,
-            .optimize = optimize,
-            .imports = &.{.{ .name = "drama3", .module = drama3 }},
-        }));
-    } else {
-        m.addImport("drama_prompt", b.createModule(.{
-            .root_source_file = b.path("zig/src/families/drama3/prompt.zig"),
-            .target = target,
-            .optimize = optimize,
-        }));
-    }
     if (m.import_table.get("engine_api")) |api| if (api.import_table.get("lanes")) |lanes| m.addImport("lanes", lanes);
     // a build whose engines learn hands the server their own living module; the rest read only its families
     if (m.import_table.get("living") == null) m.addImport("living", b.createModule(.{ .root_source_file = b.path("zig/src/living/living.zig"), .target = target, .optimize = optimize, .link_libc = true }));
     return j;
-}
-
-/// Isolated server tests share the pure family limits; native servers keep the family's existing file owner.
-pub fn testImports(b: *std.Build, m: *std.Build.Module, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode) void {
-    m.addImport("nemotron_limits", b.createModule(.{ .root_source_file = b.path("zig/src/families/nemotron/limits.zig"), .target = target, .optimize = optimize }));
 }
 
 /// Tool parsing and actual chat visibility checks share the aggregate's real modules.
@@ -108,8 +76,6 @@ pub fn toolHostTests(b: *std.Build, parser: *std.Build.Module, server: *std.Buil
     b.step("test-cuda-pool-report-host", "CUDA sizing device report and counted profile without devices").dependOn(&pool_after_warmup.step);
     const images = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{ "image sequence", "image progress:", "images_generations_test." } }));
     b.step("test-images-host", "Image route counts, seeds, step streams, previews and cancellation without devices").dependOn(&images.step);
-    testImports(b, parser, b.graph.host, .debug);
-    testImports(b, server, b.graph.host, .debug);
     b.step("test-token-stream-host", "Native token streams, semantic anchors and cancellation without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"token stream:"} })).step);
     b.step("test-thinking-tail-host", "Finished calls before a think close, whole and streamed without devices").dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"thinking tail:"} })).step);
     const background = b.addRunArtifact(b.addTest(.{ .root_module = server, .filters = &.{"background Responses:"} }));
@@ -184,14 +150,12 @@ pub fn plain(b: *std.Build, root: []const u8, target: std.Build.ResolvedTarget, 
         .{ .name = "core", .module = core },
     } });
     _ = addTo(b, m, target, optimize);
-    testImports(b, m, target, optimize);
     return m;
 }
 
 /// The CPU-only fake server and the engine-less CLI into zig-out/server/ (zig build server-cpu), for build.sh.
 pub fn cpuArtefacts(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.builtin.OptimizeMode, build_options: *std.Build.Step.Options) void {
     const lanes = b.createModule(.{ .root_source_file = b.path("zig/src/core/lanes/lanes.zig"), .target = target, .optimize = optimize, .link_libc = true });
-    // the fake server: the server module with no native engines, so addTo takes the plain drama prompt
     const server_mod = plain(b, "zig/src/server/root.zig", target, optimize, lanes);
     const api = server_mod.import_table.get("engine_api").?;
     const tokenizer = server_mod.import_table.get("tokenizer").?;

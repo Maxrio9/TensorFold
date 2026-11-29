@@ -1,11 +1,11 @@
 //! Inkling 2 Mini Metal attention gates 1-4 with an independent float64 formula and both prompt layouts.
 const std = @import("std");
 const mtl = @import("metal");
-const contract = @import("contract");
+const contract = @import("core").contract;
 const rig_ = @import("rig.zig");
 const controls = @import("metal_inkling2_attention_controls.zig");
 const sources = @import("inkling2_metal");
-const plan = @import("tensorfold").inkling2_metal_host.attention.planning;
+const plan = @import("inkling2_native").metal_launchers.attention.planning;
 const c = contract.spec;
 const g = contract.gates;
 const Which = controls.Which;

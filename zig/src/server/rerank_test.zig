@@ -453,7 +453,7 @@ test "rerank: a reranker server sends every other engine route to /v1/rerank and
     defer s.deinit();
     const srv = try serve(&text, &s);
     defer srv.deinit();
-    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/audio/speech", "/v1/decisions", "/v1/systemone", "/v1/embeddings" }) |path| {
+    for ([_][]const u8{ "/v1/chat/completions", "/v1/completions", "/v1/responses", "/v1/messages", "/v1/decisions", "/v1/systemone", "/v1/embeddings" }) |path| {
         var wire: Wire = .{};
         defer wire.bytes.deinit(t.allocator);
         try dispatch(srv, path, "{}", &wire);

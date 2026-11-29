@@ -181,9 +181,9 @@ test "admission HTTP: every model route refuses before its body and engine work;
     var lease = h.srv.admission.acquire(t.io, .{ .max_inflight = 1 }, null).accepted;
     defer lease.release();
     const paths = [_][]const u8{
-        "/v1/completions",  "/v1/chat/completions", "/v1/responses",   "/v1/messages",     "/messages",
-        "/v1/audio/speech", "/v1/embeddings",       "/v1/slide/learn", "/v1/imprint/load", "/v1/imprint/resume",
-        "/v1/decisions",    "/v1/systemone",
+        "/v1/completions", "/v1/chat/completions", "/v1/responses",    "/v1/messages",       "/messages",
+        "/v1/embeddings",  "/v1/slide/learn",      "/v1/imprint/load", "/v1/imprint/resume", "/v1/decisions",
+        "/v1/systemone",
     };
     for (paths) |path| {
         const req = try std.fmt.allocPrint(a, "POST {s} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100000\r\n\r\n", .{path});

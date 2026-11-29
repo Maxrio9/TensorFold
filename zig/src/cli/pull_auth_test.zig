@@ -5,7 +5,6 @@ const auth = @import("pull_auth.zig");
 const pull = @import("pull.zig");
 const single = @import("pull_file.zig");
 const ranged = @import("pull_parts.zig");
-const exlr8_pull = @import("pull_exlr8.zig");
 const FakeHub = @import("pull_test.zig").FakeHub;
 const Map = std.process.Environ.Map;
 
@@ -360,41 +359,4 @@ test "security: a redirect on the hub keeps the token, another host's 403 is no 
     req.deinit();
     try std.testing.expectError(error.TooManyHttpRedirects, hub.send(&client, &req, .GET, try std.Uri.parse(try std.fmt.allocPrint(a, "{s}/loop", .{hub.endpoint})), .{}, &buf));
     try std.testing.expectEqual(@as(u32, 0), seen.hub_other.load(.monotonic));
-}
-
-test "an EXLR8 node's whole files of a gated repo resolve with the token, and come from the CDN without it" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const a = arena_state.allocator();
-    const io = std.testing.io;
-    var fake = FakeHub.open() catch return error.SkipZigTest;
-    fake.route = gated;
-    fake.start();
-    defer fake.stopServer();
-    try cdnReachable(io, fake.port);
-    seen = .{};
-    const dir = try std.fmt.allocPrint(a, ".tf-pull-gated-exlr8-{d}", .{std.Io.Clock.awake.now(io).toNanoseconds()});
-    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
-    var sha256: [32]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&sha256, fake.weights_sha_hex);
-    var git_sha1: [20]u8 = undefined;
-    _ = try std.fmt.hexToBytes(&git_sha1, &fake.config_git_hex);
-    const whole = [_]single.Entry{
-        .{ .path = "config.json", .size = fake.config.len, .git_sha1 = git_sha1 },
-        .{ .path = "weights.safetensors", .size = fake.weights.len, .sha256 = sha256 },
-    };
-    const hub: auth.Auth = .{ .endpoint = try fake.endpoint(a), .bearer = "Bearer " ++ token, .source = "HF_TOKEN" };
-    var client = @import("pull_http.zig").client(a, io);
-    defer client.deinit();
-    var out: std.Io.Writer.Allocating = .init(a);
-    var err_out: std.Io.Writer.Allocating = .init(a);
-    try std.testing.expectEqual(@as(u32, 2), try exlr8_pull.fetchWhole(a, io, &client, &out.writer, &err_out.writer, hub, "Org/Gated", gated_sha, dir, &whole));
-    const cwd = std.Io.Dir.cwd();
-    try std.testing.expectEqualStrings(fake.config, try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "config.json" }), a, .limited(1 << 20)));
-    try std.testing.expectEqualSlices(u8, fake.weights, try cwd.readFileAlloc(io, try std.fs.path.join(a, &.{ dir, "weights.safetensors" }), a, .limited(1 << 20)));
-    // the weights' link was resolved on the hub with the token, then fetched from the CDN without it
-    try std.testing.expect(seen.hub_token.load(.monotonic) >= 2);
-    try std.testing.expectEqual(@as(u32, 0), seen.hub_other.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 1), seen.cdn.load(.monotonic));
-    try std.testing.expectEqual(@as(u32, 0), seen.cdn_auth.load(.monotonic));
 }
