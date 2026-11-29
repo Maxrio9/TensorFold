@@ -208,11 +208,16 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
     selected.cache_entries = @min(kv.most_snaps, try @import("core").kv_prompts.sharingDefault(q.cache_entries));
     const forced_rows = mini.loop.promptRowsOverride(ck.exl3);
     const total = @min(before.total, before.limit orelse before.total);
-    ck.prompt_rows = forced_rows orelse mini.loop.defaultPromptRows(ck.exl3, total, q.capability);
+    ck.prompt_rows = forced_rows orelse mini.loop.defaultPromptRows(ck.exl3, total, q.capability, before.unified);
     var report = try search(a, &ck, before, weight_check - host_savings, selected);
-    if (forced_rows == null and ck.prompt_rows != mini.loop.modelopt_prompt_rows and report.result.paging == null) {
+    if (forced_rows == null and ck.prompt_rows != mini.loop.modelopt_prompt_rows) {
+        // Wider passes cost prompt working memory: keep them only when the request fits and, when no context is
+        // given, the narrow passes would not admit a longer one.
+        const wide = ck.prompt_rows;
         ck.prompt_rows = mini.loop.modelopt_prompt_rows;
-        report = try search(a, &ck, before, weight_check - host_savings, selected);
+        const narrow = try search(a, &ck, before, weight_check - host_savings, selected);
+        const longer = (q.context orelse 0) == 0 and (narrow.maximum orelse 0) > (report.maximum orelse 0);
+        if (report.result.paging == null or longer) report = narrow else ck.prompt_rows = wide;
     }
     report.last_loop_kv = ck.last_loop_kv;
     report.host_embed = host_embed;

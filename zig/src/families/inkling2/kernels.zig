@@ -186,7 +186,7 @@ pub const Kernels = struct {
         if (pipeline) {
             const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", false);
             const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", false);
-            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm == 120);
+            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm >= 120);
             k.score = if (qk and widen) try PromptScore.load(pmod, slide_on, "qk_widen", false) else if (qk)
                 try PromptScore.load(pmod, slide_on, "qk", false)
             else if (widen)
@@ -195,7 +195,7 @@ pub const Kernels = struct {
                 null;
             if (fused) try k.enableFusedPrompt(qk, widen);
         }
-        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm == 120);
+        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm >= 120);
         if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
         return k;
     }

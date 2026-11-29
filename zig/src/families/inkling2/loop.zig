@@ -23,9 +23,11 @@ pub fn promptRowsOverride(exl3: bool) ?usize {
     return @import("sys").environment.read(?usize, "TF_INKLING2_PREFILL_ROWS", null) catch null;
 }
 
-pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32) usize {
+/// 4096 rows give discrete Blackwell cards about 5% more prefill; on unified memory (DGX Spark) they add about 1% and
+/// cost pool pages, so it keeps 2048. The planner also drops back to 2048 wherever 4096 would shorten the context.
+pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32, unified: bool) usize {
     const tier24 = (24 << 30) - (512 << 20);
-    return if (exl3 and capability >= 120 and total >= tier24) 4096 else modelopt_prompt_rows;
+    return if (exl3 and capability >= 120 and !unified and total >= tier24) 4096 else modelopt_prompt_rows;
 }
 
 pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize, balanced: bool) usize {
@@ -37,6 +39,15 @@ pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize
     const remaining = boundary - at;
     const passes = (remaining + max_rows - 1) / max_rows;
     return at + (remaining + passes - 1) / passes;
+}
+
+test "default prompt rows widen only on discrete Blackwell cards of 24 GB class and up" {
+    const gib: u64 = 1 << 30;
+    try std.testing.expectEqual(@as(usize, 4096), defaultPromptRows(true, 32 * gib, 120, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 16 * gib, 120, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 128 * gib, 121, true));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 24 * gib, 89, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(false, 32 * gib, 120, false));
 }
 
 test "balanced prompt chunks finish exactly at the next required boundary" {

@@ -295,7 +295,7 @@ pub const Kernels = struct {
             // Ordered (deterministic) sums have no wide variant; the wide tiles stay off in that mode.
             const ordered = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_ORDERED", false);
             gm = try Gm.load(batch.?, mode, false, ordered);
-            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
+            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm >= 120))
                 gm_wide = try Gm.load(batch.?, mode, true, false);
             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
