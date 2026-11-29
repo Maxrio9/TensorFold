@@ -439,6 +439,12 @@ extern "C" __global__ void __launch_bounds__(128)
     ink2l::gateDownTiles(prepared, down, zeta, rows);
 }
 
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_loop_gate_down_fused(const float* h, const float* m, const uint16_t* down, uint16_t* zeta,
+                                int rows, float eps) {
+    ink2l::gateDownFused(h, m, down, zeta, rows, eps);
+}
+
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_loop_messages_roles(
     const uint16_t* bank0, const uint16_t* bank1, const float* qm, const float* qkv, float* out, int rows, float eps) {
     ink2l::messageRoles(bank0, bank1, qm, qkv, out, rows, eps);

@@ -8,10 +8,8 @@ namespace ink2l {
 constexpr int GateCols = 2304;
 constexpr int GateChains = 256;
 
-__device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
+__device__ __forceinline__ void gateDownStore(uint16_t* zeta, int rows, const ink2gemm::Acc& acc) {
     using namespace ink2gemm;
-    Acc acc = {};
-    dot(prepared, down, rows, kRank, 2 * GateCols, acc);
 #pragma unroll
     for (int mi = 0; mi < 2; ++mi)
 #pragma unroll
@@ -21,6 +19,86 @@ __device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, ui
                 const int r = row(mi, e);
                 if (r < rows) zeta[size_t(r) * kRank + col(ni, e)] = tobf(acc[mi][ni][e]);
             }
+}
+
+__device__ void gateDownTiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
+    using namespace ink2gemm;
+    Acc acc = {};
+    dot(prepared, down, rows, kRank, 2 * GateCols, acc);
+    gateDownStore(zeta, rows, acc);
+}
+
+__device__ __forceinline__ float2 gateTileNorm(const float* h, const float* m, float eps, int lane) {
+    float2 partial = {};
+    // Emulate the eight original 32-lane warps and their final butterfly in one warp.
+    for (int chain = 0; chain < GateChains / 32; ++chain) {
+        float x = 0, y = 0;
+#pragma unroll
+        for (int i = lane + chain * 32; i < lane + chain * 32 + GateCols; i += GateChains) {
+            const float a = h[i], b = m[i];
+            x = __fmaf_rn(a, a, x);
+            y = __fmaf_rn(b, b, y);
+        }
+        x = warpSum(x);
+        y = warpSum(y);
+        if (lane == chain) partial = make_float2(x, y);
+    }
+    const float x = warpSum(partial.x), y = warpSum(partial.y);
+    return make_float2(rsqrtf(__fadd_rn(__fdiv_rn(x, float(GateCols)), eps)),
+                       rsqrtf(__fadd_rn(__fdiv_rn(y, float(GateCols)), eps)));
+}
+
+__device__ __forceinline__ void gateDownStage(ink2gemm::Stage& stage, const float* h, const float* m,
+                                             const float2* norms, const uint16_t* down, int rows, int k0) {
+    using namespace ink2gemm;
+    load(stage.b, down, 0, kRank, 2 * GateCols, k0);
+    const bool message = k0 >= GateCols;
+    const float* src = message ? m : h;
+    const int col0 = message ? k0 - GateCols : k0;
+    for (int i = threadIdx.x; i < kTile * kChunks; i += kThreads) {
+        const int r = i / kChunks, piece = i % kChunks, at = blockIdx.x * kTile + r;
+        uint16_t* dst = stage.a[r] + 8 * (piece ^ (r & 7));
+        uint4 v = {};
+        if (at < rows) {
+            const float inv = message ? norms[r].y : norms[r].x;
+            const auto* p = reinterpret_cast<const float4*>(src + size_t(at) * GateCols + col0 + piece * 8);
+            const float4 a = p[0], b = p[1];
+            v = make_uint4(uint32_t(tobf(__fmul_rn(a.x, inv))) | uint32_t(tobf(__fmul_rn(a.y, inv))) << 16,
+                           uint32_t(tobf(__fmul_rn(a.z, inv))) | uint32_t(tobf(__fmul_rn(a.w, inv))) << 16,
+                           uint32_t(tobf(__fmul_rn(b.x, inv))) | uint32_t(tobf(__fmul_rn(b.y, inv))) << 16,
+                           uint32_t(tobf(__fmul_rn(b.z, inv))) | uint32_t(tobf(__fmul_rn(b.w, inv))) << 16);
+        }
+        *reinterpret_cast<uint4*>(dst) = v;
+    }
+    tf_common::cp_commit();
+}
+
+// Fusion idea: MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold, 6e7378425b09, loop.cu, plotarmordev, Apache-2.0.
+__device__ void gateDownFused(const float* h, const float* m, const uint16_t* down, uint16_t* zeta,
+                              int rows, float eps) {
+    using namespace ink2gemm;
+    __shared__ float2 norms[kTile];
+    __shared__ __align__(16) Stage ring[2];
+    const int lane = threadIdx.x % 32;
+    for (int r = threadIdx.x / 32; r < kTile; r += kThreads / 32) {
+        const int at = blockIdx.x * kTile + r;
+        if (at >= rows) break;
+        const float2 inv = gateTileNorm(h + size_t(at) * GateCols, m + size_t(at) * GateCols, eps, lane);
+        if (lane == 0) norms[r] = inv;
+    }
+    __syncthreads();
+    Acc acc = {};
+    gateDownStage(ring[0], h, m, norms, down, rows, 0);
+    for (int k = 0, slot = 0; k < 2 * GateCols; k += kTile, slot ^= 1) {
+        if (k + kTile < 2 * GateCols) gateDownStage(ring[slot ^ 1], h, m, norms, down, rows, k + kTile);
+        else tf_common::cp_commit();
+        tf_common::cp_wait<1>();
+        __syncthreads();
+        multiply(ring[slot].a, ring[slot].b, acc);
+        __syncthreads();
+    }
+    tf_common::cp_wait<0>();
+    gateDownStore(zeta, rows, acc);
 }
 
 __device__ void gateUpTiles(const float* h, const float* m, const uint16_t* zeta,

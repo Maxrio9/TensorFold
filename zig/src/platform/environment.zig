@@ -33,14 +33,16 @@ pub const Rule = struct {
     /// The release from which the server refuses this alias, naming `flag`.
     retire: ?[]const u8 = null,
 };
-
 pub fn isReal(kind: Kind) bool {
     return kind == .real or kind == .positive_real or kind == .signed_real;
 }
 pub const rules = [_]Rule{
     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
-    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
+    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles" },
+    .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
+    .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
+    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass" },
     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
@@ -470,11 +472,9 @@ pub fn value(comptime T: type, name: [:0]const u8, raw: ?[]const u8, default: T)
     std.debug.assert(isReal(rule(name).kind) == (@typeInfo(Plain(T)) == .float) and rule(name).kind != .range and rule(name).kind != .path);
     return decode(T, (try checked(name, raw)) orelse return default);
 }
-
 fn Plain(comptime T: type) type {
     return if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
 }
-
 fn decode(comptime T: type, n: u64) T {
     return switch (@typeInfo(T)) {
         .optional => |o| decode(o.child, n),

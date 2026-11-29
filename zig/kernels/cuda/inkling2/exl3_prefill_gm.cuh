@@ -78,6 +78,50 @@ __device__ __forceinline__ uint32_t quantize_weight(const uint32_t (&lo)[4], con
     return quad_lane == 0 ? scale0 : scale1;
 }
 
+__device__ __forceinline__ uint32_t max_half2(uint32_t a, uint32_t b) {
+    uint32_t result;
+    asm("max.f16x2 %0, %1, %2;" : "=r"(result) : "r"(a), "r"(b));
+    return result;
+}
+
+__device__ __forceinline__ uint16_t pack_half2(uint32_t bits, uint32_t shift) {
+    uint16_t result;
+    asm("cvt.rn.satfinite.e4m3x2.f16x2 %0, %1;" : "=h"(result) : "r"(bits + shift));
+    return result;
+}
+
+__device__ __forceinline__ uint32_t pack_mul1(uint32_t lo, uint32_t hi, uint32_t shift, int quad_lane) {
+    const uint32_t pairs = uint32_t(pack_half2(lo, shift)) | (uint32_t(pack_half2(hi, shift)) << 16);
+    const int source = 2 * (quad_lane & 1);
+    const uint32_t even = __shfl_sync(WARP, pairs, source, 4);
+    const uint32_t odd = __shfl_sync(WARP, pairs, source + 1, 4);
+    return quad_lane < 2 ? __byte_perm(even, odd, 0x5410) : __byte_perm(even, odd, 0x7632);
+}
+
+// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125].
+__device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
+                                                int quad_lane, uint32_t& a0, uint32_t& a1) {
+    constexpr uint32_t abs = 0x7fff7fffu;
+    uint32_t max_pair = max_half2(max_half2(lo0 & abs, hi0 & abs), max_half2(lo1 & abs, hi1 & abs));
+    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 1));
+    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 2));
+    const uint32_t amax = max(max_pair & 0xffffu, max_pair >> 16);
+    // 448 = 1.75 * 2^8. Its exponent and mantissa select exactly the rounded-up E8M0 scale.
+    const int scale = (amax >> 10) + 104 + ((amax & 0x3ffu) > 0x300u);
+    // Scaling these normals up to at most 448 only raises their exponents. Neither half carries into the other.
+    const uint32_t shift = uint32_t(127 - scale) * 0x04000400u;
+    a0 = pack_mul1(lo0, hi0, shift, quad_lane);
+    a1 = pack_mul1(lo1, hi1, shift, quad_lane);
+    return scale;
+}
+
+__device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
+                                                  int quad_lane, uint32_t (&a)[4]) {
+    const int scale0 = quantize_mul1_row(lo[0], lo[2], hi[0], hi[2], quad_lane, a[0], a[2]);
+    const int scale1 = quantize_mul1_row(lo[1], lo[3], hi[1], hi[3], quad_lane, a[1], a[3]);
+    return quad_lane == 0 ? scale0 : scale1;
+}
+
 __device__ __forceinline__ void store_mx(uint8_t* data, uint8_t* scales, const float (&v)[4], int lane) {
     float amax = HAD_SCALE * fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll
@@ -173,13 +217,13 @@ __device__ __forceinline__ void decode(const uint32_t* tile, const DecodeMap& ma
     }
 }
 
-template <int MATS, bool MX>
+template <int MATS, bool MX, int Rows>
 struct Config {
     // One FP16 k16 tile per stage keeps the whole 3-stage ring within two-CTA shared memory limits.
     static constexpr int KS = MX ? 2 : 1, K = MATS == 2 ? D : I, N = MATS == 2 ? I : D;
     static constexpr int MTL = MATS, WPM = 8 / MATS, CHUNKS = NB * 12;
-    static constexpr int X_BYTES = MATS * BM * 32, W_BYTES = MATS * KS * CHUNKS * 16;
-    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? MATS * BM : 0);
+    static constexpr int X_BYTES = MATS * Rows * 32, W_BYTES = MATS * KS * CHUNKS * 16;
+    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? (MATS * Rows + 15) / 16 * 16 : 0);
     static constexpr int ER = 32, LDE = COLS + 4;
     static constexpr int EPI = MATS * ER * LDE * sizeof(float);
     static constexpr int SHARED = 3 * STAGE > EPI ? 3 * STAGE : EPI;
@@ -193,18 +237,22 @@ __device__ __forceinline__ void store_f16(uint8_t* dst, const float (&v)[4]) {
 
 __device__ __forceinline__ int swizzle(int row) { return (row >> 2) & 1; }
 
-template <int MATS, bool MX>
-__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, int pair,
+template <int MATS, bool MX, int Rows>
+__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, const int* members,
                                           const uint8_t* x, const uint32_t* w, int k2, int pairs) {
-    using C = Config<MATS, MX>;
+    using C = Config<MATS, MX, Rows>;
     const int tid = threadIdx.x;
-    if (tid < MATS * BM * 2) {
-        const int row = (tid >> 1) % BM, chunk = tid & 1;
+    constexpr int Loaders = THREADS / MATS;
+    const int mat = tid / Loaders;
+#pragma unroll
+    for (int i = tid % Loaders; i < Rows * 2; i += Loaders) {
+        const int row = i >> 1, chunk = i & 1;
+        const int pair = members[row];
         const uint8_t* src = x + (pair < 0 ? 0 : size_t(pair) * C::K * (MX ? 1 : 2) + 32 * step + 16 * chunk);
-        tf_common::cp16z(stage + (tid >> 1) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
+        tf_common::cp16z(stage + (mat * Rows + row) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
         if constexpr (MX) {
             if (chunk == 0)
-                stage[C::X_BYTES + C::W_BYTES + (tid >> 1)] =
+                stage[C::X_BYTES + C::W_BYTES + mat * Rows + row] =
                     pair < 0 ? 127 : x[size_t(pairs) * C::K + size_t(pair) * (C::K / 32) + step];
         }
     }
@@ -220,27 +268,28 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, in
     }
 }
 
-template <int MATS, bool MX>
+template <int MATS, bool MX, int Rows>
 __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap& map, int mat, int slice,
-                                         int n8, int lane, float (&acc)[MATS][8][4]) {
-    using C = Config<MATS, MX>;
-    const uint8_t* x = stage + mat * BM * 32;
+                                         int n8, int lane, float (&acc)[MATS][Rows / 8][4]) {
+    using C = Config<MATS, MX, Rows>;
+    const uint8_t* x = stage + mat * Rows * 32;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(stage + C::X_BYTES) +
                         mat * C::KS * C::CHUNKS * 4 + slice * C::MTL * map.k2 * 4;
     if constexpr (MX) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-        uint32_t a[C::MTL][4], sfa[C::MTL];
         const int g = lane >> 2, t = lane & 3;
+        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * Rows;
+        uint32_t a[C::MTL][4], sfa[C::MTL];
 #pragma unroll
         for (int m = 0; m < C::MTL; ++m) {
             uint32_t lo[4], hi[4];
             decode(w + m * map.k2 * 4, map, lo);
             decode(w + (C::CHUNKS + m * map.k2) * 4, map, hi);
-            sfa[m] = quantize_weight(lo, hi, t, a[m]);
+            if constexpr (Rows > BM) sfa[m] = quantize_mul1(lo, hi, t, a[m]);
+            else sfa[m] = quantize_weight(lo, hi, t, a[m]);
         }
-        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * BM;
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int n = 0; n < Rows / 8; ++n) {
             if (n < n8) {
                 const int row = n * 8 + g;
                 const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
@@ -257,7 +306,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
         for (int m = 0; m < C::MTL; ++m) decode(w + m * map.k2 * 4, map, a[m]);
         const int r = lane & 7, chunk = ((lane >> 3) & 1) ^ swizzle(r);
 #pragma unroll
-        for (int n = 0; n < 8; ++n) {
+        for (int n = 0; n < Rows / 8; ++n) {
             if (n < n8) {
                 uint32_t b[2];
                 qmm_frag::ldmatrix2(b, reinterpret_cast<const half*>(x + (n * 8 + r) * 32 + chunk * 16));
@@ -268,17 +317,18 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
     }
 }
 
-template <int MATS, bool MX>
+template <int MATS, bool MX, int Rows>
 __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const int* members, int cnt, int expert,
-                                        int col, int mat, int slice, int lane, const float (&acc)[MATS][8][4]) {
-    using C = Config<MATS, MX>;
+                                        int col, int mat, int slice, int lane, const float (&acc)[MATS][Rows / 8][4]) {
+    using C = Config<MATS, MX, Rows>;
     const int g = lane >> 2, t = lane & 3, warp = threadIdx.x >> 5;
 #pragma unroll
-    for (int part = 0; part < BM / C::ER; ++part) {
+    for (int part = 0; part < (Rows + C::ER - 1) / C::ER; ++part) {
         if (part * C::ER >= cnt) break;
         if (part) __syncthreads();
 #pragma unroll
         for (int n = 0; n < C::ER / 8; ++n) {
+            if (part * (C::ER / 8) + n >= Rows / 8) break;
             float* p = ep + (mat * C::ER + 8 * n + 2 * t) * C::LDE + slice * C::MTL * 16 + g;
 #pragma unroll
             for (int m = 0; m < C::MTL; ++m) {
@@ -331,9 +381,9 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const 
     }
 }
 
-template <int MATS, bool MX>
+template <int MATS, bool MX, int Rows>
 __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
-    using C = Config<MATS, MX>;
+    using C = Config<MATS, MX, Rows>;
     const int item = blockIdx.x, col = blockIdx.y;
     if (item >= a.counts[0]) return;
     const int expert = a.items[3 * item];
@@ -344,27 +394,26 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
     const int k2 = (mat ? a.k2_1 : a.k2_0)[expert];
     const uint32_t* w = (mat ? a.t1 : a.t0)[expert];
     const uint8_t* x = mat ? a.x1 : a.x0;
-    if (tid < BM) members[tid] = tid < cnt ? a.members[off + tid] : -1;
+    if (tid < Rows) members[tid] = tid < cnt ? a.members[off + tid] : -1;
     __syncthreads();
-    const int pair = members[(tid >> 1) % BM];
     const DecodeMap map(k2, lane);
     constexpr int steps = C::K / (16 * C::KS);
-    float acc[MATS][8][4] = {};
+    float acc[MATS][Rows / 8][4] = {};
     for (int stage = 0; stage < 2; ++stage) {
-        load_stage<MATS, MX>(ring + stage * C::STAGE, stage, col, pair, x, w, k2, a.pairs);
+        load_stage<MATS, MX, Rows>(ring + stage * C::STAGE, stage, col, members, x, w, k2, a.pairs);
         tf_common::cp_commit();
     }
     tf_common::cp_wait<1>();
     __syncthreads();
     for (int s = 0; s < steps; ++s) {
         if (s + 2 < steps)
-            load_stage<MATS, MX>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, pair, x, w, k2, a.pairs);
+            load_stage<MATS, MX, Rows>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, members, x, w, k2, a.pairs);
         tf_common::cp_commit();
-        mma_stage<MATS, MX>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
+        mma_stage<MATS, MX, Rows>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
         tf_common::cp_wait<1>();
         __syncthreads();
     }
-    epilogue<MATS, MX>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
+    epilogue<MATS, MX, Rows>(a, reinterpret_cast<float*>(ring), members, cnt, expert, col, mat, slice, lane, acc);
 }
 
 template <bool MX>

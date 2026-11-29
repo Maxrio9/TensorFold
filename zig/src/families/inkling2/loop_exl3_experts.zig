@@ -24,34 +24,38 @@ const Gm = struct {
     rot: cuda.Function,
     gateup: cuda.Function,
     down: cuda.Function,
+    rows: u32,
     gate_shared: u32,
     down_shared: u32,
 
     const tile = 64;
+    const wide_tile = 88;
     const cols = 128;
     const threads = 256;
 
-    fn load(image: cuda.Module, mode: GmMode) !?Gm {
+    fn load(image: cuda.Module, mode: GmMode, wide: bool) !?Gm {
         switch (mode) {
             .off => return null,
             inline else => |selected| {
                 const suffix = "_" ++ @tagName(selected);
                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
-                const gate = try image.function("tf_ink2_exl3_gm_gateup" ++ suffix);
-                const down = try image.function("tf_ink2_exl3_gm_down" ++ suffix);
-                const gate_shared = sharedBytes(2, selected);
-                const down_shared = sharedBytes(1, selected);
+                const rows: u32 = if (wide) wide_tile else tile;
+                const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
+                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else "tf_ink2_exl3_gm_down" ++ suffix);
+                const gate_shared = sharedBytes(2, selected, rows);
+                const down_shared = sharedBytes(1, selected, rows);
                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
-                return .{ .rot = rot, .gateup = gate, .down = down, .gate_shared = gate_shared, .down_shared = down_shared };
+                return .{ .rot = rot, .gateup = gate, .down = down, .rows = rows, .gate_shared = gate_shared, .down_shared = down_shared };
             },
         }
     }
 
     // Config::SHARED in exl3_prefill_gm.cuh. The FP32 epilogue reuses the three-stage ring.
-    fn sharedBytes(matrices: u32, mode: GmMode) u32 {
+    fn sharedBytes(matrices: u32, mode: GmMode, rows: u32) u32 {
         const ks: u32 = if (mode == .mxfp8) 2 else 1;
-        const scale_bytes: u32 = if (mode == .mxfp8) tile else 0;
-        return matrices * @max(3 * (tile * 32 + ks * (cols / 16) * 12 * 16 + scale_bytes), 32 * (cols + 4) * 4);
+        const data_bytes = matrices * (rows * 32 + ks * (cols / 16) * 12 * 16);
+        const scale_bytes = if (mode == .mxfp8) std.mem.alignForward(u32, rows * matrices, 16) else 0;
+        return @max(3 * (data_bytes + scale_bytes), matrices * 32 * (cols + 4) * 4);
     }
 };
 
@@ -242,6 +246,7 @@ pub const Kernels = struct {
     router: grouped.Router,
     resident: ?ex.Resident = null,
     gm: ?Gm = null,
+    gm_wide: ?Gm = null,
     mx: ?MxExperts = null,
     mx_scratch: ?*MxScratch = null,
 
@@ -255,6 +260,7 @@ pub const Kernels = struct {
         const sm = try d.currentCapability();
         var resident: ?ex.Resident = null;
         var gm: ?Gm = null;
+        var gm_wide: ?Gm = null;
         var mx: ?MxExperts = null;
         var mx_scratch: ?*MxScratch = null;
         errdefer if (mx_scratch) |scratch| scratch.destroy();
@@ -262,7 +268,9 @@ pub const Kernels = struct {
             batch = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_batch);
             const raw = @import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_GM") orelse "mxfp8";
             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
-            gm = try Gm.load(batch.?, mode);
+            gm = try Gm.load(batch.?, mode, false);
+            if (mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm == 120))
+                gm_wide = try Gm.load(batch.?, mode, true);
             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
             else
@@ -300,6 +308,7 @@ pub const Kernels = struct {
             .router = try grouped.Router.resolve(mod),
             .resident = resident,
             .gm = gm,
+            .gm_wide = gm_wide,
             .mx = mx,
             .mx_scratch = mx_scratch,
         };
@@ -357,7 +366,10 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
     const mini = l.dims == 2304 and l.width == 1152;
     if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
-        if (e.gm) |gm| return runGm(e, gm, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+        if (e.gm) |gm| {
+            const selected = if (rows >= prefill_from) e.gm_wide orelse gm else gm;
+            return runGm(e, selected, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
+        }
     }
     var c = l;
     c.act_mode = 3;
@@ -393,7 +405,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         break :blk e.mx_scratch.?.acquire(s, MxExperts.bytes);
     } else null;
     const mx = if (ptr != null) e.mx else null;
-    const tile: usize = if (mx != null) MxExperts.tile else Gm.tile;
+    const tile: usize = if (mx != null) MxExperts.tile else gm.rows;
     const items: u32 = @intCast(grouped.maxItems(pairs, l.experts + 1, tile));
     try e.router.route(s, pick, pairs, l.experts + 1, tile, plan);
     var args: launch.Args = .{};

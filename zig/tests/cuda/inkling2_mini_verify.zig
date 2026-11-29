@@ -51,7 +51,7 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
     try o.model.reset(o.stream);
     var at: usize = 0;
     while (at < prompt.len) {
-        const end = @min(at + o.model.promptRows(), prompt.len);
+        const end = ink.loop.chunkEnd(at, prompt.len, &.{}, o.model.promptRows(), o.backend.balance_prefill);
         if (std.c.getenv("TF_INKLING2_PROMPT_TRIM")) |flag| if (flag[0] == '1') {
             const keep_from = @max(at, @min(end -| 8, prompt.len -| (2047 + 8)));
             o.model.trim_tail = keep_from - at;
@@ -63,8 +63,31 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
     }
 }
 
+fn prefillPaging(gpu: check.Gpu, model: []const u8, context: u32) !ink.native.Paging {
+    const kv = @import("core").kv_pool;
+    var why: ink.capacity.ConfigWhy = .{};
+    var ck = try ink.capacity.Checkpoint.read(gpu.gpa, gpu.io, model, true, null, null, try gpu.ctx.capability(), &why);
+    const unified = (try gpu.ctx.attribute(.integrated)) != 0;
+    _ = ck.placeHostEmbed(ink.loop.hostEmbed(null, unified), unified);
+    ck.prompt_rows = ink.loop.promptRows(ck.exl3);
+    const bytes = try ck.allocationsMode(context, .fp8, true);
+    const layout: kv.Layout = .{
+        .fixed_bytes = bytes.stream(),
+        .token_bytes = bytes.global_kv_per_token,
+        .page_tokens = ink.native.page_tokens,
+        .snap_bytes = 0,
+    };
+    const count = layout.need(context, 0, ink.native.window_rows);
+    return .{
+        .layout = layout,
+        .pool = .{ .lanes = 1, .snaps = 0, .copied = 0, .pages = count },
+        .ready_bytes = bytes.weights() + bytes.state() + count * layout.pageBytes(),
+        .prompt_rows = ck.prompt_rows,
+    };
+}
+
 /// Export the last prompt position's complete target distribution for cross-build comparisons.
-pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8) !void {
+pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8, paged: bool) !void {
     const a = gpu.gpa;
     const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
     defer a.free(data);
@@ -77,7 +100,15 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
     }
     if (context == 0) return error.BadTeacherFixture;
     const draft = if (std.c.getenv("TF_T1_ORACLE_DRAFTER")) |p| std.mem.span(p) else null;
-    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = draft != null, .drafter = draft, .kv8 = true });
+    if (paged) context = @max(context, 65536);
+    const paging = if (paged) try prefillPaging(gpu, model, @intCast(context)) else null;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{
+        .context = context,
+        .drafts = paged or draft != null,
+        .drafter = draft,
+        .kv8 = true,
+        .paging = paging,
+    });
     defer loaded.deinit(loaded.ctx);
     const o = loaded.target;
     o.model.capture_taps = draft != null;
@@ -91,13 +122,39 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
     var writer = f.writer(gpu.io, &buffer);
     try writer.interface.writeInt(u32, vocab, .little);
     for (rows.value) |row| {
-        try fill(o, row.prompt_ids, true);
-        try o.stream.synchronize();
-        try live.download(0, std.mem.sliceAsBytes(logits));
+        if (paged) {
+            try pagedPrefill(gpu, loaded, row, logits);
+        } else {
+            try fill(o, row.prompt_ids, true);
+            try o.stream.synchronize();
+            try live.download(0, std.mem.sliceAsBytes(logits));
+        }
         try writer.interface.writeAll(std.mem.sliceAsBytes(logits));
         std.debug.print("PREFILL LOGITS {s} rows={d} vocab={d}\n", .{ row.id, row.prompt_ids.len, vocab });
     }
     try writer.interface.flush();
+}
+
+fn pagedPrefill(gpu: check.Gpu, loaded: ink.native.Loaded, row: Row, logits: []f32) !void {
+    const lanes = @import("lanes");
+    var request = try lanes.Stream.init(gpu.gpa, .{
+        .id = row.id,
+        .prompt = row.prompt_ids,
+        .drafts = false,
+        .max_new = @intCast(@max(256, row.generated_ids.len)),
+    });
+    defer request.deinit(gpu.gpa);
+    const b = loaded.backend;
+    defer b.release(&request);
+    while (!try b.vtable.prefill_step.?(b.ptr, &request, 0)) {}
+    const o = loaded.target;
+    const src = try o.backend.lastOf(&request);
+    try o.stream.synchronize();
+    try cuda.memory.download(gpu.d, src, std.mem.sliceAsBytes(logits));
+    const token = try b.read(try b.first(&request, row.prompt_ids.len));
+    std.debug.print("PAGED GREEDY {s} token={d}\n", .{ row.id, token });
+    for (row.generated_ids[0..row.generated_ids.len -| 1], 1..) |id, i|
+        _ = try b.read(try b.queue(&request, .{ .value = id }, row.prompt_ids.len + i));
 }
 
 pub fn run(gpu: check.Gpu, model: []const u8, drafter: []const u8, fixture: []const u8) !void {

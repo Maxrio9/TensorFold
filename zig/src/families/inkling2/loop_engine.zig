@@ -174,11 +174,10 @@ pub const Model = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat) !Model {
-        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false));
+        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false), loop.promptRows(w.c.exl3));
     }
 
-    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool) !Model {
-        const rows = loop.promptRows(w.c.exl3);
+    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool, rows: usize) !Model {
         const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
         var m: Model = .{
             .gpa = gpa,
@@ -204,10 +203,10 @@ pub const Model = struct {
     }
 
     pub fn planScratch(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer) !usize {
-        return planScratchMode(c, context, expert, false);
+        return planScratchMode(c, context, expert, false, loop.promptRows(expert != null));
     }
 
-    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool) !usize {
+    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool, rows: usize) !usize {
         const Counter = struct {
             bytes: usize = 0,
             fn alloc(self: *@This(), bytes: usize) !u64 {
@@ -216,7 +215,7 @@ pub const Model = struct {
             }
         };
         var counter: Counter = .{};
-        _ = try scratchAlloc(&counter, c, context, loop.promptRows(expert != null), expert, paged);
+        _ = try scratchAlloc(&counter, c, context, rows, expert, paged);
         return counter.bytes;
     }
 
@@ -239,7 +238,7 @@ pub const Model = struct {
             .pos = try buffers.alloc(rows * 4),
             .seg_of = try buffers.alloc(rows * 4),
             .segs = try buffers.alloc((@as(usize, 1) + @intFromBool(paged)) * max_slots * @sizeOf(attention.Seg)),
-            .tiles = try buffers.alloc(round.tile_storage * @sizeOf(attention.Tile)),
+            .tiles = try buffers.alloc(round.tileStorage(rows) * @sizeOf(attention.Tile)),
             .partial_a = try buffers.alloc(rows * h * 2),
             .partial_b = try buffers.alloc(rows * h * 2),
             .prelude = try buffers.alloc(rows * h * 2),

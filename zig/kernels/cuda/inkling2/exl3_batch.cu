@@ -66,15 +66,17 @@ extern "C" __global__ void tf_ink2_exl3_rot_mxfp8(ink2_gm::RotArgs a) {
     ink2_gm::rotate<true>(a);
 }
 
-#define INK2_GM_ENTRY(NAME, MATS, MX)                                                                  \
-    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) {    \
-        extern __shared__ __align__(16) uint8_t ring[];                                                 \
-        __shared__ int members[ink2_gm::BM];                                                           \
-        ink2_gm::project<MATS, MX>(a, ring, members);                                                   \
+#define INK2_GM_ENTRY(NAME, MATS, MX, ROWS)                                                        \
+    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) { \
+        extern __shared__ __align__(16) uint8_t ring[];                                            \
+        __shared__ int members[ROWS];                                                             \
+        ink2_gm::project<MATS, MX, ROWS>(a, ring, members);                                         \
     }
 
-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false, ink2_gm::BM)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false, ink2_gm::BM)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true, ink2_gm::BM)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true, ink2_gm::BM)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8_wide, 2, true, 88)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88)
 #undef INK2_GM_ENTRY

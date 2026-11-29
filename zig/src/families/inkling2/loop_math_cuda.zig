@@ -32,6 +32,7 @@ pub const Kernels = struct {
     gate_up_fn: cuda.Function,
     gate_up_norm: cuda.Function,
     gate_down_tiles: ?cuda.Function = null,
+    gate_down_fused: ?cuda.Function = null,
     gate_up_tiles: ?cuda.Function = null,
     project_qkv_fn: cuda.Function,
     round_bf16_fn: cuda.Function,
@@ -41,6 +42,7 @@ pub const Kernels = struct {
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
         errdefer mod.unload();
         const tiled = try d.currentCapability() >= 120;
+        const fused = tiled and try @import("sys").environment.read(bool, "TF_INKLING2_GATE_DOWN_FUSED", false);
         return .{
             .mod = mod,
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
@@ -53,6 +55,7 @@ pub const Kernels = struct {
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
             .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
+            .gate_down_fused = if (fused) try mod.function("tf_ink2_loop_gate_down_fused") else null,
             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
@@ -185,6 +188,13 @@ pub fn gateDownPrepared(
 ) !void {
     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
     const grid: u32 = @intCast(rows);
+    if (rows > 128 and c == 2304 and (state | message | down) % 16 == 0) if (k.gate_down_fused) |f| {
+        var args: cuda.Args = .{};
+        for ([_]u64{ state, message, down, zeta }) |v| args.add(v);
+        args.add(int(rows));
+        args.add(eps);
+        return go(f, s, .{ .x = (grid + 63) / 64 }, 128, &args);
+    };
     var a: cuda.Args = .{};
     for ([_]u64{ state, message, prepared }) |v| a.add(v);
     a.add(int(c));

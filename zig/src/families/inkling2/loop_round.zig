@@ -14,7 +14,14 @@ const prompt_rows = engine.prompt_rows;
 const window_rows = engine.window_rows;
 const max_tiles = attention.tileCount(prompt_rows, 4);
 const window_tiles: usize = 2; // up to 16 rows at the Mini's three query heads per KV head
-pub const tile_storage: usize = @max(2 * max_tiles, engine.max_slots * 2 * window_tiles);
+fn promptTileStride(rows: usize) usize {
+    // Retain the v3 allocation on 16 GiB cards.
+    return attention.tileCount(@max(rows, 4096), 4);
+}
+
+pub fn tileStorage(rows: usize) usize {
+    return @max(2 * promptTileStride(rows), engine.max_slots * 2 * window_tiles);
+}
 
 pub const Chain = struct {
     slot: usize,
@@ -44,8 +51,8 @@ pub const Shape = struct {
     prompt_last_pos: ?u32 = null,
 };
 
-fn tileOffset(count: usize, i: usize, kind: usize) usize {
-    return (2 * i + kind) * (if (count == 1) max_tiles else window_tiles);
+fn tileOffset(count: usize, i: usize, kind: usize, rows: usize) usize {
+    return (2 * i + kind) * (if (count == 1) promptTileStride(rows) else window_tiles);
 }
 
 fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, context: usize, slots: usize, rows_per_pass: usize, groups: [2]u32) !Shape {
@@ -60,7 +67,7 @@ fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, conte
         seen.set(chain.slot);
         if ((chain.record or chains.len > 1) and n > window_rows) return error.WindowTooWide;
         const tiles = [2]usize{ attention.tileCount(n, groups[0]), attention.tileCount(n, groups[1]) };
-        const capacity = if (chains.len == 1) max_tiles else window_tiles;
+        const capacity = if (chains.len == 1) promptTileStride(rows_per_pass) else window_tiles;
         if (tiles[0] > capacity or tiles[1] > capacity) return error.TooManyTiles;
         part.* = .{
             .slot = @intCast(chain.slot),
@@ -97,7 +104,7 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
         for (groups, 0..) |group, kind| {
             var tiles: [max_tiles]attention.Tile = undefined;
             const count = try attention.tiles(segs[i..][0..1], group, &tiles);
-            const at = tileOffset(chains.len, i, kind);
+            const at = tileOffset(chains.len, i, kind, m.promptRows());
             try m.upload(s, m.s.tiles + at * @sizeOf(attention.Tile), std.mem.sliceAsBytes(tiles[0..count]));
         }
     }
@@ -257,7 +264,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 .pos = m.s.pos + r0 * 4,
                 .seg_of = m.s.seg_of,
                 .segs = m.s.segs + (i + if (dynamic and m.pages != null) @as(usize, engine.max_slots) else 0) * @sizeOf(attention.Seg),
-                .tiles = m.s.tiles + tileOffset(shape.count, i, kind) * @sizeOf(attention.Tile),
+                .tiles = m.s.tiles + tileOffset(shape.count, i, kind, m.promptRows()) * @sizeOf(attention.Tile),
                 .n_tiles = part.tiles[kind],
                 .last_pos = @intCast(m.context - 1),
                 .sliding_prompt = lw.attn.exl3 != null and shape.count == 1 and !part.record and
@@ -401,7 +408,7 @@ fn trimLast(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, visit: @import
     try ops.rowdot(&k.glue, s, xq, lw.attn.sink, m.s.sink, tn, layer.heads.q, h, true, false);
     const empty: [prompt_rows]u32 = @splat(0);
     const tail_shape = try prepare(m, s, &.{.{ .slot = part.slot, .position = m.trim_pos + tail, .tokens = empty[0..tn] }}, 0, 0, false);
-    const tr: attention.Rows = .{ .rows = @intCast(tn), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles + tileOffset(1, 0, 1) * @sizeOf(attention.Tile), .n_tiles = tail_shape.parts[0].tiles[1], .last_pos = @intCast(m.context - 1) };
+    const tr: attention.Rows = .{ .rows = @intCast(tn), .heads = layer.heads.q, .kv_heads = layer.heads.kv, .pos = m.s.pos, .seg_of = m.s.seg_of, .segs = seg, .tiles = m.s.tiles + tileOffset(1, 0, 1, m.promptRows()) * @sizeOf(attention.Tile), .n_tiles = tail_shape.parts[0].tiles[1], .last_pos = @intCast(m.context - 1) };
     try attention.prepQOnly(&k.attn, s, tr, geometry, cfg, .{ m.s.q_raw, m.s.rel_raw }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
     try attention.relTable(&k.attn, s, tr, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
     try attention.attend(&k.attn, s, tr, geometry, stride, m.promptRows() * layer.heads.q * stride, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink, m.s.gate, m.s.attn_heads);
@@ -440,10 +447,10 @@ test "shared windows retain slot, row offset, rewind and tile shape" {
     try std.testing.expectError(error.BadLoopRows, shapeFor(&inputs, 0, 4, true, 4096, 4, prompt_rows, .{ 3, 3 }));
 }
 
-test "a 4096-row EXL3 pass fits the prepared attention tiles" {
+test "an 8192-row EXL3 pass fits the prepared attention tiles" {
     const ids: [prompt_rows]u32 = @splat(0);
     const chain: Chain = .{ .slot = 0, .position = 4096, .tokens = &ids };
-    const shape = try shapeFor(&.{chain}, ids.len - 1, 1, true, 8192, 1, prompt_rows, .{ 3, 3 });
-    try std.testing.expectEqual(@as(u16, 192), shape.parts[0].tiles[0]);
-    try std.testing.expectEqual(@as(usize, 4096), shape.rows);
+    const shape = try shapeFor(&.{chain}, ids.len - 1, 1, true, 12288, 1, prompt_rows, .{ 3, 3 });
+    try std.testing.expectEqual(@as(u16, 384), shape.parts[0].tiles[0]);
+    try std.testing.expectEqual(@as(usize, 8192), shape.rows);
 }

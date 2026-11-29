@@ -17,6 +17,58 @@ pub const cuda = [_]registry.CudaRecord{
             .{ .regs = 125, .static = 16384, .bound = 256 },
         },
     },
+    // Wider grouped MXFP8 and the fused prompt gate, nvcc 13.4.92.
+    .{
+        .launch = .{
+            .name = "inkling2_exl3_batch tf_ink2_exl3_gm_gateup_mxfp8_wide",
+            .symbol = "tf_ink2_exl3_gm_gateup_mxfp8_wide",
+            .image = "inkling2_exl3_batch",
+            .threads = 256,
+            .dynamic = 35856,
+            .min_sm = 120,
+        },
+        .usage = .{
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 128, .static = 352, .bound = 256 },
+            .{ .regs = 128, .static = 352, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{
+            .name = "inkling2_exl3_batch tf_ink2_exl3_gm_down_mxfp8_wide",
+            .symbol = "tf_ink2_exl3_gm_down_mxfp8_wide",
+            .image = "inkling2_exl3_batch",
+            .threads = 256,
+            .dynamic = 17952,
+            .min_sm = 120,
+        },
+        .usage = .{
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 123, .static = 352, .bound = 256 },
+            .{ .regs = 123, .static = 352, .bound = 256 },
+        },
+    },
+    .{
+        .launch = .{
+            .name = "inkling2_loop_math tf_ink2_loop_gate_down_fused",
+            .symbol = "tf_ink2_loop_gate_down_fused",
+            .image = "inkling2_loop_math",
+            .threads = 128,
+            .dynamic = 0,
+            .min_sm = 120,
+        },
+        .usage = .{
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 0, .static = 0 },
+            .{ .regs = 90, .static = 33280, .bound = 128 },
+            .{ .regs = 90, .static = 33280, .bound = 128 },
+        },
+    },
     .{ .launch = .{ .name = "exl3_experts tf_exl3_gateup_capped (Inkling 2)", .symbol = "tf_exl3_gateup_capped", .image = "exl3_experts", .threads = 32, .min_sm = 80 }, .usage = .{ .{ .regs = 38, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 }, .{ .regs = 40, .static = 0, .bound = 0 } }, .later_pending = true },
     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_group", .symbol = "tf_ink2x_group", .image = "inkling2_experts", .threads = 1024, .dynamic = 27648, .min_sm = 80 }, .usage = .{ .{ .regs = 28, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 36, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 }, .{ .regs = 35, .static = 144, .bound = 1024 } }, .later_pending = true },
     .{ .launch = .{ .name = "inkling2_experts tf_ink2x_rows", .symbol = "tf_ink2x_rows", .image = "inkling2_experts", .threads = 128, .min_sm = 80 }, .usage = .{ .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 156, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 }, .{ .regs = 144, .static = 32832, .bound = 128 } }, .later_pending = true },

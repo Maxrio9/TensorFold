@@ -11,6 +11,7 @@ const graph = @import("loop_graphs.zig");
 const masked_draw = @import("loop_masked_draw.zig");
 const pages = @import("loop_pages.zig");
 const prefix = @import("loop_prompt.zig");
+const loop = @import("loop.zig");
 const core = @import("core");
 const kv = core.kv_pool;
 
@@ -62,6 +63,7 @@ pub fn streamBytes(m: *const Model) u64 {
 }
 
 pub const Backend = struct {
+    balance_prefill: bool = false,
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
     m: *Model,
@@ -170,6 +172,7 @@ pub const Backend = struct {
         var meta = try cuda.DeviceBuffer.alloc(d, sizes[2]);
         errdefer meta.free();
         var b: Backend = .{ .gpa = gpa, .d = d, .m = m, .k = k, .s = s, .tokens = tokens, .logits16 = logits16, .meta = meta };
+        b.balance_prefill = m.w.c.exl3 and try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_BALANCE", false);
         try b.slotBuffers(m.n_slots);
         return b;
     }
@@ -337,13 +340,8 @@ pub const Backend = struct {
         const prompt = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        const rows_per_pass = b.m.promptRows();
-        var end = @min(prompt.len, (at / rows_per_pass + 1) * rows_per_pass);
         const mark = prefix.nextMark(l.cache.marks, at, prompt.len);
-        end = @min(end, mark);
-        for (s.reuse.marks) |reuse_at| {
-            if (reuse_at > at and reuse_at < end) end = reuse_at;
-        }
+        const end = loop.chunkEnd(at, @min(mark, prompt.len), s.reuse.marks, b.m.promptRows(), b.balance_prefill);
         const done = end == prompt.len;
         if (s.images.len == 0 and b.m.w.c.exl3 and
             (b.drafter == null or (b.m.capture_taps and b.drafter.? == .dflash2)) and
