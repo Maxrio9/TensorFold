@@ -244,6 +244,7 @@ pub const Kernels = struct {
     main: ex.Experts,
     mod: cuda.Module,
     batch: ?cuda.Module,
+    f16acc: ?cuda.Module,
     router: grouped.Router,
     moe_fused: ?fused.Kernels = null,
     resident: ?ex.Resident = null,
@@ -259,7 +260,19 @@ pub const Kernels = struct {
         errdefer mod.unload();
         var batch: ?cuda.Module = null;
         errdefer if (batch) |*image| image.unload();
+        var f16acc: ?cuda.Module = null;
+        errdefer if (f16acc) |*image| image.unload();
         const sm = try d.currentCapability();
+        const use_f16acc = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC", false);
+        if (use_f16acc and (sm == 86 or sm == 89 or sm == 120)) {
+            f16acc = try cuda.Module.load(d, cuda.kernels.inkling2_exl3_f16acc);
+            const use64 = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC_64", false);
+            const stats = try @import("sys").environment.read(bool, "TF_INKLING2_F16ACC_STATS", false);
+            main.f16acc = try f16acc.?.function(if (stats and use64) "tf_ink2_exl3_f16acc_stats64" else if (stats) "tf_ink2_exl3_f16acc_stats32" else if (use64)
+                "tf_ink2_exl3_f16acc_64"
+            else
+                "tf_ink2_exl3_f16acc_32");
+        }
         var resident: ?ex.Resident = null;
         var gm: ?Gm = null;
         var gm_wide: ?Gm = null;
@@ -314,6 +327,7 @@ pub const Kernels = struct {
             .main = main,
             .mod = mod,
             .batch = batch,
+            .f16acc = f16acc,
             .router = router,
             .moe_fused = moe_fused,
             .resident = resident,
@@ -328,6 +342,7 @@ pub const Kernels = struct {
         if (k.moe_fused) |*f| f.mod.unload();
         if (k.mx_scratch) |scratch| scratch.destroy();
         if (k.batch) |*batch| batch.unload();
+        if (k.f16acc) |*image| image.unload();
         k.mod.unload();
         k.main.unload();
     }
@@ -387,7 +402,8 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
     const mini = l.dims == 2304 and l.width == 1152;
-    if (rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
+    const use_f16acc = e.main.f16acc != null and rows >= wide_from and mini;
+    if (!use_f16acc and rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
         if (e.gm) |gm| {
             const selected = if (rows >= prefill_from) e.gm_wide orelse gm else gm;
             return runGm(e, selected, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
@@ -396,11 +412,11 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     var c = l;
     c.act_mode = 3;
     c.caps = .{ caps.gate, caps.up };
-    const large_prefill = rows >= large_prefill_from and e.main.prefill_128 != null and mini;
-    const resident = if (!large_prefill and rows >= prefill_from and mini and
+    const large_prefill = !use_f16acc and rows >= large_prefill_from and e.main.prefill_128 != null and mini;
+    const resident = if (!use_f16acc and !large_prefill and rows >= prefill_from and mini and
         bits.lo == 8 and bits.hi == 8) e.resident else null;
     // A row selects each expert at most once. A rows-sized item contains every pair for that expert.
-    const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (rows >= prefill_from and e.main.prefill != null)
+    const tile: usize = if (resident != null) rows else if (large_prefill) 128 else if (!use_f16acc and rows >= prefill_from and e.main.prefill != null)
         64
     else if (rows >= wide_from)
         32
@@ -413,7 +429,8 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         .plan = planAt(l, sc),
         .tile = tile,
         .resident = resident,
-        .vector = mini and bits.lo >= 6 and bits.hi <= 8,
+        .f16acc = use_f16acc,
+        .vector = !use_f16acc and mini and bits.lo >= 6 and bits.hi <= 8,
         .no_assignment = decode and rows * sc.slots <= grouped.small and sc.slots == 8 and e.main.live_combine != null,
     };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);

@@ -62,6 +62,7 @@ pub const Items = struct {
     resident: ?Resident = null, // one ordered item per expert
     vector: bool = false,
     no_assignment: bool = false,
+    f16acc: bool = false,
 };
 
 fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
@@ -167,6 +168,7 @@ pub const Experts = struct {
     live_combine: ?Function = null,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
     x3ld: ?VectorLoads = null,
+    f16acc: ?Function = null,
     short: ?Function = null, // tf_exl3_grouped_short_2: 8-member items by 128 columns, mul1
     prefill_128: ?Function = null, // 128-member items, shared gate/up and down
     prefill: ?Function = null, // tf_exl3_grouped_prefill_2: 64-member gate/up items by 64 columns, mul1
@@ -274,7 +276,7 @@ pub const Experts = struct {
         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
         const vector = if (use_vector) e.x3ld else null;
-        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+        const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,

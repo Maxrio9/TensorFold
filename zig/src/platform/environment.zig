@@ -43,6 +43,9 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
     .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
     .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass" },
+    .{ .name = "TF_INKLING2_F16ACC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental FP16 expert accumulators)" },
+    .{ .name = "TF_INKLING2_F16ACC_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (report FP16 accumulator peaks; diagnostic)" },
+    .{ .name = "TF_INKLING2_F16ACC_64", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; fold every 64 K elements)" },
     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
@@ -595,7 +598,6 @@ pub fn refusal(a: std.mem.Allocator, environment: anytype, flags: Flags) !?[]con
     }
     return null;
 }
-
 pub const Process = struct {
     pub fn get(_: Process, name: [:0]const u8) ?[]const u8 {
         return sys.getenv(name);

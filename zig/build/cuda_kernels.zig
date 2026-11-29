@@ -169,6 +169,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "ricursive", .flags = glue }, // ours: Ripple's glue (embed, add-norms, output gate, FFN activation), glue.metal step for step
     .{ .name = "ricursive_prep", .flags = glue }, // ours: Ripple's attention prep (q/k head norms, RoPE, K and V into rings or pages)
     .{ .name = "inkling2_experts", .src = "inkling2/experts", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // ours: Inkling 2's grouped experts
+    .{ .name = "inkling2_exl3_f16acc", .src = "inkling2/exl3_f16acc", .flags = &.{"-O3"}, .min_sm = 80 },
     .{ .name = "inkling2_exl3_batch", .src = "inkling2/exl3_batch", .flags = &.{"-O3"}, .arch_specific = true, .min_sm = 120 },
     .{ .name = "inkling2_exl3_moe", .src = "inkling2/exl3_moe_fused", .flags = &.{ "-O3", "-std=c++20" }, .arch_specific = true, .min_sm = 80 },
     .{ .name = "inkling2_modelopt", .src = "inkling2/modelopt", .flags = &.{ "-O3", "--expt-relaxed-constexpr" } }, // Mini packed experts on BF16 activations

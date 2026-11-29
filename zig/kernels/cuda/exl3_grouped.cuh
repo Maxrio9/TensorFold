@@ -1,4 +1,6 @@
 // The grouped EXL3 experts' projection (tf_exl3_grouped_*), shared with the contract's baseline and planted faults.
+
+// FP16 folding: ExLlamaV3 b66aafc, hgemm_f16acc.cu, turboderp, MIT.
 #pragma once
 
 #include <cstdint>
@@ -7,6 +9,8 @@
 #include "exl3_decode.cuh"
 
 namespace tf_exl3 {
+
+static __device__ unsigned int f16acc_peak = 0;
 
 // One projection's grouped arguments; the fields must stay in launch.zig add order.
 struct GroupedArgs {
@@ -27,11 +31,11 @@ struct GroupedArgs {
 enum Load : int { PLAIN = 0, AHEAD = 1, SKIP = 2, STALE = 3, VECTOR = 4 };
 
 // One warp's k tiles [kt0, kt0 + nkt) of an expert matrix for MT 16-member tiles: per-lane loads, the shared decode.
-template <int CB, int K2, int NT, int LOAD, int MT = 1>
+template <int CB, int K2, int NT, int LOAD, int MT = 1, int FLUSH = 0, bool STATS = false>
 __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt0, int nkt, int nt0,
                                            const half* (&x0)[MT], const half* (&x1)[MT],
                                            const int (&r0)[MT], const int (&r1)[MT], int lane,
-                                           float (&acc)[MT][NT][2][4]) {
+                                           float (&acc)[MT][NT][2][4], float& peak) {
     constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
     bool ok0[MT], ok1[MT];
 #pragma unroll
@@ -39,6 +43,7 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
         ok0[m] = r0[m] >= 0;
         ok1[m] = r1[m] >= 0;
     }
+    uint32_t hacc[MT][NT][2][2] = {};
     const size_t kstride = (size_t)ntiles * TW;
     const uint32_t* tb = T + (size_t)kt0 * kstride + (size_t)nt0 * TW;
     uint32_t nx[NT][LW];  // the next tile's words, in flight while this one decodes
@@ -77,8 +82,36 @@ __device__ __forceinline__ void warp_tiles(const uint32_t* T, int ntiles, int kt
             decode_lane<K2, CB>(w[j], lane, b0, b1);
 #pragma unroll
             for (int m = 0; m < MT; ++m) {
-                mma16816(acc[m][j][0], a[m], b0);
-                mma16816(acc[m][j][1], a[m], b1);
+                if constexpr (FLUSH == 0) {
+                    mma16816(acc[m][j][0], a[m], b0);
+                    mma16816(acc[m][j][1], a[m], b1);
+                } else {
+                    const uint32_t* b[2] = {b0, b1};
+#pragma unroll
+                    for (int h = 0; h < 2; ++h) {
+                        auto& d = hacc[m][j][h];
+                        asm volatile("mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 "
+                                     "{%0,%1}, {%2,%3,%4,%5}, {%6,%7}, {%0,%1};"
+                                     : "+r"(d[0]), "+r"(d[1])
+                                     : "r"(a[m][0]), "r"(a[m][1]), "r"(a[m][2]), "r"(a[m][3]),
+                                       "r"(b[h][0]), "r"(b[h][1]));
+                        if constexpr (STATS) {
+                            const float2 v0 = __half22float2(*reinterpret_cast<half2*>(&d[0]));
+                            const float2 v1 = __half22float2(*reinterpret_cast<half2*>(&d[1]));
+                            const float v[4] = {v0.x, v0.y, v1.x, v1.y};
+#pragma unroll
+                            for (int c = 0; c < 4; ++c)
+                                peak = isnan(v[c]) ? INFINITY : fmaxf(peak, fabsf(v[c]));
+                        }
+                        if ((i + 1) % FLUSH == 0 || i + 1 == nkt) {
+                            const float2 lo = __half22float2(*reinterpret_cast<half2*>(&d[0]));
+                            const float2 hi = __half22float2(*reinterpret_cast<half2*>(&d[1]));
+                            acc[m][j][h][0] += lo.x; acc[m][j][h][1] += lo.y;
+                            acc[m][j][h][2] += hi.x; acc[m][j][h][3] += hi.y;
+                            d[0] = d[1] = 0;
+                        }
+                    }
+                }
             }
         }
     }
@@ -168,7 +201,7 @@ __device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int 
 }
 
 // Program (expert u, n block, split, member tile): 16 MT members times W_q over the split's K range, in warp order.
-template <int CB, int NT, int W, int LOAD, int MT = 1>
+template <int CB, int NT, int W, int LOAD, int MT = 1, int FLUSH = 0, bool STATS = false>
 __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nblock, int zz) {
     if (u >= a.ucount[0]) return;
     constexpr int M = 16 * MT;  // members a program
@@ -222,6 +255,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
 #pragma unroll
                 for (int c = 0; c < 4; ++c) acc[m][i][h][c] = 0.f;
 
+    float peak = 0.f;
     __shared__ __align__(16) float red[W][M][NT * 16];
     if constexpr (LOAD == VECTOR) {
         __shared__ __align__(16) uint32_t stages[W][NT * tile_words<8>()];
@@ -236,7 +270,7 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
         switch (k2) {
 #define TF_EXL3X_CASE(K2_)                                                                                   \
         case K2_:                                                                                                \
-            warp_tiles<CB, K2_, NT, LOAD, MT>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc);       \
+            warp_tiles<CB, K2_, NT, LOAD, MT, FLUSH, STATS>(T, NTILES, kt0, per_warp, nt0, x0, x1, r0, r1, lane, acc, peak);       \
             break;
             TF_EXL3X_CASE(2)
             TF_EXL3X_CASE(3)
@@ -259,6 +293,14 @@ __device__ __forceinline__ void grouped_body(const GroupedArgs a, int u, int nbl
         }
     }
 
+    if constexpr (STATS) {
+#pragma unroll
+        for (int delta = 16; delta > 0; delta >>= 1) peak = fmaxf(peak, __shfl_down_sync(0xffffffffu, peak, delta));
+        if (lane == 0) {
+            const unsigned int bits = __float_as_uint(peak);
+            if (atomicMax(&f16acc_peak, bits) < bits) printf("F16ACC_PEAK %.9g\n", peak);
+        }
+    }
 #pragma unroll
     for (int m = 0; m < MT; ++m)
 #pragma unroll
