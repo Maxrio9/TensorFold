@@ -57,6 +57,14 @@ const sliding_prompt_shapes = [_]c.Shape{
     .{ .rows = 129, .n = n_out, .k = 1373 },
     .{ .rows = 257, .n = n_out, .k = 3105 },
 };
+const fused_global_shapes = [_]c.Shape{
+    .{ .rows = 129, .n = n_out, .k = 129 },
+    .{ .rows = 257, .n = n_out, .k = 2048 },
+};
+const fused_slide_shapes = [_]c.Shape{
+    .{ .rows = 129, .n = n_out, .k = 1373 },
+    .{ .rows = 257, .n = n_out, .k = 3105 },
+};
 const fold_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 128, .n = n_out, .k = 300000 }, .{ .rows = 70, .n = n_out, .k = 16390 }, .{ .rows = 2, .n = n_out, .k = 1048576 } };
 const split_shapes = [_]c.Shape{ .{ .rows = 16, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 8, .n = n_out, .k = 1048576 }, .{ .rows = 64, .n = n_out, .k = 70000 }, .{ .rows = 33, .n = n_out, .k = 1030 } };
 const prompt_shapes = [_]c.Shape{ .{ .rows = 130, .n = n_out, .k = 20000 }, .{ .rows = 1, .n = n_out, .k = 1048576 }, .{ .rows = 2048, .n = n_out, .k = 2048 }, .{ .rows = 2048, .n = n_out, .k = 18432 }, .{ .rows = 256, .n = n_out, .k = 1048576 } };
@@ -114,6 +122,7 @@ pub const Attn = struct {
     fp8: bool = false,
     prefetch: bool = false,
     paged: bool = false,
+    fused_bias: bool = false,
     shape: c.Shape = undefined,
     fill: g.Fill = .random,
     layer: K.Layer = undefined,
@@ -130,7 +139,7 @@ pub const Attn = struct {
     tol: []f64 = &.{},
     dev: Dev = .{},
 
-    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
+    const Dev = struct { q: u64 = 0, q_run: u64 = 0, kc: u64 = 0, vc: u64 = 0, tab: u64 = 0, tab_run: u64 = 0, rel: u64 = 0, proj: u64 = 0, sink: u64 = 0, sink_run: u64 = 0, gate: u64 = 0, pos: u64 = 0, seg_of: u64 = 0, segs: u64 = 0, tiles: u64 = 0, po: u64 = 0, pml: u64 = 0, out: u64 = 0, base: u64 = 0 };
 
     pub fn deinit(self: *Attn) void {
         self.free();
@@ -194,6 +203,11 @@ pub const Attn = struct {
             s.tiles = @splat(.{});
             s.replaces = null;
         }
+        if (self.fused_bias) {
+            s.name = if (self.paged) "inkling2 attn fused relative paged global" else "inkling2 attn fused relative sliding";
+            s.served = if (self.paged) &fused_global_shapes else &fused_slide_shapes;
+            s.replaces = if (self.paged) "inkling2 attn paged FP8 prompt" else slide_prompt_fp8_name;
+        }
         return .{ .spec = s, .ctx = self, .vt = &vt, .control = if (self.plant == .none) null else .shapes };
     }
 
@@ -208,7 +222,13 @@ pub const Attn = struct {
     }
 
     /// Two streams for decode windows (2..128 rows; the second at half the context), else one; prompt: one.
-    pub fn prepare(self: *Attn, shape: c.Shape, fill: g.Fill, seed: u64) !bool {
+    pub fn prepare(self: *Attn, requested: c.Shape, fill: g.Fill, seed: u64) !bool {
+        var shape = requested;
+        if (self.fused_bias and shape.rows < 129) {
+            // The generic gates request small probes; append rows so the probe still exercises fused attention.
+            shape.k += 129 - shape.rows;
+            shape.rows = 129;
+        }
         if (shape.n != n_out or shape.rows == 0 or shape.k < shape.rows) return false;
         if (self.path == .split and shape.rows > K.split_rows) return false;
         self.free();
@@ -265,7 +285,7 @@ pub const Attn = struct {
         d.po = try self.rig.scratch(parts * D * 4);
         d.pml = try self.rig.scratch(parts * 8);
         d.out = try self.rig.output(rows * n_out * 2);
-        if (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt))
+        if (self.fused_bias or (!self.paged and (self.prefetch or self.path == .split or self.path == .prompt)))
             d.base = try self.rig.scratch(rows * n_out * 2);
         return true;
     }
@@ -344,12 +364,17 @@ pub const Attn = struct {
             for (self.vc[slot * D ..][0..D], x, 0..) |*o, v, dd| o.* = ref.bits(if (stress) periodic(slot % ring, if (self.fp8) 0 else col0 + dd, if (self.fp8) 1 else 8) else v * inv);
         }
         var proj: [ref.d_rel * ref.extent]f64 = undefined;
-        for (&proj) |*p| p.* = ref.rn(rng.floatNorm(f64) * 0.5);
+        for (&proj) |*p| p.* = if (self.fused_bias) dyadic(rng) else ref.rn(rng.floatNorm(f64) * 0.5);
+        const state: []u16 = if (self.fused_bias) try a.alloc(u16, rows * heads * ref.d_rel) else &.{};
+        defer a.free(state);
         var rel: [ref.d_rel]f64 = undefined;
         for (0..rows * heads) |rh| {
             for (&rel) |*v| v.* = rng.floatNorm(f64);
             const f = ref.clipFactor(&rel, ref.rel_clip);
-            for (&rel) |*v| v.* = ref.rn(v.* * f);
+            for (&rel, 0..) |*v, j| {
+                v.* = if (!self.fused_bias) ref.rn(v.* * f) else if (stress) 0 else dyadic(rng);
+                if (self.fused_bias) state[rh * ref.d_rel + j] = ref.bits(v.*);
+            }
             for (self.tab[rh * ref.extent ..][0..ref.extent], 0..) |*o, dd| {
                 var acc: f64 = 0;
                 for (rel, 0..) |rv, j| acc += rv * proj[j * ref.extent + dd];
@@ -358,6 +383,17 @@ pub const Attn = struct {
             self.sink[rh] = if (stress) 0xff80 else ref.bits(8 + 16 * rng.float(f64));
             for (self.gate[rh * D ..][0..D]) |*o| o.* = ref.bits(if (stress) 32 else rng.floatNorm(f64) * 2);
         }
+        if (self.fused_bias) {
+            var words: [ref.d_rel * ref.extent]u16 = undefined;
+            for (&words, proj) |*w, v| w.* = ref.bits(v);
+            self.dev.proj = try self.rig.input(std.mem.sliceAsBytes(&words));
+            self.dev.rel = try self.rig.input(std.mem.sliceAsBytes(state));
+        }
+    }
+
+    // The 16 products sum exactly in FP32 in both the serial and MMA accumulators.
+    fn dyadic(rng: std.Random) f64 {
+        return @as(f64, @floatFromInt(@as(i16, rng.intRangeAtMost(u8, 0, 16)) - 8)) / 8;
     }
 
     /// NaN q, a +inf sink, both gate infinities, +inf in a key and +inf, -inf in values every row of stream 0 sees.
@@ -415,10 +451,11 @@ pub const Attn = struct {
     }
 
     /// kernels.attend as the forward calls it; `path` picks its branch through `streams` and the partial room.
-    fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64, prefetch: bool) !void {
+    fn launch(self: *Attn, path: Path, q: u64, tab: u64, sink: u64, out: u64, prefetch: bool, fused_bias: bool) !void {
         const d = self.dev;
         var r: K.Rows = .{ .rows = @intCast(self.shape.rows), .heads = heads, .kv_heads = kv, .pos = d.pos, .seg_of = d.seg_of, .segs = d.segs, .tiles = d.tiles, .n_tiles = self.n_tiles, .last_pos = @intCast(self.shape.k - 1), .streams = @intCast(self.streams) };
         r.decode = prefetch;
+        if (fused_bias) r.relative = .{ .state = d.rel, .projection = d.proj };
         const stride = K.slotsFor(self.layer, self.shape.k);
         var slots: usize = 0; // no partial room for sub-chunks: global calls take the fold or the prompt kernel
         switch (path) {
@@ -433,14 +470,14 @@ pub const Attn = struct {
     }
 
     pub fn run(self: *Attn) !void {
-        try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch);
+        try self.launch(self.path, self.dev.q_run, self.dev.tab_run, self.dev.sink_run, self.dev.out, self.prefetch, self.fused_bias);
         try self.rig.s.synchronize();
     }
 
     /// The reference launch on the identical inputs: synchronous chunks for prefetch, fold for split and prompt.
     pub fn replaced(self: *Attn) ![]const u8 {
-        const path = if (self.prefetch) self.path else .fold;
-        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, false);
+        const path = if (self.prefetch or self.fused_bias) self.path else .fold;
+        try self.launch(path, self.dev.q, self.dev.tab, self.dev.sink, self.dev.base, false, false);
         return self.rig.bytes(self.dev.base, self.count() * 2);
     }
 

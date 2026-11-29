@@ -29,7 +29,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-paged-contract"))
         return pagedContract(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-slide-contract"))
-        return slideContract(gpu);
+        return promptContract(gpu, false);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-fused-bias-contract"))
+        return promptContract(gpu, true);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-head-contract"))
         return headContract(gpu);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-teacher"))
@@ -143,7 +145,7 @@ fn cacheContract(gpu: check.Gpu) !void {
     try check.expect(tally.kernels == 6 and tally.problems() == 0, "Mini FP8 KV contract", .{});
 }
 
-fn slideContract(gpu: check.Gpu) !void {
+fn promptContract(gpu: check.Gpu, fused: bool) !void {
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();
     var kernels: std.ArrayList(gates.Kernel) = .empty;
@@ -152,11 +154,13 @@ fn slideContract(gpu: check.Gpu) !void {
     try set.init(gpu, stream, gpu.gpa, &kernels);
     defer set.deinit();
     const rows = @import("contract_inkling2_attn_rows.zig");
-    @import("contract_after.zig").keep(&kernels, &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name });
+    const names: []const []const u8 = if (fused) &.{"inkling2 attn fused relative"} else &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name };
+    @import("contract_after.zig").keep(&kernels, names);
     var tally: gates.Tally = .{};
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
-    std.debug.print("MINI SLIDING PROMPT CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
-    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini sliding prompt contract", .{});
+    const title = if (fused) "FUSED RELATIVE BIAS" else "SLIDING PROMPT";
+    std.debug.print("MINI {s} CONTRACT {d}/{d} kernels, {d} problems\n", .{ title, tally.passed, tally.kernels, tally.problems() });
+    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini prompt contract", .{});
 }
 
 fn pagedContract(gpu: check.Gpu) !void {

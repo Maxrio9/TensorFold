@@ -1,0 +1,10 @@
+//! Inkling 2 Mini CUDA prompt attention settings.
+const Rule = @import("environment.zig").Rule;
+
+pub const rules = [_]Rule{
+    .{ .name = "TF_INKLING2_PROMPT_REL_BIAS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; compute the relative bias inside Mini FP8 prompt attention)" },
+    .{ .name = "TF_INKLING2_REL_TABLE_TILED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 on sm_120; tile the Mini relative-bias table producer)" },
+    .{ .name = "TF_INKLING2_PROMPT_GRID_TRIM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120; bound the global Mini prompt grid by live chunks)" },
+    .{ .name = "TF_INKLING2_PROMPT_FP8_QK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use lossy FP8 QK in Mini prompt attention)" },
+    .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; use native paired BF16 widening in Mini FP8 prompt attention)" },
+};

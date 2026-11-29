@@ -131,7 +131,7 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
     }
 }
 
-#if __CUDA_ARCH__ == 1210
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_tiles(
     const uint16_t* rel, const uint16_t* proj, uint16_t* tab, int head_rows) {
     constexpr int Rows = 8, Dists = 256;

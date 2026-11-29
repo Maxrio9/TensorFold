@@ -1,6 +1,7 @@
 //! Inkling 2's attention kernels (inkling2/attention.cu): the launch plan's geometry and the four launches.
 const std = @import("std");
 const cuda = @import("cuda");
+const environment = @import("sys").environment;
 
 pub const head_dim = 128;
 pub const d_rel = 16;
@@ -22,6 +23,7 @@ pub const prompt_threads = 256;
 pub const prompt_shared_fp8 = 2 * tile_keys * head_dim * 2;
 pub const prompt_shared = 3 * prompt_shared_fp8;
 const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * head_dim * 2;
+const fused_shared = pipeline_shared + (2 * d_rel * 128 + 8 * 16 * 88) * @sizeOf(u16);
 pub const sliding_prompt_min_rows = 64;
 pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
 
@@ -95,6 +97,21 @@ pub fn partialBytes(rows: usize, heads: u32, n_chunks: u32) usize {
     return rows * heads * n_chunks * (head_dim * 4 + 8);
 }
 
+const PromptScore = struct {
+    global: cuda.Function,
+    sliding: ?cuda.Function,
+
+    fn load(m: cuda.Module, slide: bool, comptime suffix: []const u8, fused: bool) !PromptScore {
+        const global = try m.function("tf_ink2_attn_prompt_fp8_" ++ suffix);
+        const sliding = if (slide) try m.function("tf_ink2_attn_slide_fp8_" ++ suffix) else null;
+        const shared: u32 = if (fused) fused_shared else pipeline_shared;
+        try global.allowDynamicShared(shared);
+        if (sliding) |f| try f.allowDynamicShared(shared);
+        return .{ .global = global, .sliding = sliding };
+    }
+};
+
+// MiaAI Lab, Apache-2.0, MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold patch 0024, 98c2e59e, this file.
 pub const Kernels = struct {
     mod: cuda.Module,
     prep: cuda.Function,
@@ -113,6 +130,9 @@ pub const Kernels = struct {
     attn_prompt_pipeline: ?cuda.Function = null,
     attn_slide_pipeline: ?cuda.Function = null,
     attn_slide: ?[2]cuda.Function = null,
+    score: ?PromptScore = null,
+    fused_score: ?PromptScore = null,
+    trim_prompt_grid: bool = false,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -123,14 +143,14 @@ pub const Kernels = struct {
         const attn_prompt = try pmod.function("tf_ink2_attn_prompt");
         try attn_prompt.allowDynamicShared(prompt_shared);
         const attn_prompt_fp8 = try pmod.function("tf_ink2_attn_prompt_fp8");
-        const slide_on = try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_SLIDE", true);
+        const slide_on = try environment.read(bool, "TF_INKLING2_PREFILL_SLIDE", true);
         const attn_slide: ?[2]cuda.Function = if (slide_on) .{
             try pmod.function("tf_ink2_attn_slide"),
             try pmod.function("tf_ink2_attn_slide_fp8"),
         } else null;
         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
         const sm = try d.currentCapability();
-        const tiled = sm == 121;
+        const tiled = sm == 121 or (sm == 120 and try environment.read(bool, "TF_INKLING2_REL_TABLE_TILED", false));
         const pipeline = sm >= 120;
         var k: Kernels = .{
             .mod = mod,
@@ -152,8 +172,33 @@ pub const Kernels = struct {
         };
         if (k.attn_prompt_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
         if (k.attn_slide_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
-        if (try @import("sys").environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
+        if (pipeline) {
+            const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", false);
+            const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", false);
+            const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm == 120);
+            k.score = if (qk and widen) try PromptScore.load(pmod, slide_on, "qk_widen", false) else if (qk)
+                try PromptScore.load(pmod, slide_on, "qk", false)
+            else if (widen)
+                try PromptScore.load(pmod, slide_on, "widen", false)
+            else
+                null;
+            if (fused) try k.enableFusedPrompt(qk, widen);
+        }
+        k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm == 120);
+        if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
         return k;
+    }
+
+    pub fn enableFusedPrompt(k: *Kernels, qk: bool, widen: bool) !void {
+        const slide = k.attn_slide != null;
+        k.fused_score = if (qk and widen)
+            try PromptScore.load(k.pmod, slide, "rel_qk_widen", true)
+        else if (qk)
+            try PromptScore.load(k.pmod, slide, "rel_qk", true)
+        else if (widen)
+            try PromptScore.load(k.pmod, slide, "rel_widen", true)
+        else
+            try PromptScore.load(k.pmod, slide, "rel", true);
     }
 
     pub fn enableFp8Prefetch(k: *Kernels) !void {
@@ -186,6 +231,8 @@ pub const Rows = struct {
     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
     sliding_prompt: bool = false,
     decode: bool = false,
+    prompt_last_pos: ?u32 = null,
+    relative: ?struct { state: u64, projection: u64 } = null,
 };
 
 fn int(x: anytype) c_int {
@@ -258,21 +305,35 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
 
 /// Attention into chunk partials (`stride` a row and head; a split call's sub-chunks), then the ordered merge.
 pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, slots: usize, q: u64, kv: Cache, tab: u64, part_o: u64, part_ml: u64, sink: u64, gate: u64, out: u64) !void {
-    if (slotsFor(l, r.last_pos + 1) > stride) return error.Inkling2Partials;
+    const last = if (r.decode) null else r.prompt_last_pos;
+    const z = slotsFor(l, (last orelse r.last_pos) + 1);
+    if (z > stride) return error.Inkling2Partials;
     const scale: f32 = 1.0 / @sqrt(@as(f32, head_dim));
     const pipeline = kv.format == .fp8 and !r.decode and r.rows >= 64;
-    if (r.sliding_prompt and l.window != 0 and r.streams == 1) {
+    const sliding = l.window != 0 and r.sliding_prompt and k.attn_slide != null;
+    const prompt = r.streams == 1 and (sliding or (l.window == 0 and !split(r, stride, slots)));
+    const eligible = pipeline and prompt and r.relative != null;
+    const fused = eligible and r.rows > 128 and r.heads / r.kv_heads >= 3 and k.fused_score != null;
+    const variant = if (fused) k.fused_score else if (eligible) k.score else null;
+    const variant_shared: u32 = if (fused) fused_shared else pipeline_shared;
+    const bias_input = if (fused) r.relative.?.state else tab;
+    if (!fused) if (r.relative) |rel| try relTable(k, s, r, rel.state, rel.projection, tab);
+    if (sliding and r.streams == 1) {
         if (k.attn_slide) |slide| {
             const fp8 = kv.format == .fp8;
             var p: cuda.Args = .{};
-            for ([_]u64{ q, kv.k, kv.v, tab, r.segs, sink, gate, out }) |v| p.add(v);
+            for ([_]u64{ q, kv.k, kv.v, bias_input, r.segs, sink, gate, out }) |v| p.add(v);
             for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk }) |v| p.add(int(v));
             p.add(scale);
-            if (pipeline) if (k.attn_slide_pipeline) |f| {
-                const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
-                return goShared(f, s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, pipeline_shared, &p);
-            };
             const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
+            const grid: cuda.Dim3 = .{ .x = blocks, .y = r.kv_heads };
+            if (variant) |v| {
+                p.add(r.relative.?.projection);
+                return goShared(v.sliding.?, s, grid, prompt_threads, variant_shared, &p);
+            }
+            if (pipeline) if (k.attn_slide_pipeline) |f| {
+                return goShared(f, s, grid, prompt_threads, pipeline_shared, &p);
+            };
             return goShared(slide[@intFromBool(fp8)], s, .{ .x = blocks, .y = r.kv_heads }, prompt_threads, if (fp8) prompt_shared_fp8 else prompt_shared, &p);
         }
     }
@@ -295,15 +356,21 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         try chunkAttention(k, s, r, kv, slots_rh, &a);
     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
         var p: cuda.Args = .{};
-        for ([_]u64{ q, kv.k, kv.v, tab, r.segs, part_o, part_ml }) |v| p.add(v);
+        for ([_]u64{ q, kv.k, kv.v, bias_input, r.segs, part_o, part_ml }) |v| p.add(v);
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| p.add(int(v));
         p.add(scale);
         const fast = if (pipeline) k.attn_prompt_pipeline else null;
         const blocks = std.math.divCeil(u32, r.rows * (r.heads / r.kv_heads), prompt_pairs) catch unreachable;
         const fp8 = kv.format == .fp8;
-        const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
-        const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
-        try goShared(f, s, .{ .x = blocks, .y = r.kv_heads, .z = stride }, prompt_threads, shared, &p);
+        const grid: cuda.Dim3 = .{ .x = blocks, .y = r.kv_heads, .z = if (k.trim_prompt_grid and last != null) z else stride };
+        if (variant) |v| {
+            p.add(r.relative.?.projection);
+            try goShared(v.global, s, grid, prompt_threads, variant_shared, &p);
+        } else {
+            const f = fast orelse if (fp8) k.attn_prompt_fp8 else k.attn_prompt;
+            const shared: u32 = if (fast != null) pipeline_shared else if (fp8) prompt_shared_fp8 else prompt_shared;
+            try goShared(f, s, grid, prompt_threads, shared, &p);
+        }
     } else { // a block a chunk, its sub-chunks folded in order
         for ([_]u32{ r.heads, r.kv_heads, l.ring, l.chunk, 0, stride }) |v| a.add(int(v));
         a.add(scale);

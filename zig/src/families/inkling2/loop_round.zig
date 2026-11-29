@@ -41,6 +41,7 @@ pub const Shape = struct {
     taps: bool,
     decode: bool = false,
     lazy_k: u8 = 0,
+    prompt_last_pos: ?u32 = null,
 };
 
 fn tileOffset(count: usize, i: usize, kind: usize) usize {
@@ -75,11 +76,13 @@ fn shapeFor(chains: []const Chain, head0: usize, heads: usize, taps: bool, conte
     return shape;
 }
 
-/// Stage all inputs before capture or replay. Positions and token IDs do not key a graph.
+/// Stage inputs for a prompt or decode. Only an uncaptured prompt carries its last position on the host.
 pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, heads: usize, taps: bool) !Shape {
     const c = m.w.c.text;
     const groups = [2]u32{ c.local.q / c.local.kv, c.global.q / c.global.kv };
-    const shape = try shapeFor(chains, head0, heads, taps, m.context, m.n_slots, m.promptRows(), groups);
+    var shape = try shapeFor(chains, head0, heads, taps, m.context, m.n_slots, m.promptRows(), groups);
+    if (chains.len == 1 and !chains[0].record)
+        shape.prompt_last_pos = @intCast(chains[0].position + chains[0].tokens.len - 1);
     var ids: [prompt_rows]i32 = undefined;
     var pos: [prompt_rows]i32 = undefined;
     const seg_of: [prompt_rows]i32 = @splat(0);
@@ -117,6 +120,7 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
 pub fn prepareDecode(m: *Model, s: cuda.Stream, chains: []const Chain, heads: usize, taps: bool, lazy_k: u8) !Shape {
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
+    shape.prompt_last_pos = null;
     if (m.lazy_head) |head| {
         const max_heads: usize = if (lazy_k == 1) 16 else @import("loop_lazy_head.zig").max_rows;
         if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
@@ -259,10 +263,16 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 .sliding_prompt = lw.attn.exl3 != null and shape.count == 1 and !part.record and
                     part.rows >= attention.sliding_prompt_min_rows,
                 .decode = shape.decode and m.w.c.exl3,
+                .prompt_last_pos = shape.prompt_last_pos,
+                .relative = if (shape.prompt_last_pos != null and lw.attn.exl3 != null)
+                    .{ .state = m.s.rel_prepared, .projection = lw.attn.rel_proj }
+                else
+                    null,
             };
             const cache = m.cacheOf(visit.cache_slot);
             try attention.prep(&k.attn, s, r, geometry, prep, .{ m.s.q_raw + q_off, m.s.k_conv + kv_off, m.s.v_conv + kv_off, m.s.rel_raw + rel_off }, .{ lw.attn.q_scale, lw.attn.rel_scale }, m.s.q_prepared, m.s.rel_prepared, cache);
-            try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
+            if (r.relative == null)
+                try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + head_off, m.s.gate + q_off, m.s.attn_heads + q_off);
         }
         if (lw.attn.exl3) |a|

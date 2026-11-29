@@ -61,7 +61,7 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
             return .{ .d = drv, .handle = @ptrFromInt(i) };
         }
     };
-    const kern: k.Kernels = .{
+    var kern: k.Kernels = .{
         .mod = .{ .d = &d, .handle = null },
         .pmod = .{ .d = &d, .handle = null },
         .prep = fun.of(&d, 1),
@@ -131,6 +131,25 @@ test "inkling2 kernels: one decode row at 1M splits 64 chunks into sub-chunks fo
     try k.attend(&kern, s, decode, l, 64, all, 0, .{ .k = 0, .v = 0 }, 0, 0, 0, 0, 0, 0);
     try t.expectEqual(launches + 2, Fake.count);
     try t.expectEqual([3]u32{ 0, 0, 0 }, Fake.grids[8]);
+    kern.fused_score = .{ .global = fun.of(&d, 8), .sliding = null };
+    kern.trim_prompt_grid = true;
+    prompt.prompt_last_pos = 16384;
+    prompt.relative = .{ .state = 16, .projection = 32 };
+    Fake.count = 0;
+    try k.attend(&kern, s, prompt, l, 64, 0, 0, fp8, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(usize, 2), Fake.count); // fused attention and merge
+    try t.expectEqual([3]u32{ 96, 4, 2 }, Fake.grids[7]);
+    try t.expectEqual(@as(u32, k.prompt_threads), Fake.blocks[7]);
+
+    prompt.rows = 128;
+    Fake.count = 0;
+    try k.attend(&kern, s, prompt, l, 64, 0, 0, fp8, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual(@as(usize, 3), Fake.count); // small rows still materialise their bias
+    try t.expectEqual([3]u32{ 128 * 24, 1, 1 }, Fake.grids[1]);
+    try t.expectEqual([3]u32{ 6, 4, 2 }, Fake.grids[7]);
+
+    try k.attend(&kern, s, decode, l, 64, all, 0, fp8, 0, 0, 0, 0, 0, 0);
+    try t.expectEqual([3]u32{ 1, 4, 64 * k.subs }, Fake.grids[8]);
     try t.expect(!k.split(.{ .rows = 65, .heads = 24, .kv_heads = 4, .pos = 0, .seg_of = 0, .segs = 0, .tiles = 0, .n_tiles = 7, .last_pos = 100 }, 1, 1 << 30));
 }
 

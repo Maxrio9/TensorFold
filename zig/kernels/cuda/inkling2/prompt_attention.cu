@@ -46,6 +46,12 @@ __device__ __forceinline__ float scaled(float o, float a, float p, float b) {
 // The half offset of a tile's 16-byte piece `c` (dims 8c..8c+7) of key `key`: pieces XOR-swizzled by key & 7.
 __device__ __forceinline__ int piece(int key, int c) { return key * kDim + ((c ^ (key & 7)) << 3); }
 
+}  // namespace ink2p
+
+#include "prompt_score.cuh"
+
+namespace ink2p {
+
 // The K/V tile load: keys kt..kt+63 of a key head into the stage's bf16 tiles, zeros outside [k_lo, k_hi] (async).
 __device__ __forceinline__ void loadTile(uint16_t* ks, uint16_t* vs, const uint16_t* __restrict__ kc,
                                          const uint16_t* __restrict__ vc, size_t head_base, size_t slot0, int kt,
@@ -88,15 +94,17 @@ struct Fp8Tiles {
         return reinterpret_cast<uint8_t*>(expanded + kTile) + (it & 1) * (2 * kRawPlane);
     }
 
+    template <bool Fp8Qk, bool Fused>
     __device__ void load(int it, const uint8_t* kc, const uint8_t* vc, size_t head_base, size_t scale_base,
-                         size_t slot0, int kt, int lo, int hi) const {
+                         size_t slot0, int kt, int lo, int hi, const uint16_t* proj, int first) const {
         uint8_t* kd = raw(it);
         uint8_t* vd = kd + kRawPlane;
         for (int e = threadIdx.x; e < kTile / 16; e += kThreads) {
             const int key = e / (kDim / 16);
             const bool valid = kt + key >= lo && kt + key <= hi;
             const size_t at = valid ? head_base + (slot0 + key) * kDim + (e * 16) % kDim : head_base;
-            tf_common::cp16z(kd + e * 16, kc + at, valid);
+            const int k_dst = Fp8Qk ? (e ^ (key & 7)) : e;
+            tf_common::cp16z(kd + k_dst * 16, kc + at, valid);
             tf_common::cp16z(vd + e * 16, vc + at, valid);
         }
         const int key = threadIdx.x;
@@ -110,10 +118,11 @@ struct Fp8Tiles {
                 reinterpret_cast<float*>(vd + kTile)[key] = 0.0f;
             }
         }
+        if constexpr (Fused) RelTile::stage(RelTile::band(expanded, it), proj, first, kt);
         tf_common::cp_commit();
     }
 
-    template <bool Value>
+    template <bool Value, bool Native>
     __device__ void expand(int it) const {
         const uint8_t* src = raw(it) + (Value ? kRawPlane : 0);
 #pragma unroll 1
@@ -121,18 +130,18 @@ struct Fp8Tiles {
             const int key = e / (kDim / 8);
             const float scale = reinterpret_cast<const float*>(src + kTile)[key];
             *reinterpret_cast<uint4*>(expanded + piece(key, e % (kDim / 8))) =
-                tf_kv_fp8::bf16x8(src + e * 8, scale);
+                expand8<Native>(src + e * 8, scale);
         }
     }
 };
 
 // A block's prompt pairs (tile of kPairs pairs, key head, chunk).
-template <typename Cache, bool Pipeline = false>
+template <typename Cache, bool Pipeline = false, bool Fused = false, bool Fp8Qk = false, bool Native = false>
 __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const Cache* __restrict__ kc,
                                            const Cache* __restrict__ vc, const uint16_t* __restrict__ tab,
                                            const Seg* __restrict__ segs, float* __restrict__ part_o,
                                            float2* __restrict__ part_ml, int heads, int kv_heads, int ring,
-                                           int chunk, int c0, int chunks, float scale, uint16_t* smem) {
+                                           int chunk, int c0, int chunks, float scale, uint16_t* smem, const uint16_t* proj = nullptr) {
     const Seg s = segs[0];
     const int group = heads / kv_heads;
     const int total = s.n * group;
@@ -140,6 +149,7 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
     const int m0 = static_cast<int>(blockIdx.x) * pairs;
     if (m0 >= total) return;
     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
+    const int tile_first = s.p0 + m0 / group;
     const int kvh = blockIdx.y;
     const int c = c0 + static_cast<int>(blockIdx.z);
     const int b_lo = c * chunk, b_hi = b_lo + chunk - 1;
@@ -154,7 +164,8 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
     int pos[2];
     bool ok[2];
     size_t prow[2];
-    uint32_t qa[8][4];
+    uint32_t qa[Fp8Qk ? 4 : 8][4];
+    float qscale[2];
     for (int i = 0; i < 2; ++i) {
         const int mr = w0 + g + i * 8;
         ok[i] = mr < total;
@@ -162,27 +173,22 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
         pos[i] = ok[i] ? s.p0 + lr : -1;
         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
     }
-    for (int k = 0; k < 8; ++k) {
-        for (int i = 0; i < 2; ++i) {
-            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
-            qa[k][i] = ok[i] ? src[0] : 0u;
-            qa[k][i + 2] = ok[i] ? src[4] : 0u;
-        }
-    }
+    query<Fp8Qk>(q, prow, ok, t, qa, qscale);
     float acc[16][4] = {};
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {};
     float O[Pipeline ? 1 : 16][4] = {};
     float M[2] = {-INFINITY, -INFINITY}, L[2] = {0.0f, 0.0f};
     const size_t head_base = s.offset() + static_cast<size_t>(kvh) * ring * kDim;
     // ldmatrix lanes: K rows 8j + (lane & 7), pieces 2k + lane / 8; V rows 16u + lane % 16, pieces n + lane / 16
-    const int k_row = lane & 7, k_pc = lane >> 3;
     const int v_row = lane & 15, v_pc = lane >> 4;
     constexpr bool fp8 = sizeof(Cache) == 1;
     const Fp8Tiles pipe{smem};
+    uint16_t* bias_scores = Fused ? smem + kPipelineHalves + kProjHalves + warp * 16 * kBiasStride : nullptr;
     const size_t scale_base = s.offset() + static_cast<size_t>(kv_heads) * ring * kDim
         + static_cast<size_t>(kvh) * ring * sizeof(float);
     if constexpr (Pipeline) {
-        pipe.load(0, kc, vc, head_base, scale_base, s.physical(b_lo, ring), b_lo, b_lo, k_hi);
+        pipe.load<Fp8Qk, Fused>(0, kc, vc, head_base, scale_base, s.physical(b_lo, ring),
+                                    b_lo, b_lo, k_hi, proj, tile_first);
     } else if constexpr (!fp8) {
         for (int st = 0; st < kStages - 1; ++st) {
             if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, kc, vc, head_base,
@@ -202,9 +208,10 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
             tf_common::cp_wait<0>();
             __syncthreads();
             if (it + 1 < n_tiles)
-                pipe.load(it + 1, kc, vc, head_base, scale_base, s.physical(kt + kKeys, ring), kt + kKeys, b_lo, k_hi);
-            pipe.expand<false>(it);
-            __syncthreads();
+                pipe.load<Fp8Qk, Fused>(it + 1, kc, vc, head_base, scale_base, s.physical(kt + kKeys, ring),
+                                        kt + kKeys, b_lo, k_hi, proj, tile_first);
+            if constexpr (!Fp8Qk) pipe.expand<false, Native>(it);
+            if constexpr (!Fp8Qk) __syncthreads();
         } else if constexpr (fp8) {
             __syncthreads();
             loadTile8(smem, smem + kTile, kc, vc, head_base, scale_base, s.physical(kt, ring), kt, k_hi);
@@ -224,18 +231,24 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
         const uint16_t* vs = Pipeline ? ks : ks + kTile;
         uint32_t pk[8][2];
         if (busy && kt <= w_last) {  // a tile past all of a warp's rows is an exact no-op
+            const int d0 = RelTile::start(w_first, kt);
+            const RelTile rel{Fused ? RelTile::band(smem, it) : nullptr, bias_scores};
+            const uint8_t* raw = Fp8Qk ? pipe.raw(it) : nullptr;
+            const float* kscale = Fp8Qk ? reinterpret_cast<const float*>(raw + kTile) : nullptr;
+            if constexpr (Fused) {
+                if (d0 < kExtent) rel.multiply(tab, prow, ok, tile_first, w_first, kt, g, t);
+            }
             float sc[8][4];
             for (int j = 0; j < 8; ++j) {
                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
-                for (int k = 0; k < 8; k += 2) {
-                    uint32_t b[4];
-                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
-                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
-                    qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
+                score<Fp8Qk>(sc[j], qa, ks, raw, j, lane);
+                if constexpr (Fp8Qk) {
+                    for (int e = 0; e < 4; ++e)
+                        sc[j][e] *= qscale[e >> 1] * kscale[8 * j + 2 * t + (e & 1)];
                 }
             }
             float mx[2] = {-INFINITY, -INFINITY};
-            if (!Pipeline && full && kt + kKeys - 1 + kExtent <= w_first) {  // every key live, every bias 0
+            if (!Pipeline && full && d0 >= kExtent) {  // every key live, every bias 0
                 for (int j = 0; j < 8; ++j) {
                     for (int e = 0; e < 4; ++e) {
                         const int i = e >> 1;
@@ -251,42 +264,17 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
                         const int kp = kt + 8 * j + 2 * t + (e & 1);
                         const bool live = ok[i] && kp <= pos[i] && (Pipeline || (kp >= s_lo && kp <= s_hi));
                         const int d = pos[i] - kp;
-                        const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
+                        const float bias = relBias<Fused>(tab, rel, prow[i], g + 8 * i, d, d0, live);
                         sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
                         mx[i] = fmaxf(mx[i], sc[j][e]);
                     }
                 }
             }
-            float alpha[2], mu[2];
-            for (int i = 0; i < 2; ++i) {
-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
-                const float mn = fmaxf(m[i], mx[i]);
-                mu[i] = mn == -INFINITY ? 0.0f : mn;
-                alpha[i] = exp2f(m[i] - mu[i]);
-                m[i] = mn;
-                l[i] *= alpha[i];
-            }
-            for (int j = 0; j < 8; ++j) {
-                uint16_t p[4];
-                for (int e = 0; e < 4; ++e) {
-                    const int i = e >> 1;
-                    p[e] = tobf(exp2f(sc[j][e] - mu[i]));
-                    l[i] += bf(p[e]);
-                }
-                pk[j][0] = pack(p[0], p[1]);
-                pk[j][1] = pack(p[2], p[3]);
-            }
-            for (int n = 0; n < 16; ++n) {
-                acc[n][0] *= alpha[0];
-                acc[n][1] *= alpha[0];
-                acc[n][2] *= alpha[1];
-                acc[n][3] *= alpha[1];
-            }
+            normalize(sc, mx, m, l, pk, acc);
         }
         if constexpr (Pipeline) {
             __syncthreads();
-            pipe.expand<true>(it);
+            pipe.expand<true, Native>(it);
             __syncthreads();
         }
         if (busy && kt <= w_last) {
@@ -334,12 +322,12 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
 // Copyright 2026 MiaAI-Lab (Apache-2.0), adapted from patch 0009.
 
 // One sliding prompt CTA shares K/V tiles across 128 row/head pairs and merges its own chunks, sink and gate.
-template <typename Cache, bool Pipeline = false>
+template <typename Cache, bool Pipeline = false, bool Fused = false, bool Fp8Qk = false, bool Native = false>
 __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const Cache* __restrict__ kc,
                                           const Cache* __restrict__ vc, const uint16_t* __restrict__ tab,
                                           const Seg* __restrict__ segs, const uint16_t* __restrict__ sink,
                                           const uint16_t* __restrict__ gate, uint16_t* __restrict__ out, int heads,
-                                          int kv_heads, int ring, int window, int chunk, float scale, uint16_t* smem) {
+                                          int kv_heads, int ring, int window, int chunk, float scale, uint16_t* smem, const uint16_t* proj = nullptr) {
     const Seg s = segs[0];
     const int group = heads / kv_heads;
     const int total = s.n * group;
@@ -347,16 +335,19 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
     const int m0 = static_cast<int>(blockIdx.x) * pairs;
     if (m0 >= total) return;
     const int tile_hi = s.p0 + min(m0 + pairs - 1, total - 1) / group;
+    const int tile_first = s.p0 + m0 / group;
     const int tile_lo = max(0, s.p0 + m0 / group - window + 1);
     const int kvh = blockIdx.y;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const int w0 = m0 + warp * 16;
     const bool busy = w0 < total;
+    const int w_first = s.p0 + w0 / group;
     const int w_last = s.p0 + min(w0 + 15, total - 1) / group;
     int pos[2], lo[2];
     bool ok[2];
     size_t prow[2];
-    uint32_t qa[8][4];
+    uint32_t qa[Fp8Qk ? 4 : 8][4];
+    float qscale[2];
     for (int i = 0; i < 2; ++i) {
         const int mr = w0 + g + i * 8;
         ok[i] = mr < total;
@@ -365,28 +356,23 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
         lo[i] = max(0, pos[i] - window + 1);
         prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr % group : 0);
     }
-    for (int k = 0; k < 8; ++k) {
-        for (int i = 0; i < 2; ++i) {
-            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
-            qa[k][i] = ok[i] ? src[0] : 0u;
-            qa[k][i + 2] = ok[i] ? src[4] : 0u;
-        }
-    }
+    query<Fp8Qk>(q, prow, ok, t, qa, qscale);
     float acc[16][4] = {};
     float m[2] = {-INFINITY, -INFINITY}, l[2] = {};
     float O[Pipeline ? 1 : 16][4] = {};  // the merge's running o, ll and mm a row
     float MM[2] = {-INFINITY, -INFINITY}, LL[2] = {0.0f, 0.0f};
     const size_t head_base = s.off + static_cast<size_t>(kvh) * ring * kDim;
-    const int k_row = lane & 7, k_pc = lane >> 3;
     const int v_row = lane & 15, v_pc = lane >> 4;
     constexpr bool fp8 = sizeof(Cache) == 1;
     const Fp8Tiles pipe{smem};
+    uint16_t* bias_scores = Fused ? smem + kPipelineHalves + kProjHalves + warp * 16 * kBiasStride : nullptr;
     const size_t scale_base = s.off + static_cast<size_t>(kv_heads) * ring * kDim
         + static_cast<size_t>(kvh) * ring * sizeof(float);
     const int first = tile_lo & ~(kKeys - 1);
     const int n_tiles = (tile_hi - first) / kKeys + 1;
     if constexpr (Pipeline) {
-        pipe.load(0, kc, vc, head_base, scale_base, first % ring, first, tile_lo, tile_hi);
+        pipe.load<Fp8Qk, Fused>(0, kc, vc, head_base, scale_base, first % ring,
+                                    first, tile_lo, tile_hi, proj, tile_first);
     } else if constexpr (!fp8) {
         for (int st = 0; st < kStages - 1; ++st) {
             if (st < n_tiles) loadTile(smem + st * kStage, smem + st * kStage + kTile, kc, vc, head_base,
@@ -407,9 +393,10 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
             tf_common::cp_wait<0>();
             __syncthreads();
             if (it + 1 < n_tiles)
-                pipe.load(it + 1, kc, vc, head_base, scale_base, (kt + kKeys) % ring, kt + kKeys, tile_lo, tile_hi);
-            pipe.expand<false>(it);
-            __syncthreads();
+                pipe.load<Fp8Qk, Fused>(it + 1, kc, vc, head_base, scale_base, (kt + kKeys) % ring,
+                                        kt + kKeys, tile_lo, tile_hi, proj, tile_first);
+            if constexpr (!Fp8Qk) pipe.expand<false, Native>(it);
+            if constexpr (!Fp8Qk) __syncthreads();
         } else if constexpr (fp8) {
             __syncthreads();
             loadTile8<true>(smem, smem + kTile, kc, vc, head_base, scale_base, kt % ring, kt, tile_hi, tile_lo);
@@ -429,14 +416,20 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
         const uint16_t* vs = Pipeline ? ks : ks + kTile;
         uint32_t pk[8][2];
         if (busy && kt <= w_last) {
+            const int d0 = RelTile::start(w_first, kt);
+            const RelTile rel{Fused ? RelTile::band(smem, it) : nullptr, bias_scores};
+            const uint8_t* raw = Fp8Qk ? pipe.raw(it) : nullptr;
+            const float* kscale = Fp8Qk ? reinterpret_cast<const float*>(raw + kTile) : nullptr;
+            if constexpr (Fused) {
+                if (d0 < kExtent) rel.multiply(tab, prow, ok, tile_first, w_first, kt, g, t);
+            }
             float sc[8][4];
             for (int j = 0; j < 8; ++j) {
                 sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
-                for (int k = 0; k < 8; k += 2) {
-                    uint32_t b[4];
-                    qmm_frag::ldmatrix4(b, tf_common::smem(ks + piece(8 * j + k_row, 2 * k + k_pc)));
-                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b[0], b[1]);
-                    qmm_frag::mma(sc[j], qa[k + 1][0], qa[k + 1][1], qa[k + 1][2], qa[k + 1][3], b[2], b[3]);
+                score<Fp8Qk>(sc[j], qa, ks, raw, j, lane);
+                if constexpr (Fp8Qk) {
+                    for (int e = 0; e < 4; ++e)
+                        sc[j][e] *= qscale[e >> 1] * kscale[8 * j + 2 * t + (e & 1)];
                 }
             }
             float mx[2] = {-INFINITY, -INFINITY};
@@ -446,41 +439,16 @@ __device__ __forceinline__ void slideTile(const uint16_t* __restrict__ q, const 
                     const int kp = kt + 8 * j + 2 * t + (e & 1);
                     const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && (Pipeline || (kp >= s_lo && kp <= s_hi));
                     const int d = pos[i] - kp;
-                    const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
+                    const float bias = relBias<Fused>(tab, rel, prow[i], g + 8 * i, d, d0, live);
                     sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
                     mx[i] = fmaxf(mx[i], sc[j][e]);
                 }
             }
-            float alpha[2], mu[2];
-            for (int i = 0; i < 2; ++i) {
-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
-                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
-                const float mn = fmaxf(m[i], mx[i]);
-                mu[i] = mn == -INFINITY ? 0.0f : mn;
-                alpha[i] = exp2f(m[i] - mu[i]);
-                m[i] = mn;
-                l[i] *= alpha[i];
-            }
-            for (int j = 0; j < 8; ++j) {
-                uint16_t p[4];
-                for (int e = 0; e < 4; ++e) {
-                    const int i = e >> 1;
-                    p[e] = tobf(exp2f(sc[j][e] - mu[i]));
-                    l[i] += bf(p[e]);
-                }
-                pk[j][0] = pack(p[0], p[1]);
-                pk[j][1] = pack(p[2], p[3]);
-            }
-            for (int n = 0; n < 16; ++n) {
-                acc[n][0] *= alpha[0];
-                acc[n][1] *= alpha[0];
-                acc[n][2] *= alpha[1];
-                acc[n][3] *= alpha[1];
-            }
+            normalize(sc, mx, m, l, pk, acc);
         }
         if constexpr (Pipeline) {
             __syncthreads();
-            pipe.expand<true>(it);
+            pipe.expand<true, Native>(it);
             __syncthreads();
         }
         if (busy && kt <= w_last) {
@@ -566,7 +534,7 @@ extern "C" __global__ void __maxnreg__(192)
                                      chunk, c0, chunks, scale, smem);
 }
 #endif
-#undef TF_INK2_PROMPT_ARGS
+
 
 #define TF_INK2_SLIDE_ARGS(Cache) \
     const uint16_t* __restrict__ q, const Cache* __restrict__ kc, const Cache* __restrict__ vc, \
@@ -591,4 +559,30 @@ extern "C" __global__ void __maxnreg__(192)
                                     window, chunk, scale, smem);
 }
 #endif
+// Keep the v3 entry points for the all-off mode.
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+#define TF_INK2_SCORE_VARIANT(Name, Fused, Qk, Native)                                                            \
+    extern "C" __global__ void __maxnreg__(224)                                                                  \
+        tf_ink2_attn_prompt_fp8_##Name(TF_INK2_PROMPT_ARGS(uint8_t), const uint16_t* __restrict__ proj) {          \
+        extern __shared__ __align__(16) uint16_t smem[];                                                         \
+        ink2p::promptTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, part_o, part_ml, heads, kv_heads, \
+                                                         ring, chunk, c0, chunks, scale, smem, proj);           \
+    }                                                                                                           \
+    extern "C" __global__ void __maxnreg__(224)                                                                  \
+        tf_ink2_attn_slide_fp8_##Name(TF_INK2_SLIDE_ARGS(uint8_t), const uint16_t* __restrict__ proj) {            \
+        extern __shared__ __align__(16) uint16_t smem[];                                                         \
+        ink2p::slideTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads,  \
+                                                        ring, window, chunk, scale, smem, proj);                \
+    }
+
+TF_INK2_SCORE_VARIANT(rel, true, false, false)
+TF_INK2_SCORE_VARIANT(qk, false, true, false)
+TF_INK2_SCORE_VARIANT(rel_qk, true, true, false)
+TF_INK2_SCORE_VARIANT(widen, false, false, true)
+TF_INK2_SCORE_VARIANT(rel_widen, true, false, true)
+TF_INK2_SCORE_VARIANT(qk_widen, false, true, true)
+TF_INK2_SCORE_VARIANT(rel_qk_widen, true, true, true)
+#undef TF_INK2_SCORE_VARIANT
+#endif
+#undef TF_INK2_PROMPT_ARGS
 #undef TF_INK2_SLIDE_ARGS

@@ -16,6 +16,7 @@ pub const Set = struct {
     slide_attns: [2]rows.Attn = undefined,
     fp8_prefetch: [2]rows.Attn = undefined,
     paged_attns: [7]rows.Attn = undefined,
+    fused_attns: [2]?rows.Attn = @splat(null),
     preps: [4]prep.Prep = undefined,
     tables: [2]prep.Table = undefined,
 
@@ -48,6 +49,17 @@ pub const Set = struct {
         };
         set.loaded = true;
         errdefer set.deinit();
+        if (try gpu.d.currentCapability() >= 120 and set.k.attn_slide != null) {
+            try set.k.enableFusedPrompt(false, false);
+            for (&set.fused_attns, [_]rows.Path{ .sliding_prompt, .prompt }) |*x, path| x.* = .{
+                .rig = .{ .gpu = gpu, .s = s },
+                .k = &set.k,
+                .path = path,
+                .fp8 = true,
+                .paged = path == .prompt,
+                .fused_bias = true,
+            };
+        }
         for (set.preps[0..2]) |*x| try list.append(a, x.kernel());
         try list.append(a, set.tables[0].kernel());
         for (set.attns[0..4]) |*x| try list.append(a, x.kernel());
@@ -56,6 +68,7 @@ pub const Set = struct {
         for (&set.fp8_prefetch) |*x| try list.append(a, x.kernel());
         try list.append(a, set.preps[3].kernel());
         for (&set.paged_attns) |*x| try list.append(a, x.kernel());
+        for (&set.fused_attns) |*x| if (x.*) |*a_fused| try list.append(a, a_fused.kernel());
         try list.append(a, set.preps[2].kernel());
         try list.append(a, set.tables[1].kernel());
         for (set.attns[4..]) |*x| try list.append(a, x.kernel());
@@ -70,6 +83,7 @@ pub const Set = struct {
         for (&set.paged_attns) |*x| x.deinit();
         for (&set.preps) |*x| x.deinit();
         for (&set.tables) |*x| x.deinit();
+        for (&set.fused_attns) |*x| if (x.*) |*a_fused| a_fused.deinit();
         set.k.unload();
         set.loaded = false;
     }
