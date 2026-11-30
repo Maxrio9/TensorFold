@@ -81,6 +81,8 @@ INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true, ink2_gm::BM, false)
 INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_ordered, 1, true, ink2_gm::BM, true)
 INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8_wide, 2, true, 88, false)
 INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88, false)
+// Down holds one accumulator tile, so it takes 176-row items (its own plan): fewer re-decoded weight tiles.
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide176, 1, true, 176, false)
 #undef INK2_GM_ENTRY
 
 extern "C" __global__ void __launch_bounds__(128) tf_ink2_exl3_gm_combine(

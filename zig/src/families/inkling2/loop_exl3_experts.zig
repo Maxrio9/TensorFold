@@ -26,12 +26,14 @@ const Gm = struct {
     gateup: cuda.Function,
     down: cuda.Function,
     rows: u32,
+    down_rows: u32, // the down kernel's item rows; a second plan when it differs from `rows`
     gate_shared: u32,
     down_shared: u32,
     combine: ?cuda.Function,
 
     const tile = 64;
     const wide_tile = 88;
+    const wide_down_tile = 176;
     const cols = 128;
     const threads = 256;
 
@@ -43,15 +45,17 @@ const Gm = struct {
                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
                 const rows: u32 = if (wide) wide_tile else tile;
                 const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
-                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
+                const down_rows: u32 = if (wide) wide_down_tile else rows;
+                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide176" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
                 const gate_shared = sharedBytes(2, selected, rows);
-                const down_shared = sharedBytes(1, selected, rows);
+                const down_shared = sharedBytes(1, selected, down_rows);
                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
                 return .{
                     .rot = rot,
                     .gateup = gate,
                     .down = down,
                     .rows = rows,
+                    .down_rows = down_rows,
                     .gate_shared = gate_shared,
                     .down_shared = down_shared,
                     .combine = if (ordered) try image.function("tf_ink2_exl3_gm_combine") else null,
@@ -517,6 +521,11 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         const dst: cuda.DeviceBuffer = .{ .d = s.d, .ptr = out, .len = rows * l.dims * 4, .borrowed = true };
         try dst.fill32(0, s.handle);
     }
+    const down_items: u32 = if (mx == null and gm.down_rows != gm.rows) blk: {
+        // Gate/up's output is indexed by pair, so down may group the same pairs into its own, longer items.
+        try e.router.route(s, pick, pairs, l.experts + 1, gm.down_rows, plan);
+        break :blk @intCast(grouped.maxItems(pairs, l.experts + 1, gm.down_rows));
+    } else items;
     project.x0 = sc.xd;
     project.t0 = l.down;
     project.k2_0 = l.down_k2;
@@ -528,7 +537,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         args.add(ptr.?);
     }
     try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
-        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = items },
+        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = down_items },
         .block = .{ .x = Gm.threads },
         .shared = if (mx != null) MxExperts.shared else gm.down_shared,
     }, s, &args);
