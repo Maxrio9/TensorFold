@@ -195,6 +195,10 @@ __device__ __forceinline__ void decode_run(const uint32_t* tile, Run loc, int wi
     hi = tf_exl3::decode2<tf_exl3::CB_MUL1>((bits >> half) & 0xffffu, bits & 0xffffu);
 }
 
+// K2 > 0: the trellis width is fixed at compile time (no width switch).
+template <int K2>
+__device__ __forceinline__ void decodeAt(const uint32_t* tile, const DecodeMap& map, uint32_t (&a)[4]);
+
 __device__ __forceinline__ void decode(const uint32_t* tile, const DecodeMap& map, uint32_t (&a)[4]) {
     // Width is warp-uniform, with independent width selection for gate and up.
     switch (map.k2) {
@@ -269,13 +273,24 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, uint8_t* scales, int 
     }
 }
 
-template <int MATS, bool MX, int Rows>
+template <int K2>
+__device__ __forceinline__ void decodeAt(const uint32_t* tile, const DecodeMap& map, uint32_t (&a)[4]) {
+    if constexpr (K2 == 0) {
+        decode(tile, map, a);
+    } else {
+        decode_run<K2>(tile, map.first, K2, a[0], a[2]);
+        decode_run<K2>(tile, map.second, K2, a[1], a[3]);
+    }
+}
+
+template <int MATS, bool MX, int Rows, int K2 = 0>
 __device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* scales, int step, const DecodeMap& map,
                                          int mat, int slice, int n8, int lane, float (&acc)[MATS][Rows / 8][4]) {
     using C = Config<MATS, MX, Rows>;
+    const int k2 = K2 ? K2 : map.k2;
     const uint8_t* x = stage + mat * Rows * 32;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(stage + C::X_BYTES) +
-                        mat * C::KS * C::CHUNKS * 4 + slice * C::MTL * map.k2 * 4;
+                        mat * C::KS * C::CHUNKS * 4 + slice * C::MTL * k2 * 4;
     if constexpr (MX) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
         const int g = lane >> 2, t = lane & 3;
@@ -284,8 +299,8 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* s
 #pragma unroll
         for (int m = 0; m < C::MTL; ++m) {
             uint32_t lo[4], hi[4];
-            decode(w + m * map.k2 * 4, map, lo);
-            decode(w + (C::CHUNKS + m * map.k2) * 4, map, hi);
+            decodeAt<K2>(w + m * k2 * 4, map, lo);
+            decodeAt<K2>(w + (C::CHUNKS + m * k2) * 4, map, hi);
             if constexpr (Rows > BM) sfa[m] = quantize_mul1(lo, hi, t, a[m]);
             else sfa[m] = quantize_weight(lo, hi, t, a[m]);
         }
@@ -304,7 +319,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* s
     } else {
         uint32_t a[C::MTL][4];
 #pragma unroll
-        for (int m = 0; m < C::MTL; ++m) decode(w + m * map.k2 * 4, map, a[m]);
+        for (int m = 0; m < C::MTL; ++m) decodeAt<K2>(w + m * k2 * 4, map, a[m]);
         const int r = lane & 7, chunk = ((lane >> 3) & 1) ^ swizzle(r);
 #pragma unroll
         for (int n = 0; n < Rows / 8; ++n) {
@@ -393,7 +408,7 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const 
     }
 }
 
-template <int MATS, bool MX, int Rows, bool Ordered = false>
+template <int MATS, bool MX, int Rows, bool Ordered = false, int K2 = 0>
 __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
     using C = Config<MATS, MX, Rows>;
     // Column blocks of one item are adjacent in launch order, so its activation rows are re-read from L2.
@@ -404,7 +419,7 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
     const int off = a.items[3 * item + 1], cnt = a.items[3 * item + 2];
     const int tid = threadIdx.x, lane = tid & 31;
     const int mat = (tid >> 5) / C::WPM, slice = (tid >> 5) % C::WPM;
-    const int k2 = (mat ? a.k2_1 : a.k2_0)[expert];
+    const int k2 = K2 ? K2 : (mat ? a.k2_1 : a.k2_0)[expert];  // K2: the launcher checked every expert's width
     const uint32_t* w = (mat ? a.t1 : a.t0)[expert];
     const uint8_t* x = mat ? a.x1 : a.x0;
     if (tid < Rows) members[tid] = tid < cnt ? a.members[off + tid] : -1;
@@ -425,7 +440,7 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
         if (s + 2 < steps)
             load_stage<MATS, MX, Rows>(ring + (s + 2) % 3 * C::STAGE, scales, s + 2, col, members, x, w, k2, a.pairs);
         tf_common::cp_commit();
-        mma_stage<MATS, MX, Rows>(ring + s % 3 * C::STAGE, scales, s, map, mat, slice, (cnt + 7) / 8, lane, acc);
+        mma_stage<MATS, MX, Rows, K2>(ring + s % 3 * C::STAGE, scales, s, map, mat, slice, (cnt + 7) / 8, lane, acc);
         tf_common::cp_wait<1>();
         __syncthreads();
     }

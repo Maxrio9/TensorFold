@@ -37,16 +37,17 @@ const Gm = struct {
     const cols = 128;
     const threads = 256;
 
-    fn load(image: cuda.Module, mode: GmMode, wide: bool, ordered: bool) !?Gm {
+    fn load(image: cuda.Module, mode: GmMode, wide: bool, ordered: bool, k8: bool) !?Gm {
         switch (mode) {
             .off => return null,
             inline else => |selected| {
                 const suffix = "_" ++ @tagName(selected);
                 const rot = try image.function("tf_ink2_exl3_rot" ++ suffix);
                 const rows: u32 = if (wide) wide_tile else tile;
-                const gate = try image.function(if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
+                // k8: the trellis width is a compile-time 8 half-bits (every expert of the layer, checked in run).
+                const gate = try image.function(if (wide and k8) "tf_ink2_exl3_gm_gateup_mxfp8_wide_k8" else if (wide) "tf_ink2_exl3_gm_gateup_mxfp8_wide" else "tf_ink2_exl3_gm_gateup" ++ suffix);
                 const down_rows: u32 = if (wide) wide_down_tile else rows;
-                const down = try image.function(if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide176" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
+                const down = try image.function(if (wide and k8) "tf_ink2_exl3_gm_down_mxfp8_wide176_k8" else if (wide) "tf_ink2_exl3_gm_down_mxfp8_wide176" else if (ordered) "tf_ink2_exl3_gm_down" ++ suffix ++ "_ordered" else "tf_ink2_exl3_gm_down" ++ suffix);
                 const gate_shared = sharedBytes(2, selected, rows);
                 const down_shared = sharedBytes(1, selected, down_rows);
                 if (selected == .mxfp8) try gate.allowDynamicShared(gate_shared);
@@ -264,6 +265,7 @@ pub const Kernels = struct {
     resident: ?ex.Resident = null,
     gm: ?Gm = null,
     gm_wide: ?Gm = null,
+    gm_wide_k8: ?Gm = null, // gm_wide for layers whose experts are all 8 half-bit trellises (4 bpw)
     mx: ?MxExperts = null,
     mx_scratch: ?*MxScratch = null,
 
@@ -290,6 +292,7 @@ pub const Kernels = struct {
         var resident: ?ex.Resident = null;
         var gm: ?Gm = null;
         var gm_wide: ?Gm = null;
+        var gm_wide_k8: ?Gm = null;
         var mx: ?MxExperts = null;
         var mx_scratch: ?*MxScratch = null;
         errdefer if (mx_scratch) |scratch| scratch.destroy();
@@ -299,9 +302,11 @@ pub const Kernels = struct {
             const mode = std.meta.stringToEnum(GmMode, raw) orelse return error.BadExpertGmMode;
             // Ordered (deterministic) sums have no wide variant; the wide tiles stay off in that mode.
             const ordered = try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_ORDERED", false);
-            gm = try Gm.load(batch.?, mode, false, ordered);
-            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm >= 120))
-                gm_wide = try Gm.load(batch.?, mode, true, false);
+            gm = try Gm.load(batch.?, mode, false, ordered, false);
+            if (!ordered and mode == .mxfp8 and try @import("sys").environment.read(bool, "TF_INKLING2_EXL3_GM_WIDE", sm >= 120)) {
+                gm_wide = try Gm.load(batch.?, mode, true, false, false);
+                gm_wide_k8 = try Gm.load(batch.?, mode, true, false, true);
+            }
             const expert_scratch = if (@import("sys").environment.Process.get(.{}, "TF_INKLING2_EXL3_MXFP8_SCRATCH")) |raw_s|
                 std.mem.eql(u8, raw_s, "1") or std.mem.eql(u8, raw_s, "true")
             else
@@ -349,6 +354,7 @@ pub const Kernels = struct {
             .resident = resident,
             .gm = gm,
             .gm_wide = gm_wide,
+            .gm_wide_k8 = gm_wide_k8,
             .mx = mx,
             .mx_scratch = mx_scratch,
         };
@@ -421,7 +427,8 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
     const use_f16acc = e.main.f16acc != null and rows >= wide_from and mini;
     if (!use_f16acc and rows >= gm_from and mini and bits.lo >= 4 and bits.hi <= 12 and wts != 0 and out != 0) {
         if (e.gm) |gm| {
-            const selected = if (rows >= prefill_from) e.gm_wide orelse gm else gm;
+            const wide = if (bits.lo == 8 and bits.hi == 8) e.gm_wide_k8 orelse e.gm_wide else e.gm_wide;
+            const selected = if (rows >= prefill_from) wide orelse gm else gm;
             return runGm(e, selected, s, l, caps, x, x_stride, x_dtype, pick, wts, rows, out, sc);
         }
     }

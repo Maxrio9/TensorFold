@@ -85,6 +85,18 @@ INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88, false)
 INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide176, 1, true, 176, false)
 #undef INK2_GM_ENTRY
 
+// Every expert of a layer at one trellis width (8 half-bits: all 4.0bpw Mini experts): the width is a constant.
+#define INK2_GM_ENTRY_K2(NAME, MATS, ROWS, K2)                                                       \
+    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) { \
+        extern __shared__ __align__(16) uint8_t ring[];                                            \
+        __shared__ int members[ROWS];                                                             \
+        ink2_gm::project<MATS, true, ROWS, false, K2>(a, ring, members);                            \
+    }
+
+INK2_GM_ENTRY_K2(tf_ink2_exl3_gm_gateup_mxfp8_wide_k8, 2, 88, 8)
+INK2_GM_ENTRY_K2(tf_ink2_exl3_gm_down_mxfp8_wide176_k8, 1, 176, 8)
+#undef INK2_GM_ENTRY_K2
+
 extern "C" __global__ void __launch_bounds__(128) tf_ink2_exl3_gm_combine(
     const float4* part, const int* pick, float4* out, int pairs, int slots, int experts, int rows) {
     constexpr int vectors = ink2_gm::COLS / 4;
