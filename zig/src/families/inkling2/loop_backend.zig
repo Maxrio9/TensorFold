@@ -39,6 +39,7 @@ const Lane = struct {
     rows: std.ArrayList(u32) = .empty,
     last: u64,
     rule: u64,
+    rule_val: cuda.sample.Rule = undefined,
     sampled: bool = false,
     lease: kv.Lease = .{},
     cache: prefix.State = .{},
@@ -319,6 +320,7 @@ pub const Backend = struct {
         l.sampled = false;
         if (cuda.sample.ruleFor(s.sampling)) |r| {
             try b.upload(l.rule, std.mem.asBytes(&r));
+            l.rule_val = r;
             l.sampled = true;
         }
         l.len = 0;
@@ -382,13 +384,72 @@ pub const Backend = struct {
         return @intCast(h % token_ring);
     }
 
+    fn drawSampledBatch(
+        b: *Backend,
+        logits_f32: u64,
+        rules: []const cuda.sample.Rule,
+        metas: []const i32,
+        out_at: usize,
+        live_logits_rows: usize,
+    ) !void {
+        const n_total = rules.len;
+        if (n_total == 0) return;
+        const v = b.m.w.c.text.unpadded_vocab;
+        const raw_bytes = 3 * b.m.promptRows() * b.m.w.c.text.hidden * 4;
+        const per_row_raw = @sizeOf(cuda.sample.Rule) + 4 + cuda.sample.Draws.row_scratch;
+        const max_raw = if (raw_bytes > 512) (raw_bytes - 512) / per_row_raw else 0;
+        if (max_raw == 0 or b.k.draws.slices == null) {
+            for (0..n_total) |i| {
+                try ops.tobf(&b.k.glue, b.s, logits_f32 + i * v * 4, 1, v, v, b.logits16.ptr, v, 0, v);
+                const metadata = [4]i32{ metas[i], 0, 0, 0 };
+                var rule_buf: [@sizeOf(cuda.sample.Rule)]u8 = undefined;
+                @memcpy(&rule_buf, std.mem.asBytes(&rules[i]));
+                try b.upload(b.meta.ptr, std.mem.asBytes(&metadata));
+                try b.upload(b.m.s.raw, &rule_buf);
+                try b.k.draws.draw(b.s, b.logits16.ptr, v, b.m.s.raw, b.meta.ptr, 0, b.tokens.ptr + (out_at + i) * 4, 1, null, null);
+            }
+            return;
+        }
+        const one_shot = live_logits_rows > 0 and n_total <= engine.round_rows and
+            n_total <= max_raw and live_logits_rows < engine.round_rows and
+            n_total <= (engine.round_rows - live_logits_rows) * 2;
+        const bf16_buf: u64 = if (one_shot)
+            b.m.s.logits + live_logits_rows * v * 4
+        else
+            b.logits16.ptr;
+        const step: usize = if (one_shot) n_total else @min(window_rows, @min(max_raw, engine.round_rows));
+        var buf: [engine.round_rows * @sizeOf(cuda.sample.Rule) + 256 + engine.round_rows * 4]u8 = undefined;
+        var off: usize = 0;
+        while (off < n_total) {
+            const n = @min(step, n_total - off);
+            try ops.tobf(&b.k.glue, b.s, logits_f32 + off * v * 4, n, v, v, bf16_buf, v, 0, v);
+            const rbytes = n * @sizeOf(cuda.sample.Rule);
+            @memcpy(buf[0..rbytes], std.mem.sliceAsBytes(rules[off..][0..n]));
+            const meta_off = std.mem.alignForward(usize, rbytes, 256);
+            @memcpy(buf[meta_off..][0 .. n * 4], std.mem.sliceAsBytes(metas[off..][0..n]));
+            try b.upload(b.m.s.raw, buf[0 .. meta_off + n * 4]);
+            const ck_ci_off = std.mem.alignForward(usize, meta_off + n * 4, 256);
+            try b.k.draws.drawRows(b.s, bf16_buf, v, b.m.s.raw, b.m.s.raw + meta_off, b.tokens.ptr + (out_at + off) * 4, n, b.m.s.raw + ck_ci_off);
+            off += n;
+        }
+    }
+
     fn drawRows(b: *Backend, l: *const Lane, logits: u64, rows: usize, position0: u64, at: usize) !void {
         const v = b.m.w.c.text.unpadded_vocab;
         if (!l.sampled) return ops.top1(&b.k.glue, b.s, logits, rows, v, v, 0, b.m.s.t + at * 4, b.tokens.ptr + at * 4);
-        try ops.tobf(&b.k.glue, b.s, logits, rows, v, v, b.logits16.ptr, v, 0, v);
-        const metadata = [4]i32{ @intCast(position0 - 1), 0, 0, 0 };
-        try b.upload(b.meta.ptr, std.mem.asBytes(&metadata));
-        try b.k.draws.draw(b.s, b.logits16.ptr, v, l.rule, b.meta.ptr, 0, b.tokens.ptr + at * 4, rows, null, null);
+        var rules_buf: [window_rows]cuda.sample.Rule = undefined;
+        var metas_buf: [window_rows]i32 = undefined;
+        var done: usize = 0;
+        while (done < rows) {
+            const n = @min(window_rows, rows - done);
+            for (0..n) |i| {
+                rules_buf[i] = l.rule_val;
+                metas_buf[i] = @intCast(position0 + done + i - 1);
+            }
+            const live: usize = if (logits == b.m.s.logits and done == 0 and rows <= window_rows) rows else 0;
+            try b.drawSampledBatch(logits + done * v * 4, rules_buf[0..n], metas_buf[0..n], at + done, live);
+            done += n;
+        }
     }
 
     fn read(ptr: *anyopaque, h: u64) anyerror!u32 {
@@ -505,6 +566,10 @@ pub const Backend = struct {
         }
         try b.decodeRoundMode(chains[0..windows.len], rows, taps, lazy_k);
         const v: usize = b.m.w.c.text.unpadded_vocab;
+        var rules_buf: [engine.round_rows]cuda.sample.Rule = undefined;
+        var metas_buf: [engine.round_rows]i32 = undefined;
+        var run_start: usize = 0;
+        var run_len: usize = 0;
         var row0: usize = 0;
         for (windows, chains[0..windows.len]) |w, chain| {
             const l = &b.lanes_[chain.slot].?;
@@ -516,12 +581,27 @@ pub const Backend = struct {
                 try b.m.copy(b.s, session.taps + session.pending * dspark.tap_stride, from, n * dspark.tap_stride);
             }
             const src = b.m.s.logits + row0 * v * 4;
-            if (w.masks.len == 0)
-                try b.drawRows(l, src, n, w.positions[0], token_ring + row0)
-            else
-                try b.drawMasked(w.stream, src, w.positions, token_ring + row0, w.masks);
+            if (w.masks.len == 0 and l.sampled) {
+                if (run_len == 0) run_start = row0;
+                for (0..n) |i| {
+                    rules_buf[run_len + i] = l.rule_val;
+                    metas_buf[run_len + i] = @intCast(w.positions[i] - 1);
+                }
+                run_len += n;
+            } else {
+                if (run_len > 0) {
+                    try b.drawSampledBatch(b.m.s.logits + run_start * v * 4, rules_buf[0..run_len], metas_buf[0..run_len], token_ring + run_start, rows);
+                    run_len = 0;
+                }
+                if (w.masks.len == 0)
+                    try b.drawRows(l, src, n, w.positions[0], token_ring + row0)
+                else
+                    try b.drawMasked(w.stream, src, w.positions, token_ring + row0, w.masks);
+            }
             row0 += n;
         }
+        if (run_len > 0)
+            try b.drawSampledBatch(b.m.s.logits + run_start * v * 4, rules_buf[0..run_len], metas_buf[0..run_len], token_ring + run_start, rows);
         var got: [engine.round_rows]u32 = undefined;
         try b.s.synchronize();
         try b.tokens.download(token_ring * 4, std.mem.sliceAsBytes(got[0..rows]));
