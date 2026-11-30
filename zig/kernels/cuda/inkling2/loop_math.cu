@@ -56,7 +56,7 @@ struct ArArgs {
 
 // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
 template <int Copies = 1>
-__device__ void ar(const ArArgs a) {
+__device__ void ar(const ArArgs& a) {  // by reference: indexing a by-value copy put it in local memory
     __shared__ float sh[32 * (1 + kMaxQueries)];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
@@ -81,12 +81,16 @@ __device__ void ar(const ArArgs a) {
         float dots[kMaxQueries] = {0.0f, 0.0f, 0.0f};
         for (int c = threadIdx.x; c < a.C; c += blockDim.x) {
             const float normalized = __fmul_rn(entry(j, c), rr[j]);
-            for (int q = 0; q < a.nq; ++q)
-                dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
+            // Constant indices keep dots[] in registers.
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q)
+                if (q < a.nq) dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
         }
         blockSums<kMaxQueries>(dots, sh);
         if (threadIdx.x == 0)
-            for (int q = 0; q < a.nq; ++q) wts[q][j] = __fmul_rn(dots[q], queryScale(a.C));
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q)
+                if (q < a.nq) wts[q][j] = __fmul_rn(dots[q], queryScale(a.C));
     }
     __syncthreads();
     if (threadIdx.x < a.nq) {
@@ -114,12 +118,12 @@ __device__ void ar(const ArArgs a) {
 
 }  // namespace ink2l
 
-extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const ink2l::ArArgs a) {
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar(const __grid_constant__ ink2l::ArArgs a) {
     ink2l::ar(a);
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
-extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const ink2l::ArArgs a) {
+extern "C" __global__ void __launch_bounds__(512) tf_ink2_loop_ar_broadcast(const __grid_constant__ ink2l::ArArgs a) {
     ink2l::ar<3>(a);
 }
 #endif

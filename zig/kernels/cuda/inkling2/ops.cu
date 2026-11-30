@@ -111,7 +111,13 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
             __syncthreads();
         }
         blockSums<kMaxBlocks + 1>(ss, sh);
-        if (threadIdx.x == 0) for (int j = 0; j < n; ++j) rr[j] = rsqrtf(ss[j] / C + 1e-6f); __syncthreads();
+        // Constant indices keep ss[] and v[] in registers (runtime-bounded loops put them in local memory).
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int j = 0; j < kMaxBlocks + 1; ++j)
+                if (j < n) rr[j] = rsqrtf(ss[j] / C + 1e-6f);
+        }
+        __syncthreads();
         float v[kV] = {};
         for (int c0 = 0; c0 < C; c0 += kMixCols) {
             mixStage(a, row, c0, sb, sp);
@@ -131,8 +137,13 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
             __syncthreads();
         }
         blockSums<kV>(v, sh);
-        if (threadIdx.x == 0) for (int j = 0; j < n; ++j) for (int q = 0; q < a.nq; ++q) wts[q][j] =
-            v[j * (1 + kMaxQueries) + 1 + q] * rsqrtf(static_cast<float>(C));
+        if (threadIdx.x == 0) {
+#pragma unroll
+            for (int j = 0; j < kMaxBlocks + 1; ++j)
+#pragma unroll
+                for (int q = 0; q < kMaxQueries; ++q)
+                    if (j < n && q < a.nq) wts[q][j] = v[j * (1 + kMaxQueries) + 1 + q] * rsqrtf(static_cast<float>(C));
+        }
         __syncthreads();
         if (threadIdx.x < a.nq) {
             float* l = wts[threadIdx.x];

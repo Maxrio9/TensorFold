@@ -199,24 +199,29 @@ __device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window, 
             sa[qi] = al;
         }
         __syncthreads();
+        // Constant indices keep o[] in registers (a runtime break put it in local memory).
+#pragma unroll
         for (int r = 0; r < kMaxQ / 2; ++r) {
             const int qi = half * (kMaxQ / 2) + r;
-            if (qi >= nq) break;
-            float acc = o[r] * sa[qi];
-            for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
-            o[r] = acc;
+            if (qi < nq) {
+                float acc = o[r] * sa[qi];
+                for (int kk = 0; kk < nk; ++kk) acc += sp[qi][kk] * bf(sv[kk][d]);
+                o[r] = acc;
+            }
         }
         __syncthreads();
     }
+#pragma unroll
     for (int r = 0; r < kMaxQ / 2; ++r) {
         const int qi = half * (kMaxQ / 2) + r;
-        if (qi >= nq) break;
-        const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
-            + (qi / g) * a.hq + j * g + qi % g;
-        a.po[rh * kD + d] = o[r];
-        if (d == 0) {
-            a.pml[rh * 2] = sm[qi];
-            a.pml[rh * 2 + 1] = sl[qi];
+        if (qi < nq) {
+            const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
+                + (qi / g) * a.hq + j * g + qi % g;
+            a.po[rh * kD + d] = o[r];
+            if (d == 0) {
+                a.pml[rh * 2] = sm[qi];
+                a.pml[rh * 2 + 1] = sl[qi];
+            }
         }
     }
 }
