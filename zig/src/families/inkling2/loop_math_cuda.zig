@@ -31,7 +31,9 @@ pub const Kernels = struct {
     gate_prepared_fn: cuda.Function,
     gate_up_fn: cuda.Function,
     gate_up_norm: cuda.Function,
-    decode_gates: ?[2]cuda.Function = null,
+    gate_up_values: cuda.Function,
+    gate_norm_values: cuda.Function,
+    decode_gates: ?[4]cuda.Function = null,
     gate_down_tiles: ?cuda.Function = null,
     gate_down_fused: ?cuda.Function = null,
     gate_up_tiles: ?cuda.Function = null,
@@ -56,8 +58,10 @@ pub const Kernels = struct {
             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
             .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
+            .gate_up_values = try mod.function("tf_ink2_loop_gate_up_values"),
+            .gate_norm_values = try mod.function("tf_ink2_loop_gate_norm_values"),
             .decode_gates = if (try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_GATES", sm >= 120))
-                .{ try mod.function("tf_ink2_decode_gate_down"), try mod.function("tf_ink2_decode_gate_up_norm") }
+                .{ try mod.function("tf_ink2_decode_gate_down"), try mod.function("tf_ink2_decode_gate_up_norm"), try mod.function("tf_ink2_decode_gate_up_values"), try mod.function("tf_ink2_decode_gate_norm_values") }
             else
                 null,
             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
@@ -161,9 +165,18 @@ pub fn gate(
 }
 
 /// Decode controller followed by the single-source Mini RMSNorm.
-pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32) !void {
+/// `values`: FP32 scratch of rows x 2304 for the split up/norm (0: the one-CTA-a-row kernel). Equal bits either way.
+pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, down: u64, forget: u64, gain: u64, zeta: u64, norm: u64, out: u64, rows: usize, eps: f32, values: u64) !void {
     try gateDown(k, s, state, message, down, zeta, rows, rank / 2, 2304, eps);
     var a: cuda.Args = .{};
+    if (values != 0) {
+        for ([_]u64{ state, message, zeta, forget, gain, values }) |v| a.add(v);
+        try go(k.gate_up_values, s, .{ .x = @intCast(rows), .y = 2304 / 128 }, 128, &a);
+        a = .{};
+        for ([_]u64{ values, norm, out }) |v| a.add(v);
+        a.add(eps);
+        return go(k.gate_norm_values, s, .{ .x = @intCast(rows) }, 512, &a);
+    }
     for ([_]u64{ state, message, zeta, forget, gain, norm, out }) |v| a.add(v);
     a.add(eps);
     try go(k.gate_up_norm, s, .{ .x = @intCast(rows) }, 512, &a);
@@ -183,12 +196,22 @@ pub const DecodeGateRole = extern struct {
 const DecodeGates = extern struct { roles: [3]DecodeGateRole };
 
 /// All three roles share the down and up/norm launches. Each keeps its original reduction tree.
-pub fn gateNormRoles(f: [2]cuda.Function, s: cuda.Stream, roles: [3]DecodeGateRole, rows: u32, eps: f32) !void {
+/// `values`: FP32 scratch of 3 x rows x 2304 for the split up/norm launches (0: the one-CTA-a-row kernel).
+pub fn gateNormRoles(f: [4]cuda.Function, s: cuda.Stream, roles: [3]DecodeGateRole, rows: u32, eps: f32, values: u64) !void {
     var a: cuda.Args = .{};
     a.add(DecodeGates{ .roles = roles });
     a.add(eps);
     try go(f[0], s, .{ .x = rows, .y = rank / 2, .z = roles.len }, 256, &a);
-    try go(f[1], s, .{ .x = rows, .y = roles.len }, 512, &a);
+    if (values == 0) return go(f[1], s, .{ .x = rows, .y = roles.len }, 512, &a);
+    a = .{};
+    a.add(DecodeGates{ .roles = roles });
+    a.add(values);
+    try go(f[2], s, .{ .x = rows, .y = 2304 / 128, .z = roles.len }, 128, &a);
+    a = .{};
+    a.add(DecodeGates{ .roles = roles });
+    a.add(values);
+    a.add(eps);
+    try go(f[3], s, .{ .x = rows, .y = roles.len }, 512, &a);
 }
 
 /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).

@@ -433,6 +433,54 @@ __device__ __forceinline__ void gateUpNorm(
         if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (values[j] * scale));
     }
 }
+// Decode rows: gateUpNorm in two launches. The values come from column blocks on many SMs (gateUpNorm streamed the
+// rank-64 forget/gain rows through one CTA a row); the norm then runs gateUpNorm's own loop and reduction over them.
+__device__ __forceinline__ void gateUpValues(const float* h, const float* m, const uint16_t* zeta, const uint16_t* forget,
+                                             const uint16_t* gain, float* values) {
+    using namespace ink2l;
+    constexpr int C = 2304;
+    const size_t row = blockIdx.x;
+    __shared__ float z[kRank];
+    if (threadIdx.x < kRank) z[threadIdx.x] = bf(zeta[row * kRank + threadIdx.x]);
+    __syncthreads();
+    const int i = static_cast<int>(blockIdx.y) * blockDim.x + threadIdx.x;
+    if (i < C) values[row * C + i] = gateUpValue(h + row * C, m + row * C, z, forget, gain, i);
+}
+
+__device__ __forceinline__ void normValues(const float* values, const uint16_t* norm, uint16_t* out, float eps) {
+    using namespace ink2l;
+    constexpr int C = 2304, Threads = 512;
+    const size_t row = blockIdx.x;
+    __shared__ float sh[32];
+    float sum[1] = {0.f};
+    float kept[(C + Threads - 1) / Threads];
+#pragma unroll
+    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
+        const int col = threadIdx.x + j * Threads;
+        const float v = col < C ? values[row * C + col] : 0.f;
+        kept[j] = v;
+        sum[0] = __fadd_rn(sum[0], __fmul_rn(v, v));
+    }
+    blockSums<1>(sum, sh);
+    const float scale = rsqrtf(__fadd_rn(__fdiv_rn(sum[0], C), eps));
+#pragma unroll
+    for (int j = 0; j < (C + Threads - 1) / Threads; ++j) {
+        const int col = threadIdx.x + j * Threads;
+        if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (kept[j] * scale));
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_loop_gate_up_values(const float* h, const float* m, const uint16_t* zeta, const uint16_t* forget,
+                                const uint16_t* gain, float* values) {
+    gateUpValues(h, m, zeta, forget, gain, values);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+    tf_ink2_loop_gate_norm_values(const float* values, const uint16_t* norm, uint16_t* out, float eps) {
+    normValues(values, norm, out, eps);
+}
+
 extern "C" __global__ void __launch_bounds__(512)
     tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
                               const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
@@ -465,6 +513,19 @@ extern "C" __global__ void __launch_bounds__(512)
 tf_ink2_decode_gate_up_norm(const __grid_constant__ DecodeGates g, float eps) {
     const DecodeGateRole& a = g.roles[blockIdx.y];
     gateUpNorm(a.state, a.message, a.zeta, a.forget, a.gain, a.norm, a.out, eps);
+}
+
+// values: [3][rows][2304] FP32 scratch, a role a plane.
+extern "C" __global__ void __launch_bounds__(128)
+tf_ink2_decode_gate_up_values(const __grid_constant__ DecodeGates g, float* values) {
+    const DecodeGateRole& a = g.roles[blockIdx.z];
+    gateUpValues(a.state, a.message, a.zeta, a.forget, a.gain, values + size_t(blockIdx.z) * gridDim.x * 2304);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_ink2_decode_gate_norm_values(const __grid_constant__ DecodeGates g, const float* values, float eps) {
+    const DecodeGateRole& a = g.roles[blockIdx.y];
+    normValues(values + size_t(blockIdx.y) * gridDim.x * 2304, a.norm, a.out, eps);
 }
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200

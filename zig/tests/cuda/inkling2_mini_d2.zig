@@ -127,6 +127,8 @@ fn gateNorm(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *co
     defer want.free();
     var got = try cuda.DeviceBuffer.alloc(gpu.d, want.len);
     defer got.free();
+    var values = try cuda.DeviceBuffer.alloc(gpu.d, rows * H * 4);
+    defer values.free();
     const down = weights.ptr;
     const forget = down + H * 64 * 2;
     const gain = forget + H * 64 * 2;
@@ -134,15 +136,18 @@ fn gateNorm(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *co
     for ([_]usize{ 1, 16, 17, 64, rows }) |r| {
         try ink.loop_math_cuda.gate(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, 0, raw.ptr, r, H, eps);
         try ink.ops.mix(ops, s, .{ .partial = raw.ptr, .query = 0, .norm = @splat(norm), .out = want.ptr, .n_blocks = 0, .partial_bf16 = 0, .nq = 1, .rows = @intCast(r), .c = H, .eps = eps });
-        try ink.loop_math_cuda.gateNorm(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, norm, got.ptr, r, eps);
-        try s.synchronize();
-        var a = got;
-        var b = want;
-        a.len = r * H * 2;
-        b.len = a.len;
-        try same(gpu, "gate up plus norm BF16 outputs", a, b);
+        // Both forms: the one-CTA-a-row kernel and the split up/norm launches (values scratch).
+        for ([_]u64{ 0, values.ptr }) |scratch| {
+            try ink.loop_math_cuda.gateNorm(lm, s, state.ptr, message.ptr, down, forget, gain, zeta.ptr, norm, got.ptr, r, eps, scratch);
+            try s.synchronize();
+            var a = got;
+            var b = want;
+            a.len = r * H * 2;
+            b.len = a.len;
+            try same(gpu, "gate up plus norm BF16 outputs", a, b);
+        }
     }
-    check.pass("gate up plus norm 5/5 byte-equal at M=1/16/17/64/128", .{});
+    check.pass("gate up plus norm 10/10 byte-equal at M=1/16/17/64/128, one-CTA and split", .{});
 }
 
 fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *const ink.loop_math_cuda.Kernels) !void {
