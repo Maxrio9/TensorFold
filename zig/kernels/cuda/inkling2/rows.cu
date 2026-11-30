@@ -12,9 +12,9 @@ constexpr int kRows = 32, kOuts = 16, kCols = 128;
 __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_cast<uint32_t>(u) << 16); }
 
 // Lane l sums columns l, l + 32, ... then the xor tree, as tf_ink2_rowdot; C % 128 == 0.
-template <bool Bf16>
+template <bool Bf16, bool Cap = false>
 __device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
-                                            void* __restrict__ out, int rows, int J, int C, int act) {
+                                            void* __restrict__ out, int rows, int J, int C, int act, float cap = 0.0f) {
     __shared__ float xs[kRows][kCols];
     __shared__ float ws[kOuts][kCols];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -62,7 +62,12 @@ __device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, cons
             float s = acc[i][j];
             for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
             if (lane != 0 || row >= rows || j0 + j >= J) continue;
-            if (act == 1) s = 1.0f / (1.0f + expf(-s));
+            if constexpr (Cap) {
+                const float r = ink2r::bf(__bfloat16_as_ushort(__float2bfloat16_rn(s)));
+                s = tanhf(r / cap) * cap;
+            } else if (act == 1) {
+                s = 1.0f / (1.0f + expf(-s));
+            }
             const size_t index = static_cast<size_t>(row) * J + j0 + j;
             if constexpr (Bf16) static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(s));
             else static_cast<float*>(out)[index] = s;
@@ -70,9 +75,9 @@ __device__ __forceinline__ void rowDotTiles(const uint16_t* __restrict__ x, cons
     }
 }
 
-template <bool Bf16>
+template <bool Bf16, bool Cap = false>
 __device__ __forceinline__ void rowDotMma(const uint16_t* x, const uint16_t* w, void* out,
-                                         int rows, int cols, int width, int act) {
+                                         int rows, int cols, int width, int act, float cap = 0.0f) {
     using namespace ink2gemm;
     Acc acc = {};
     dot(x, w, rows, cols, width, acc);
@@ -85,7 +90,13 @@ __device__ __forceinline__ void rowDotMma(const uint16_t* x, const uint16_t* w, 
                 const int r = row(mi, e), c = col(ni, e);
                 if (r >= rows || c >= cols) continue;
                 const float sum = acc[mi][ni][e];
-                const float value = act == 1 ? 1.0f / (1.0f + expf(-sum)) : sum;
+                float value;
+                if constexpr (Cap) {
+                    const float rbf = ink2r::bf(__bfloat16_as_ushort(__float2bfloat16_rn(sum)));
+                    value = tanhf(rbf / cap) * cap;
+                } else {
+                    value = act == 1 ? 1.0f / (1.0f + expf(-sum)) : sum;
+                }
                 const size_t index = size_t(r) * cols + c;
                 if constexpr (Bf16)
                     static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(value));
@@ -94,7 +105,125 @@ __device__ __forceinline__ void rowDotMma(const uint16_t* x, const uint16_t* w, 
             }
 }
 
+template <bool OneRow, bool ApplyCap>
+__device__ __forceinline__ void rowDotVec(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
+                                          void* __restrict__ out, int rows, int J, int C, int out_bf16, int act, float cap) {
+    __shared__ float xs[OneRow ? 1 : 8][256];
+    __shared__ float ws[8][256];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = OneRow ? 0 : static_cast<int>(blockIdx.x) * 8;
+    const int nr = OneRow ? 1 : min(8, rows - r0);
+    const int j = static_cast<int>(blockIdx.y) * 8 + warp;
+    const bool valid_j = j < J;
+    float acc[OneRow ? 1 : 8];
+#pragma unroll
+    for (int r = 0; r < (OneRow ? 1 : 8); ++r) acc[r] = 0.0f;
+
+    for (int c0 = 0; c0 < C; c0 += 256) {
+        __syncthreads();
+        if constexpr (OneRow) {
+            if (warp == 0) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + c0 + lane * 8);
+                const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+                float* xd = &xs[0][lane * 8];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    xd[2 * k] = bf(static_cast<uint16_t>(xu[k] & 0xffffu));
+                    xd[2 * k + 1] = bf(static_cast<uint16_t>(xu[k] >> 16));
+                }
+            }
+        } else {
+            if (warp < nr) {
+                const uint4 xv = *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + warp) * C + c0 + lane * 8);
+                const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+                float* xd = &xs[warp][lane * 8];
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    xd[2 * k] = bf(static_cast<uint16_t>(xu[k] & 0xffffu));
+                    xd[2 * k + 1] = bf(static_cast<uint16_t>(xu[k] >> 16));
+                }
+            }
+        }
+        if (valid_j) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(j) * C + c0 + lane * 8));
+            const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
+            float* wd = &ws[warp][lane * 8];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                wd[2 * k] = bf(static_cast<uint16_t>(wu[k] & 0xffffu));
+                wd[2 * k + 1] = bf(static_cast<uint16_t>(wu[k] >> 16));
+            }
+        }
+        __syncthreads();
+        if (valid_j) {
+#pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                const int col = m * 32 + lane;
+                const float wval = ws[warp][col];
+                if constexpr (OneRow) {
+                    acc[0] += xs[0][col] * wval;
+                } else {
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) {
+                        if (r < nr) acc[r] += xs[r][col] * wval;
+                    }
+                }
+            }
+        }
+    }
+    if (!valid_j) return;
+#pragma unroll
+    for (int r = 0; r < (OneRow ? 1 : 8); ++r) {
+        if (!OneRow && r >= nr) break;
+        float s = acc[r];
+        for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane != 0) continue;
+        if constexpr (ApplyCap) {
+            const float rbf = bf(__bfloat16_as_ushort(__float2bfloat16_rn(s)));
+            s = tanhf(rbf / cap) * cap;
+        } else if (act == 1) {
+            s = 1.0f / (1.0f + expf(-s));
+        }
+        const size_t index = static_cast<size_t>(r0 + r) * J + j;
+        if constexpr (!ApplyCap) {
+            if (out_bf16)
+                static_cast<uint16_t*>(out)[index] = __bfloat16_as_ushort(__float2bfloat16_rn(s));
+            else
+                static_cast<float*>(out)[index] = s;
+        } else {
+            static_cast<float*>(out)[index] = s;
+        }
+    }
+}
+
 }  // namespace ink2r
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_cap(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, float* __restrict__ out,
+    int rows, int j, int c, float cap) {
+    if (rows == 1)
+        ink2r::rowDotVec<true, true>(x, W, out, 1, j, c, 0, 0, cap);
+    else
+        ink2r::rowDotVec<false, true>(x, W, out, rows, j, c, 0, 0, cap);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_vec(
+    const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out,
+    int rows, int j, int c, int out_bf16, int act) {
+    if (rows == 1)
+        ink2r::rowDotVec<true, false>(x, W, out, 1, j, c, out_bf16, act, 0.0f);
+    else
+        ink2r::rowDotVec<false, false>(x, W, out, rows, j, c, out_bf16, act, 0.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_cap(
+    const uint16_t* x, const uint16_t* w, float* out, int rows, int j, int c, int act, float cap) {
+#if __CUDA_ARCH__ >= 1200
+    ink2r::rowDotMma<false, true>(x, w, out, rows, j, c, act, cap);
+#else
+    ink2r::rowDotTiles<false, true>(x, w, out, rows, j, c, act, cap);
+#endif
+}
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles(
     const uint16_t* x, const uint16_t* w, float* out, int rows, int j, int c, int act) {

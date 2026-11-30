@@ -140,7 +140,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_coeff(
     if (lane == 0) {
         // k <= 4096: 128 scalar steps + warp tree; proxy allows 4096 FP32 roundings and a BF16 product ulp.
         const double wr = __dmul_ru(0x1p-16, __dsqrt_ru(wn));
-        const double pr = __dmul_ru(0x1.2p-7, __dsqrt_ru(pn));
+        const double pr = __dmul_ru(0x1p-12, __dsqrt_ru(pn));
         coeff[v] = __double2float_ru(__dadd_ru(__dadd_ru(wr, pr), __dsqrt_ru(dn)));
     }
 }

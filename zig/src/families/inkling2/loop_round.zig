@@ -433,13 +433,16 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const hidden = m.s.hidden + shape.head0 * h * 2;
     if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
     const fp8 = if (m.fp8_head) if (m.lazy_head) |*head| head.row_map == 0 and head.weight.n == c.unpadded_vocab and head.weight.k == h else false else false;
+    var capped = false;
     if (fp8) {
         // Opt-in and lossy: half the head's bytes. The codes keep the vocabulary order (no hot-vocabulary map).
         const head = &m.lazy_head.?;
         try head.lane.matmulOut(s, hidden, h, heads, head.weight, m.s.logits, .f32, 0);
-    } else try ops.unembed(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode);
-    try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
-    try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+    } else capped = try ops.unembedCap(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode, c.logit_cap);
+    if (!capped) {
+        try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
+        try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
+    }
 }
 
 // Adapted from MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold @ 7defca9, 0020, MiaAI Lab, Apache-2.0.
