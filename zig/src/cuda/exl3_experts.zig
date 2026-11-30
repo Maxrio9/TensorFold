@@ -275,6 +275,7 @@ pub const Experts = struct {
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
+        const gate_sk: u32 = if (use_vector and tile >= 16 and d % (16 * 4 * 2) == 0) 2 else g_sk;
         const vector = if (use_vector) e.x3ld else null;
         const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
@@ -340,7 +341,7 @@ pub const Experts = struct {
         g.add(i32d(d));
         g.add(i32d(w));
         g.add(i32d(p));
-        g.add(i32d(g_sk));
+        g.add(i32d(gate_sk));
         g.add(maxm_a);
         g.add(i32d(slots));
         g.add(i32d(nx));
@@ -349,7 +350,7 @@ pub const Experts = struct {
         g.add(std_a);
         g.add(skip_a);
         try launch_.launch(gate_proj, .{
-            .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * g_sk * mtu),
+            .grid = projectionGrid(resident != null, nx, w / if (resident) |r_cfg| r_cfg.gateup.columns else cols, 2 * gate_sk * mtu),
             .block = .{ .x = threads, .y = 1, .z = 1 },
             .shared = if (resident) |r_cfg| r_cfg.gateup.shared else 0,
             .pdl = vector != null,
@@ -364,7 +365,7 @@ pub const Experts = struct {
         ep.add(sc.xd);
         ep.add(i32d(p));
         ep.add(i32d(w));
-        ep.add(i32d(g_sk));
+        ep.add(i32d(gate_sk));
         ep.add(i32d(l.experts));
         ep.add(l.limit);
         ep.add(l.act_mode);
