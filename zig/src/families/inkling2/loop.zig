@@ -10,9 +10,9 @@ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
 }
 
-/// The most streams a server may hold with an explicit --parallel. 32 streams read each routed expert about once a
-/// plain round on GB10, nearly the bytes 16 streams read, so aggregate decode grows with them (c32 ~305 tok/s).
-pub const max_slots = 32;
+/// The most streams a server may hold with an explicit --parallel. From 16 streams on, a plain round on GB10 reads
+/// most routed experts of every visit, so aggregate decode grows with streams (c16 ~220, c32 ~305, c64 ~410 tok/s).
+pub const max_slots = 64;
 /// The streams a server takes when --parallel is not given (unchanged from the former cap of 16).
 pub const auto_slots = 16;
 pub const modelopt_prompt_rows: usize = 2048;

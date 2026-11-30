@@ -14,7 +14,7 @@ struct DecodePart {
 };
 
 struct DecodeParts {
-    DecodePart part[32];
+    DecodePart part[64];  // 3,584 bytes by value: launch.Args.max_bytes
 };
 
 template <typename Cache, bool Dynamic>

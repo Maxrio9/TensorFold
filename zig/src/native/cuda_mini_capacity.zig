@@ -337,10 +337,10 @@ test "Mini capacity: four-stream DFlash2 reports its own weight, KV, scratch and
     const pool: budget.Pool = .{ .total = 32 * gib, .free = 31 * gib, .reserve = 4 * gib, .limit = null, .unified = false };
     const q: Query = .{ .parallel = 4, .context = 8704, .format = .fp8, .cache_entries = 0 };
     for ([_]struct { weights: u64, ready: u64, fp8_head: bool }{
-        .{ .weights = 989_966_848, .ready = 17_102_792_176, .fp8_head = false },
-        .{ .weights = 988_977_664, .ready = 17_101_802_992, .fp8_head = false },
-        .{ .weights = 624_644_608, .ready = 16_737_469_936, .fp8_head = true },
-        .{ .weights = 623_655_424, .ready = 16_736_480_752, .fp8_head = true },
+        .{ .weights = 989_966_848, .ready = 17_102_793_712, .fp8_head = false },
+        .{ .weights = 988_977_664, .ready = 17_101_804_528, .fp8_head = false },
+        .{ .weights = 624_644_608, .ready = 16_737_471_472, .fp8_head = true },
+        .{ .weights = 623_655_424, .ready = 16_736_482_288, .fp8_head = true },
     }) |row| {
         ck.draft_arena = row.weights;
         ck.draft_fp8_head = row.fp8_head;

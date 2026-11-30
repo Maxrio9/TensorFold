@@ -361,7 +361,7 @@ test "plan device arguments reject incomplete and out-of-range values" {
         &.{ "Org/Test", "--device-mib", "0", "--parallel", "1" },
         &.{ "Org/Test", "--device-mib", "17592186044416", "--parallel", "1" },
         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "0" },
-        &.{ "Org/Test", "--device-mib", "16303", "--parallel", "33" },
+        &.{ "Org/Test", "--device-mib", "16303", "--parallel", "65" },
         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "auto" },
         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "1", "--compute-capability", "8.9" },
         &.{ "Org/Test", "--device-mib", "16303", "--parallel", "1", "--free-mib", "16304" },
