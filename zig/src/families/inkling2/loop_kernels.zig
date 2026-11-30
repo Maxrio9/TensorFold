@@ -69,7 +69,7 @@ pub const Kernels = struct {
         if (rows <= 16 or (decode and k.glue.stable_decode_arithmetic))
             return d.decode(s, w, x, .bf16, rows, out, .bf16);
         if (k.prompt_dense) |dense| {
-            if (try dense.run(d, s, w, x, out, rows)) return;
+            if (try dense.run(d, s, w, x, out, rows, decode)) return;
         }
         return d.prompt(s, w, x, .bf16, rows, out, .bf16);
     }

@@ -205,8 +205,9 @@ pub const Dense = struct {
         return w.halves == 8 or w.halves == 10 or w.halves == 12;
     }
 
-    pub fn run(k: Dense, d: *const exl3.Dense, s: cuda.Stream, w: Weight, x: u64, out: u64, rows: usize) !bool {
+    pub fn run(k: Dense, d: *const exl3.Dense, s: cuda.Stream, w: Weight, x: u64, out: u64, rows: usize, decode: bool) !bool {
         if (rows < tile_rows or !match(d, w)) return false;
+        if (decode and rows < 192 and (rows / tile_rows) * (w.n / 128) < 48) return false;
         // The ordinary split-K partials are idle during this projection. Reuse the larger existing buffer.
         var scratch = d.xh orelse return false;
         if (d.z) |partial| {
