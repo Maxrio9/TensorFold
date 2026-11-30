@@ -99,7 +99,7 @@ pub fn ar(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
 pub fn arRoles(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq != 1 or a.rows <= 0 or a.c <= 0)
         return error.Inkling2LoopArShape;
-    if (a.rows > 128) if (k.ar_broadcast) |f| {
+    if (a.rows >= 1) if (k.ar_broadcast) |f| {
         var args: cuda.Args = .{};
         args.add(a);
         return go(f, s, .{ .x = @intCast(a.rows) }, 512, &args);
@@ -129,7 +129,7 @@ pub fn messages(
     if (rows == 0 or core_layers == 0 or c == 0) return error.Inkling2LoopMessageShape;
     var a: cuda.Args = .{};
     for ([_]u64{ bank0_bf16, bank1_bf16, queries_qm_f32, queries_kv_f32, out_f32 }) |v| a.add(v);
-    if (rows > 128 and core_layers == 1 and c == 2304) if (k.message_roles) |f| {
+    if (rows >= 48 and core_layers == 1 and c == 2304) if (k.message_roles) |f| {
         a.add(int(rows));
         a.add(eps);
         return go(f, s, .{ .x = @intCast(rows) }, 256, &a);

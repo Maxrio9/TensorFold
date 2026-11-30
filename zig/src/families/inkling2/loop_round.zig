@@ -163,7 +163,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         rows * attention.subs <= m.promptRows();
     const single_decode = shape.decode and m.w.c.exl3 and shape.count == 1 and rows <= window_rows;
     const fused_prep = (batched or single_decode) and k.attn.decode_conv_prep;
-    const gate_roles = if (single_decode and h == 2304) k.loop.decode_gates else null;
+    const gate_roles = if (shape.decode and m.w.c.exl3 and rows <= 128 and h == 2304) k.loop.decode_gates else null;
     const selected = m.slot;
     defer m.slot = selected;
     const conv_at = m.layout.at(0).conv_offset;
