@@ -223,6 +223,7 @@ pub const Kernels = struct {
         const batched = try k.mod.function("tf_ink2_decode_attn_fp8_prefetch");
         try batched.allowDynamicShared(prefetch_shared_fp8);
         k.decode_attn_prefetch = batched;
+        k.prefetch_shared = prefetch_shared_fp8;
     }
 
     pub fn enableFp8PrefetchSplit(k: *Kernels) !void {
