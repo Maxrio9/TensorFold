@@ -186,7 +186,7 @@ pub const Drafter = struct {
             .dense = dense,
             .lane = lane,
             .qk = .{ try k.mod.function("tf_ink2_df_qk"), try k.mod.function("tf_ink2_df_qk_batch") },
-            .attention = .{ try k.mod.function("tf_ink2_df_attn"), try k.mod.function("tf_ink2_df_attn_batch") },
+            .attention = .{ try k.mod.function("tf_ink2_df_attn_fast"), try k.mod.function("tf_ink2_df_attn_batch_fast") },
             .convolve = .{ try k.mod.function("tf_ink2_df_conv"), try k.mod.function("tf_ink2_df_conv_batch") },
             .select = .{ try k.mod.function(select), try k.mod.function(select_batch) },
             .tail = try k.mod.function("tf_ink2_df_tail"),
@@ -319,10 +319,10 @@ pub const Drafter = struct {
         };
         if (session != null) {
             try launch(d.qk[0], s, block, w_.heads + w_.kv_heads, 1, 64, .{ qk, position });
-            try launch(d.attention[0], s, chunks, w_.kv_heads, 1, 256, .{ at, position, @as(i32, w_.window) });
+            try launch(d.attention[0], s, chunks, w_.kv_heads, 1, 128, .{ at, position, @as(i32, w_.window) });
         } else {
             try launch(d.qk[1], s, block, w_.heads + w_.kv_heads, batch, 64, .{ qk, position, kv });
-            try launch(d.attention[1], s, chunks, w_.kv_heads, batch, 256, .{ at, position, @as(i32, w_.window), kv });
+            try launch(d.attention[1], s, chunks, w_.kv_heads, batch, 128, .{ at, position, @as(i32, w_.window), kv });
         }
         const heads = batch * block * w_.heads;
         try launch(d.k.merge, s, heads, 1, 1, 128, .{

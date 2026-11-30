@@ -4,6 +4,7 @@
 
 #include "common/dspark_pick.cuh"
 #include "common/reduce.cuh"
+#include "common/qmm_frag.cuh"
 
 namespace ink2d {
 
@@ -18,6 +19,10 @@ __device__ __forceinline__ float bf(uint16_t u) { return __uint_as_float(static_
 __device__ __forceinline__ uint16_t tobf(float f) { return __bfloat16_as_ushort(__float2bfloat16_rn(f)); }
 
 __device__ __forceinline__ float bfr(float f) { return bf(tobf(f)); }
+
+__device__ __forceinline__ uint32_t pack2(uint16_t lo, uint16_t hi) {
+    return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
 
 // One sum over the block in a fixed order: warp shuffles, then warp 0 over the warps' partials.
 __device__ __forceinline__ float blockSum(float v, float* sh) {
@@ -228,6 +233,139 @@ __device__ __forceinline__ void ink2DraftAttn(AttnArgs a, int pos0, int window, 
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_dsp_attn(AttnArgs a) {
     ink2DraftAttn<false>(a, 0, 0);
+}
+
+// MMA + vectorized uint4 draft sliding attention for DFlash2 (4 warps x 16 rows/warp >= kMaxQ = 48).
+template <bool sliding>
+__device__ __forceinline__ void ink2DraftAttnFast(AttnArgs a, int pos0, int window, int chunk_stride = 0) {
+    using namespace ink2d;
+    constexpr int kPadD = kD + 8;
+    __shared__ __align__(16) uint16_t sk[kKT * kPadD];
+    __shared__ __align__(16) uint16_t sv[kKT * kPadD];
+    if constexpr (sliding) {
+        a.lo = max(0, pos0 - window + 1);
+        a.hi = pos0 + a.T - 1;
+        a.c0 = a.lo / kChunk;
+    }
+    const int j = blockIdx.y, c = a.c0 + blockIdx.x, tid = threadIdx.x;
+    const int g = a.hq / a.hk, nq = a.T * g, nqt = a.T * a.hq;
+    const int k0 = max(a.lo, c * kChunk), k1 = min(a.hi + 1, (c + 1) * kChunk);
+    const int warp = tid >> 5, lane = tid & 31, gm = lane >> 2, tm = lane & 3;
+    const bool busy = warp * 16 < nq;
+    int qi[2];
+    bool ok[2];
+    size_t qrow[2];
+    uint32_t qa[8][4];
+    for (int i = 0; i < 2; ++i) {
+        qi[i] = warp * 16 + gm + i * 8;
+        ok[i] = qi[i] < nq;
+        qrow[i] = ok[i] ? (static_cast<size_t>(qi[i] / g) * a.hq + j * g + qi[i] % g) : 0;
+    }
+    for (int k = 0; k < 8; ++k) {
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(a.q + qrow[i] * kD + 16 * k + 2 * tm);
+            qa[k][i] = ok[i] ? src[0] : 0u;
+            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+        }
+    }
+    float acc[16][4];
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float sm[2] = {-INFINITY, -INFINITY};
+    float sl[2] = {0.0f, 0.0f};
+    for (int kt = k0; kt < k1; kt += kKT) {
+        const int nk = min(kKT, k1 - kt);
+        for (int e = tid; e < kKT * (kD / 8); e += 128) {
+            const int kk = e >> 4, col = (e & 15) * 8;
+            uint4 kv = make_uint4(0, 0, 0, 0), vv = make_uint4(0, 0, 0, 0);
+            if (kk < nk) {
+                const size_t at = (static_cast<size_t>((kt + kk) % a.ring) * a.hk + j) * kD + col;
+                kv = *reinterpret_cast<const uint4*>(a.kc + at);
+                vv = *reinterpret_cast<const uint4*>(a.vc + at);
+            }
+            *reinterpret_cast<uint4*>(sk + kk * kPadD + col) = kv;
+            *reinterpret_cast<uint4*>(sv + kk * kPadD + col) = vv;
+        }
+        __syncthreads();
+        if (busy) {
+            float sc[4][4];
+            for (int u = 0; u < 4; ++u) {
+                sc[u][0] = sc[u][1] = sc[u][2] = sc[u][3] = 0.0f;
+                const uint16_t* krow = sk + (8 * u + gm) * kPadD + 2 * tm;
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + 16 * k);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + 16 * k + 8);
+                    qmm_frag::mma(sc[u], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
+                }
+            }
+            float mx[2] = {sm[0], sm[1]};
+            for (int u = 0; u < 4; ++u) {
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const int kk = 8 * u + 2 * tm + (e & 1);
+                    const int key = kt + kk;
+                    const bool live = ok[i] && kk < nk && (!sliding || key >= pos0 || key > pos0 + qi[i] / g - window);
+                    sc[u][e] = live ? sc[u][e] * a.scale : -INFINITY;
+                    mx[i] = fmaxf(mx[i], sc[u][e]);
+                }
+            }
+            float al[2];
+            for (int i = 0; i < 2; ++i) {
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                al[i] = sliding && mx[i] == -INFINITY ? 1.0f : expf(sm[i] - mx[i]);
+                sm[i] = mx[i];
+                sl[i] *= al[i];
+            }
+            uint16_t p[4][4];
+            float psum[2] = {0.0f, 0.0f};
+            for (int u = 0; u < 4; ++u) {
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const float pv = (sliding && mx[i] == -INFINITY) ? 0.0f : expf(sc[u][e] - mx[i]);
+                    p[u][e] = tobf(pv);
+                    psum[i] += bf(p[u][e]);
+                }
+            }
+            for (int i = 0; i < 2; ++i) {
+                psum[i] += __shfl_xor_sync(0xffffffffu, psum[i], 1);
+                psum[i] += __shfl_xor_sync(0xffffffffu, psum[i], 2);
+                sl[i] += psum[i];
+            }
+            for (int n = 0; n < 16; ++n) {
+                acc[n][0] *= al[0];
+                acc[n][1] *= al[0];
+                acc[n][2] *= al[1];
+                acc[n][3] *= al[1];
+            }
+            for (int u = 0; u < 2; ++u) {
+                const uint32_t a0 = pack2(p[2 * u][0], p[2 * u][1]), a1 = pack2(p[2 * u][2], p[2 * u][3]);
+                const uint32_t a2 = pack2(p[2 * u + 1][0], p[2 * u + 1][1]);
+                const uint32_t a3 = pack2(p[2 * u + 1][2], p[2 * u + 1][3]);
+                const uint16_t* v0 = sv + (16 * u + 2 * tm) * kPadD + gm;
+                for (int n = 0; n < 16; ++n) {
+                    const uint16_t* vp = v0 + 8 * n;
+                    const uint32_t b0 = pack2(vp[0], vp[kPadD]);
+                    const uint32_t b1 = pack2(vp[8 * kPadD], vp[9 * kPadD]);
+                    qmm_frag::mma(acc[n], a0, a1, a2, a3, b0, b1);
+                }
+            }
+        }
+        __syncthreads();
+    }
+    if (!busy) return;
+    for (int i = 0; i < 2; ++i) {
+        if (!ok[i]) continue;
+        const size_t rh = static_cast<size_t>(blockIdx.x) * (chunk_stride ? chunk_stride : nqt)
+            + (qi[i] / g) * a.hq + j * g + qi[i] % g;
+        float* o = a.po + rh * kD + 2 * tm;
+        for (int n = 0; n < 16; ++n) {
+            *reinterpret_cast<float2*>(o + 8 * n) = make_float2(acc[n][2 * i], acc[n][2 * i + 1]);
+        }
+        if (tm == 0) {
+            a.pml[rh * 2] = sm[i];
+            a.pml[rh * 2 + 1] = sl[i];
+        }
+    }
 }
 
 #include "draft_fp8.cuh"

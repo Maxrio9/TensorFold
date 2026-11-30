@@ -48,6 +48,21 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_df_attn_batch(
     ink2DraftAttn<true>(a, positions[b], window, gridDim.z * a.T * a.hq);
 }
 
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_df_attn_fast(AttnArgs a, const int* position, int window) {
+    ink2DraftAttnFast<true>(a, *position, window);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_df_attn_batch_fast(
+    AttnArgs a, const int* positions, int window, const ink2df::PtrBatch* kv) {
+    const int b = blockIdx.z, head_offset = b * a.T * a.hq;
+    a.q += head_offset * ink2d::kD;
+    a.kc = reinterpret_cast<const uint16_t*>(kv->k[b]);
+    a.vc = reinterpret_cast<const uint16_t*>(kv->v[b]);
+    a.po += head_offset * ink2d::kD;
+    a.pml += head_offset * 2;
+    ink2DraftAttnFast<true>(a, positions[b], window, gridDim.z * a.T * a.hq);
+}
+
 // Each row's coefficients are shared by groups of 16 channels. The prior row stays inside this block.
 __device__ __forceinline__ void ink2DfConv(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ dyn, const uint16_t* __restrict__ base,
