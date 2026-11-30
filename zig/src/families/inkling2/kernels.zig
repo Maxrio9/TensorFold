@@ -260,6 +260,7 @@ pub const Rows = struct {
     streams: u32 = 1, // segments in `segs`: one stream's prompt rows take the prompt kernel
     sliding_prompt: bool = false,
     decode: bool = false,
+    active_global_subs: u32 = 0,
     prompt_last_pos: ?u32 = null,
     relative: ?struct { state: u64, projection: u64 } = null,
 };
@@ -361,7 +362,7 @@ pub const DecodeAttention = struct { q: u64, tab: u64, part_o: u64, part_ml: u64
 pub fn attendDecode(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32, d: DecodeAttention, parts: DecodeParts, fp8: bool) !void {
     const per: u32 = if (l.window == 0) subs else 1;
     const slots_rh = stride * per;
-    const z = if (l.window == 0) slots_rh else tileChunks(r.heads / r.kv_heads, l);
+    const z = if (l.window == 0) (if (r.active_global_subs > 0) @min(slots_rh, r.active_global_subs) else slots_rh) else tileChunks(r.heads / r.kv_heads, l);
     var a: cuda.Args = .{};
     for ([_]u64{ d.q, d.tab, r.segs, d.part_o, d.part_ml }) |v| a.add(v);
     for ([_]u32{ r.heads, r.kv_heads, l.ring, l.window, l.chunk, slots_rh }) |v| a.add(int(v));
@@ -441,7 +442,7 @@ pub fn attend(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride: u32,
         for ([_]u32{ r.heads, r.kv_heads, l.ring, 0, l.chunk, 0, slots_rh }) |v| a.add(int(v));
         a.add(scale);
         a.add(int(1));
-        try chunkAttention(k, s, r, kv, slots_rh, &a);
+        try chunkAttention(k, s, r, kv, if (r.active_global_subs > 0) @min(slots_rh, r.active_global_subs) else slots_rh, &a);
     } else if (r.streams == 1) { // one stream's rows: 128 pairs a block share each K/V tile, the fold's bits
         var p: cuda.Args = .{};
         for ([_]u64{ q, kv.k, kv.v, bias_input, r.segs, part_o, part_ml }) |v| p.add(v);

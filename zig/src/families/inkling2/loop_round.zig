@@ -50,6 +50,7 @@ pub const Shape = struct {
     decode: bool = false,
     all_sampled: bool = false,
     lazy_k: u8 = 0,
+    global_subs: u16 = 0,
     prompt_last_pos: ?u32 = null,
 };
 
@@ -130,6 +131,11 @@ pub fn prepareDecode(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []con
     var shape = try prepare(m, s, chains, 0, heads, taps);
     shape.decode = true;
     shape.prompt_last_pos = null;
+    var max_pos: usize = 0;
+    for (chains) |chain| max_pos = @max(max_pos, chain.position + chain.tokens.len - 1);
+    const need_subs = max_pos / attention.global_sub + 1;
+    const max_subs = attention.chunks(m.context - 1, attention.global_chunk) * attention.subs;
+    shape.global_subs = @intCast(@min(max_subs, std.math.ceilPowerOfTwo(usize, need_subs) catch max_subs));
     if (chains.len > 1) {
         shape.all_sampled = for (chains) |chain| {
             if (!chain.sampled) break false;
@@ -308,6 +314,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 .last_pos = @intCast(m.context - 1),
                 .streams = @intCast(parts.len),
                 .decode = true,
+                .active_global_subs = if (shape.decode and dynamic) shape.global_subs else 0,
             };
             const fp8 = m.layout.format == .fp8;
             try attention.prepDecode(&k.attn, s, r, geometry, prep, .{
@@ -354,6 +361,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 .sliding_prompt = lw.attn.exl3 != null and shape.count == 1 and !part.record and
                     part.rows >= attention.sliding_prompt_min_rows,
                 .decode = shape.decode and m.w.c.exl3,
+                .active_global_subs = if (shape.decode and dynamic) shape.global_subs else 0,
                 .prompt_last_pos = shape.prompt_last_pos,
                 .relative = if (shape.prompt_last_pos != null and lw.attn.exl3 != null)
                     .{ .state = m.s.rel_prepared, .projection = lw.attn.rel_proj }
