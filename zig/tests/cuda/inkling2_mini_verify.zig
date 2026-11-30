@@ -51,14 +51,116 @@ fn fill(o: *ink.native.Owned, prompt: []const u32, last: bool) !void {
     try o.model.reset(o.stream);
     var at: usize = 0;
     while (at < prompt.len) {
-        const end = @min(at + o.model.promptRows(), prompt.len);
+        const end = ink.loop.chunkEnd(at, prompt.len, &.{}, o.model.promptRows(), o.backend.balance_prefill);
+        if (std.c.getenv("TF_INKLING2_PROMPT_TRIM")) |flag| if (flag[0] == '1') {
+            const keep_from = @max(at, @min(end -| 8, prompt.len -| (2047 + 8)));
+            o.model.trim_tail = keep_from - at;
+            o.model.trim_pos = at;
+        };
         try o.model.forward(&o.kernels, o.stream, prompt[at..end], at, end - at - 1, @intFromBool(last and end == prompt.len), false);
+        o.model.trim_tail = 0;
         at = end;
     }
 }
 
+fn prefillPaging(gpu: check.Gpu, model: []const u8, context: u32) !ink.native.Paging {
+    const kv = @import("core").kv_pool;
+    var why: ink.capacity.ConfigWhy = .{};
+    var ck = try ink.capacity.Checkpoint.read(gpu.gpa, gpu.io, model, true, null, null, try gpu.ctx.capability(), &why);
+    const unified = (try gpu.ctx.attribute(.integrated)) != 0;
+    _ = ck.placeHostEmbed(ink.loop.hostEmbed(null, unified), unified);
+    ck.prompt_rows = ink.loop.promptRows(ck.exl3);
+    const bytes = try ck.allocationsMode(context, .fp8, true);
+    const layout: kv.Layout = .{
+        .fixed_bytes = bytes.stream(),
+        .token_bytes = bytes.global_kv_per_token,
+        .page_tokens = ink.native.page_tokens,
+        .snap_bytes = 0,
+    };
+    const count = layout.need(context, 0, ink.native.window_rows);
+    return .{
+        .layout = layout,
+        .pool = .{ .lanes = 1, .snaps = 0, .copied = 0, .pages = count },
+        .ready_bytes = bytes.weights() + bytes.state() + count * layout.pageBytes(),
+        .prompt_rows = ck.prompt_rows,
+    };
+}
+
+/// Teacher-force the same prefix through solo and a fixed batch of 16. Use the dense head in both.
+pub fn concurrentMargin(gpu: check.Gpu, model: []const u8, fixture: []const u8) !void {
+    const count = 16;
+    const a = gpu.gpa;
+    const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+    defer a.free(data);
+    const rows = try std.json.parseFromSlice([]const Row, a, data, .{ .ignore_unknown_fields = true });
+    defer rows.deinit();
+    var context: usize = 0;
+    for (rows.value) |row| {
+        if (row.prompt_ids.len == 0 or row.generated_ids.len == 0) return error.BadTeacherFixture;
+        context = @max(context, row.prompt_ids.len + row.generated_ids.len);
+    }
+    if (context == 0) return error.BadTeacherFixture;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    defer loaded.deinit(loaded.ctx);
+    try loaded.reserve(loaded.ctx, count);
+    const o = loaded.target;
+    const vocab = o.weights.c.text.unpadded_vocab;
+    const live: cuda.DeviceBuffer = .{ .d = gpu.d, .ptr = o.model.s.logits, .len = count * vocab * 4 };
+    const batch = try a.alloc(f32, count * vocab);
+    defer a.free(batch);
+    for (rows.value) |row| {
+        for (0..count) |slot| {
+            o.model.slot = slot;
+            try fill(o, row.prompt_ids, false);
+        }
+        o.model.slot = 0;
+        try marginRow(o, live, row, vocab, batch);
+    }
+}
+
+fn marginRow(o: *ink.native.Owned, live: cuda.DeviceBuffer, row: Row, vocab: usize, batch: []f32) !void {
+    const count = 16;
+    const prefix = try o.gpa.alloc(f32, row.generated_ids.len * vocab);
+    defer o.gpa.free(prefix);
+    for (row.generated_ids, 0..) |_, i| {
+        try o.backend.decode(row.generated_ids[i..][0..1], row.prompt_ids.len + i, false);
+        try o.stream.synchronize();
+        try live.download(0, std.mem.sliceAsBytes(prefix[i * vocab ..][0..vocab]));
+    }
+    try fill(o, row.prompt_ids, false);
+    var first_flip: ?usize = null;
+    var max_diff: f32 = 0;
+    var distinct: usize = 0;
+    var equal_slots: usize = 0;
+    for (row.generated_ids, 0..) |_, i| {
+        const tokens = row.generated_ids[i..][0..1];
+        const pos = row.prompt_ids.len + i;
+        var chains: [count]@TypeOf(o.model).Chain = undefined;
+        for (&chains, 0..) |*c, slot| c.* = .{ .slot = slot, .position = pos, .tokens = tokens, .record = false };
+        try o.backend.decodeRound(&chains, count, false);
+        try o.stream.synchronize();
+        try live.download(0, std.mem.sliceAsBytes(batch));
+        const solo = prefix[i * vocab ..][0..vocab];
+        const got = batch[0..vocab];
+        for (1..count) |slot| equal_slots += @intFromBool(std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(batch[slot * vocab ..][0..vocab])));
+        if (!std.mem.eql(u8, std.mem.sliceAsBytes(solo), std.mem.sliceAsBytes(got))) distinct += 1;
+        for (solo, got) |s, b| max_diff = @max(max_diff, @abs(s - b));
+        const s = std.mem.indexOfMax(f32, solo);
+        const b = std.mem.indexOfMax(f32, got);
+        if (s != b and first_flip == null) {
+            first_flip = i + 2;
+            std.debug.print("MARGIN {s} token={d} solo_id={d} batch_id={d} solo=({d:.7},{d:.7}) batch=({d:.7},{d:.7}) solo_gap={d:.7} batch_gap={d:.7}\n", .{
+                row.id, i + 2, s, b, solo[s], solo[b], got[s], got[b], solo[s] - solo[b], got[b] - got[s],
+            });
+        }
+    }
+    std.debug.print("MARGIN SUMMARY {s} first_flip={any} distinct={d}/{d} identical_batch_slots={d}/{d} max_abs={d:.7}\n", .{
+        row.id, first_flip, distinct, row.generated_ids.len, equal_slots, (count - 1) * row.generated_ids.len, max_diff,
+    });
+}
+
 /// Export the last prompt position's complete target distribution for cross-build comparisons.
-pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8) !void {
+pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8, paged: bool) !void {
     const a = gpu.gpa;
     const data = try std.Io.Dir.cwd().readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
     defer a.free(data);
@@ -70,9 +172,19 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
         context = @max(context, row.prompt_ids.len);
     }
     if (context == 0) return error.BadTeacherFixture;
-    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    const draft = if (std.c.getenv("TF_T1_ORACLE_DRAFTER")) |p| std.mem.span(p) else null;
+    if (paged) context = @max(context, 65536);
+    const paging = if (paged) try prefillPaging(gpu, model, @intCast(context)) else null;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{
+        .context = context,
+        .drafts = paged or draft != null,
+        .drafter = draft,
+        .kv8 = true,
+        .paging = paging,
+    });
     defer loaded.deinit(loaded.ctx);
     const o = loaded.target;
+    o.model.capture_taps = draft != null;
     const vocab = o.weights.c.text.unpadded_vocab;
     const logits = try a.alloc(f32, vocab);
     defer a.free(logits);
@@ -83,11 +195,88 @@ pub fn prefillLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, out
     var writer = f.writer(gpu.io, &buffer);
     try writer.interface.writeInt(u32, vocab, .little);
     for (rows.value) |row| {
-        try fill(o, row.prompt_ids, true);
-        try o.stream.synchronize();
-        try live.download(0, std.mem.sliceAsBytes(logits));
+        if (paged) {
+            try pagedPrefill(gpu, loaded, row, logits);
+        } else {
+            try fill(o, row.prompt_ids, true);
+            try o.stream.synchronize();
+            try live.download(0, std.mem.sliceAsBytes(logits));
+        }
         try writer.interface.writeAll(std.mem.sliceAsBytes(logits));
         std.debug.print("PREFILL LOGITS {s} rows={d} vocab={d}\n", .{ row.id, row.prompt_ids.len, vocab });
+    }
+    try writer.interface.flush();
+}
+
+fn pagedPrefill(gpu: check.Gpu, loaded: ink.native.Loaded, row: Row, logits: []f32) !void {
+    const lanes = @import("lanes");
+    var request = try lanes.Stream.init(gpu.gpa, .{
+        .id = row.id,
+        .prompt = row.prompt_ids,
+        .drafts = false,
+        .max_new = @intCast(@max(256, row.generated_ids.len)),
+    });
+    defer request.deinit(gpu.gpa);
+    const b = loaded.backend;
+    defer b.release(&request);
+    while (!try b.vtable.prefill_step.?(b.ptr, &request, 0)) {}
+    const o = loaded.target;
+    const src = try o.backend.lastOf(&request);
+    try o.stream.synchronize();
+    try cuda.memory.download(gpu.d, src, std.mem.sliceAsBytes(logits));
+    const token = try b.read(try b.first(&request, row.prompt_ids.len));
+    std.debug.print("PAGED GREEDY {s} token={d}\n", .{ row.id, token });
+    for (row.generated_ids[0..row.generated_ids.len -| 1], 1..) |id, i|
+        _ = try b.read(try b.queue(&request, .{ .value = id }, row.prompt_ids.len + i));
+}
+
+/// Dump 64 full-vocab distributions and 256 greedy picks per prompt, optionally on a fixed history.
+pub fn decodeLogits(gpu: check.Gpu, model: []const u8, fixture: []const u8, output: []const u8) !void {
+    const greedy_steps = 256;
+    const logit_steps = 64;
+    const Input = struct { id: []const u8, prompt_ids: []const u32, generated_ids: []const u32 = &.{} };
+    const a = gpu.gpa;
+    const dir = std.Io.Dir.cwd();
+    const data = try dir.readFileAlloc(gpu.io, fixture, a, .limited(1 << 22));
+    defer a.free(data);
+    const rows = try std.json.parseFromSlice([]const Input, a, data, .{});
+    defer rows.deinit();
+    var context: usize = 0;
+    for (rows.value) |row| {
+        if (row.prompt_ids.len == 0 or (row.generated_ids.len != 0 and row.generated_ids.len != greedy_steps)) return error.BadTeacherFixture;
+        context = @max(context, row.prompt_ids.len + greedy_steps);
+    }
+    if (context == 0) return error.BadTeacherFixture;
+    const loaded = try ink.native.open(a, gpu.io, gpu.ctx, model, null, .{ .context = context, .drafts = false, .kv8 = true });
+    defer loaded.deinit(loaded.ctx);
+    const o = loaded.target;
+    const vocab = o.weights.c.text.unpadded_vocab;
+    const logits = try a.alloc(f32, vocab);
+    defer a.free(logits);
+    const live: cuda.DeviceBuffer = .{ .d = gpu.d, .ptr = o.model.s.logits, .len = logits.len * @sizeOf(f32) };
+    const f = try dir.createFile(gpu.io, output, .{});
+    defer f.close(gpu.io);
+    var buffer: [4096]u8 = undefined;
+    var writer = f.writer(gpu.io, &buffer);
+    try writer.interface.writeInt(u32, vocab, .little);
+    for (rows.value) |row| {
+        var tokens: [greedy_steps]u32 = undefined;
+        try fill(o, row.prompt_ids, true);
+        for (&tokens, 0..) |*token, step| {
+            try o.stream.synchronize();
+            try live.download(0, std.mem.sliceAsBytes(logits));
+            if (step > 0 and step <= logit_steps) try writer.interface.writeAll(std.mem.sliceAsBytes(logits));
+            var best: usize = 0;
+            for (logits, 0..) |value, i| {
+                if (!std.math.isFinite(value)) return error.NonfiniteLogit;
+                if (value > logits[best]) best = i;
+            }
+            token.* = @intCast(best);
+            if (step + 1 == tokens.len) break;
+            const next = if (row.generated_ids.len == 0) token.* else row.generated_ids[step];
+            try o.backend.decode(&.{next}, row.prompt_ids.len + step, false);
+        }
+        std.debug.print("T4 TOKENS {s} {any}\n", .{ row.id, tokens });
     }
     try writer.interface.flush();
 }

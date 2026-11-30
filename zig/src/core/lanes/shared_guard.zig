@@ -91,7 +91,8 @@ pub fn budgets(e: *Engine, plans: []const win.Plan, heads: []const usize, out: [
     for (heads) |i| {
         const s = plans[i].stream;
         const room: usize = @intCast(@max(0, s.draftRoom() - 1));
-        const most = @min(e.cfg.most_drafts, room);
+        const capacity = if (e.backend.vtable.draft_capacity) |f| f(e.backend.ptr, s) else e.cfg.most_drafts;
+        const most = @min(e.cfg.most_drafts, room, capacity);
         if (most == 0 or s.force.items.len != 0) continue;
         chances[i] = try @import("allocate.zig").chainProbabilities(a, try e.rule.rates(win.who(s)), most);
     }

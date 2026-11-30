@@ -12,12 +12,18 @@ pub fn main(init: std.process.Init) !void {
     var ctx = try cuda.Context.init(&driver, 0);
     defer ctx.deinit();
     const gpu: check.Gpu = .{ .d = &driver, .ctx = &ctx, .gpa = init.gpa, .io = init.io };
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-radix-contract"))
+        return radixContract(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-track1-limits"))
+        return @import("contract_inkling2_track1.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-d2-parity"))
         return @import("inkling2_mini_d2.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-contract"))
         return @import("contract_inkling2_mini_exl3.zig").run(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-contract"))
         return familyContract(gpu, null);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-repeat"))
+        return @import("contract_inkling2_mini_exl3.zig").repeat(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-regressions"))
         return familyContract(gpu, &.{
             "inkling2 Mini NVFP4 decode",           "inkling2 Mini MXFP8 decode",
@@ -30,9 +36,13 @@ pub fn main(init: std.process.Init) !void {
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-paged-contract"))
         return pagedContract(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-slide-contract"))
-        return slideContract(gpu);
+        return promptContract(gpu, false);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-fused-bias-contract"))
+        return promptContract(gpu, true);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-head-contract"))
         return headContract(gpu);
+    if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-rowdot-contract"))
+        return rowdotContract(gpu);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-teacher"))
         return @import("inkling2_mini_exl3_teacher.zig").run(gpu, args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-dflash2-export"))
@@ -43,8 +53,15 @@ pub fn main(init: std.process.Init) !void {
         return @import("inkling2_mini_verify.zig").cacheFidelity(gpu, args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-concurrent"))
         return @import("inkling2_mini_verify.zig").concurrent(gpu, args[2], args[3]);
-    if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-prefill-logits"))
-        return @import("inkling2_mini_verify.zig").prefillLogits(gpu, args[2], args[3], args[4]);
+    const paged_logits = std.mem.eql(u8, args[1], "inkling2-mini-paged-prefill-logits");
+    if (args.len == 5 and (paged_logits or std.mem.eql(u8, args[1], "inkling2-mini-prefill-logits")))
+        return @import("inkling2_mini_verify.zig").prefillLogits(gpu, args[2], args[3], args[4], paged_logits);
+    if (args.len == 3 and std.mem.eql(u8, args[1], "inkling2-mini-track4-micro"))
+        return @import("inkling2_mini_exl3_track4.zig").micro(gpu, args[2]);
+    if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-greedy-decode-logits"))
+        return @import("inkling2_mini_verify.zig").decodeLogits(gpu, args[2], args[3], args[4]);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-concurrent-margin"))
+        return @import("inkling2_mini_verify.zig").concurrentMargin(gpu, args[2], args[3]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-verify"))
         return @import("inkling2_mini_verify.zig").run(gpu, args[2], args[3], args[4]);
     if (args.len == 5 and std.mem.eql(u8, args[1], "inkling2-mini-draft-acceptance"))
@@ -94,6 +111,25 @@ fn dsparkContract(gpu: check.Gpu) !void {
     try check.expect(tally.kernels != 0 and tally.problems() == 0, "Mini DSpark contract", .{});
 }
 
+fn radixContract(gpu: check.Gpu) !void {
+    var stream = try cuda.Stream.init(gpu.d, false);
+    defer stream.deinit();
+    var mod = try cuda.Module.load(gpu.d, cuda.kernels.sample);
+    defer mod.unload();
+    const draws = try cuda.sample.Draws.resolve(mod);
+    if (draws.topk_radix16_fn == null) return error.DFlash2RadixCheckUnavailable;
+    const Check = @import("contract_inkling2_ops_ref.zig").Checked(@import("contract_inkling2_radix.zig").Check);
+    var good: Check = .{ .rig = .{ .gpu = gpu, .s = stream }, .k = .{ .draws = &draws } };
+    defer good.deinit();
+    var bad: Check = .{ .rig = .{ .gpu = gpu, .s = stream }, .k = .{ .draws = &draws, .fault = true } };
+    defer bad.deinit();
+    const kernels = [_]gates.Kernel{ good.kernel(), bad.kernel() };
+    var tally: gates.Tally = .{};
+    try gates.runAll(gpu.gpa, &kernels, 0x6b63, &tally);
+    std.debug.print("MINI RADIX CONTRACT {d}/{d} kernels, {d}/{d} controls, {d} problems\n", .{ tally.passed, tally.kernels, tally.caught, tally.controls, tally.problems() });
+    try check.expect(tally.kernels == 1 and tally.controls == 1 and tally.problems() == 0, "Mini radix contract", .{});
+}
+
 fn headContract(gpu: check.Gpu) !void {
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();
@@ -102,11 +138,28 @@ fn headContract(gpu: check.Gpu) !void {
     var set: @import("contract_inkling2_ops.zig").Set = .{};
     try set.init(gpu, stream, gpu.gpa, &kernels);
     defer set.deinit();
-    @import("contract_after.zig").keep(&kernels, &.{ "inkling2 Mini warp router", "inkling2 Mini certified greedy head" });
+    @import("contract_after.zig").keep(&kernels, &.{ "inkling2 Mini warp router", "inkling2 Mini certified greedy head", "inkling2 Mini mapped certified greedy head" });
     var tally: gates.Tally = .{};
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
     std.debug.print("MINI HEAD CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
-    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini head and router contract", .{});
+    try check.expect(tally.kernels == 3 and tally.problems() == 0, "Mini head and router contract", .{});
+}
+
+fn rowdotContract(gpu: check.Gpu) !void {
+    var stream = try cuda.Stream.init(gpu.d, false);
+    defer stream.deinit();
+    var kernels: std.ArrayList(gates.Kernel) = .empty;
+    defer kernels.deinit(gpu.gpa);
+    var set: @import("contract_inkling2_ops.zig").Set = .{};
+    try set.init(gpu, stream, gpu.gpa, &kernels);
+    defer set.deinit();
+    @import("contract_after.zig").keep(&kernels, &.{"inkling2 ops tf_ink2_rowdot"});
+    var tally: gates.Tally = .{};
+    try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
+    std.debug.print("MINI ROWDOT CONTRACT {d}/{d} kernels, {d}/{d} controls, {d} problems\n", .{
+        tally.passed, tally.kernels, tally.caught, tally.controls, tally.problems(),
+    });
+    try check.expect(tally.kernels != 0 and tally.problems() == 0, "Mini row-dot contract", .{});
 }
 
 fn cacheContract(gpu: check.Gpu) !void {
@@ -127,7 +180,7 @@ fn cacheContract(gpu: check.Gpu) !void {
     try check.expect(tally.kernels == 6 and tally.problems() == 0, "Mini FP8 KV contract", .{});
 }
 
-fn slideContract(gpu: check.Gpu) !void {
+fn promptContract(gpu: check.Gpu, fused: bool) !void {
     var stream = try cuda.Stream.init(gpu.d, false);
     defer stream.deinit();
     var kernels: std.ArrayList(gates.Kernel) = .empty;
@@ -136,11 +189,13 @@ fn slideContract(gpu: check.Gpu) !void {
     try set.init(gpu, stream, gpu.gpa, &kernels);
     defer set.deinit();
     const rows = @import("contract_inkling2_attn_rows.zig");
-    @import("contract_after.zig").keep(&kernels, &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name });
+    const names: []const []const u8 = if (fused) &.{"inkling2 attn fused relative"} else &.{ rows.slide_prompt_name, rows.slide_prompt_fp8_name };
+    @import("contract_after.zig").keep(&kernels, names);
     var tally: gates.Tally = .{};
     try gates.runAll(gpu.gpa, kernels.items, 0x6b63, &tally);
-    std.debug.print("MINI SLIDING PROMPT CONTRACT {d}/{d} kernels, {d} problems\n", .{ tally.passed, tally.kernels, tally.problems() });
-    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini sliding prompt contract", .{});
+    const title = if (fused) "FUSED RELATIVE BIAS" else "SLIDING PROMPT";
+    std.debug.print("MINI {s} CONTRACT {d}/{d} kernels, {d} problems\n", .{ title, tally.passed, tally.kernels, tally.problems() });
+    try check.expect(tally.kernels == 2 and tally.problems() == 0, "Mini prompt contract", .{});
 }
 
 fn pagedContract(gpu: check.Gpu) !void {

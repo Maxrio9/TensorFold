@@ -39,6 +39,7 @@ pub const Paging = struct {
     pool: core.kv_pool.Plan,
     ready_bytes: u64,
     cache_entries: usize = 0,
+    prompt_rows: usize = loop.modelopt_prompt_rows,
 };
 pub const Options = struct {
     context: usize,
@@ -272,7 +273,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (!moved) stream.deinit();
     const sm = try ctx.capability();
     var lazy: ?lazy_head.Head = if (c.exl3 and sm >= 120 and lazy_head.enabled() and lazy_head.eligible(c.text.unpadded_vocab, c.text.hidden))
-        lazy_head.Head.init(gpa, ctx.d, stream, w.unembed, c.text.unpadded_vocab, c.text.hidden, c.text.logit_cap) catch |err| switch (err) {
+        lazy_head.Head.initHot(gpa, ctx.d, stream, w.unembed, c.text.unpadded_vocab, c.text.hidden, c.text.logit_cap, if (drafter != null and drafter.?.kind == .dflash2 and drafter.?.usesFp8Head(sm)) @import("hotvocab.zig").count() else 0) catch |err| switch (err) {
             error.Inkling2FP8HeadWeights => null,
             else => return err,
         }
@@ -303,7 +304,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var k = try engine.Kernels.load(ctx, c.exl3);
     errdefer if (!moved) k.deinit();
     try k.reserveDense(stream, w.layers);
-    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop);
+    const rows = if (o.paging) |pg| pg.prompt_rows else loop.promptRows(c.exl3);
+    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop, rows);
     errdefer if (!moved) m.deinit();
     m.lazy_head = lazy;
     lazy = null;
@@ -342,8 +344,8 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     try out.backend.warm(io);
     const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format, last_loop);
     if (last_loop) std.log.info("Mini CUDA last_loop_kv enabled", .{});
-    std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream", .{
-        target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(),
+    std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream, {d} prompt rows", .{
+        target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(), out.model.promptRows(),
     });
     return .{
         .backend = out.backend.backend(),
@@ -406,7 +408,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
 test "Mini native registration and refusal wording are explicit" {
     _ = dflash_weights;
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
-    try std.testing.expect(max_segments == 1 and prompt_rows == 4096 and window_rows == 16);
+    try std.testing.expect(max_segments == 1 and prompt_rows == 8192 and window_rows == 16);
     try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2DraftNeedsExl3, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
         try std.testing.expect(explain(null, err) != null);

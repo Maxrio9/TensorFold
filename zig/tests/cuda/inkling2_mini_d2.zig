@@ -1,4 +1,4 @@
-//! Byte-parity checks for Mini's segment launches, fused RMSNorm and sampled head.
+//! Byte-parity checks for Mini's segment launches, fused RMSNorm and certified head.
 const std = @import("std");
 const cuda = @import("cuda");
 const ink = @import("inkling2");
@@ -149,15 +149,17 @@ fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *con
     const V = 8193;
     const H = 128;
     const rows = 4;
+    const wide = 120;
     const cap: f32 = 30;
     const weight = try gpu.gpa.alloc(u16, V * H);
     defer gpu.gpa.free(weight);
     @memset(weight, 0);
     for (0..80) |i| weight[(V - 1 - 97 * i) * H] = bf(8 - @as(f32, @floatFromInt(i / 2)) * 0.125);
-    var x_words: [rows * H]u16 = @splat(0);
+    var x_words: [wide * H]u16 = @splat(0);
     x_words[0] = bf(1);
     x_words[H] = bf(128); // capped ties
     x_words[3 * H] = bf(-1); // overflow at the top-k boundary
+    for (1..wide / rows) |i| @memcpy(x_words[i * rows * H ..][0 .. rows * H], x_words[0 .. rows * H]);
     var x = try input(gpu, x_words[0..]);
     defer x.free();
     var w = try input(gpu, weight);
@@ -167,7 +169,7 @@ fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *con
     var sample = try cuda.Module.load(gpu.d, cuda.kernels.sample);
     defer sample.unload();
     const draws = try cuda.sample.Draws.resolve(sample);
-    var logits = try cuda.DeviceBuffer.alloc(gpu.d, rows * V * 4);
+    var logits = try cuda.DeviceBuffer.alloc(gpu.d, wide * V * 4);
     defer logits.free();
     var dense = try cuda.DeviceBuffer.alloc(gpu.d, rows * V * 2);
     defer dense.free();
@@ -205,4 +207,25 @@ fn sampled(gpu: check.Gpu, s: cuda.Stream, ops: *const ink.ops.Kernels, lm: *con
         }
     }
     check.pass("sampled head 384/384 identical draws at T=1, top_p=0.95, top_k=2/20/64", .{});
+
+    try ink.ops.rowdot(ops, s, x.ptr, w.ptr, logits.ptr, rows, V, H, false, false);
+    try ink.loop_math_cuda.roundBf16(lm, s, logits.ptr, logits.ptr, rows * V);
+    try ink.ops.softcap(ops, s, logits.ptr, rows * V, cap);
+    try ink.ops.top1(ops, s, logits.ptr, rows, V, V, 0, a.ptr, b.ptr);
+    var got = try cuda.DeviceBuffer.alloc(gpu.d, wide * 8);
+    defer got.free();
+    try head.forward(s, x.ptr, w.ptr, wide, logits.ptr, 1);
+    try ink.ops.top1(ops, s, logits.ptr, wide, V, V, 0, got.ptr, got.ptr + wide * 4);
+    try s.synchronize();
+    const values = try check.download(gpu, got);
+    defer gpu.gpa.free(values);
+    for ([_]cuda.DeviceBuffer{ a, b }, 0..) |buf, i| {
+        const want = try check.download(gpu, buf);
+        defer gpu.gpa.free(want);
+        for (0..wide / rows) |j| {
+            const start = i * wide * 4 + j * rows * 4;
+            try check.sameBytes("120-row certified greedy head", values[start..][0 .. rows * 4], want);
+        }
+    }
+    check.pass("certified greedy head {d}/{d} winner ids and scores byte-equal to scalar", .{ wide, wide });
 }

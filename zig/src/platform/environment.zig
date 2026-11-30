@@ -33,31 +33,48 @@ pub const Rule = struct {
     /// The release from which the server refuses this alias, naming `flag`.
     retire: ?[]const u8 = null,
 };
-
 pub fn isReal(kind: Kind) bool {
     return kind == .real or kind == .positive_real or kind == .signed_real;
 }
 pub const rules = [_]Rule{
     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
-    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096 }, .forms = "2048 or 4096 rows per Mini EXL3 CUDA prompt pass (default 2048)" },
+    .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles (default on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },
+    .{ .name = "TF_INKLING2_GATE_DOWN_FUSED", .scope = .cuda, .kind = .toggle, .forms = "fuse Mini prompt gate preparation and gate-down" },
+    .{ .name = "TF_INKLING2_PREFILL_ROWS", .scope = .cuda, .kind = .size, .only = &.{ 2048, 4096, 8192 }, .forms = "2048, 4096 or 8192 rows per Mini EXL3 CUDA prompt pass (default 4096 on discrete Blackwell when it does not shorten the planned context, else 2048)" },
+    .{ .name = "TF_INKLING2_F16ACC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; experimental FP16 expert accumulators)" },
+    .{ .name = "TF_INKLING2_F16ACC_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (report FP16 accumulator peaks; diagnostic)" },
+    .{ .name = "TF_INKLING2_F16ACC_64", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; fold every 64 K elements)" },
     .{ .name = "TF_INKLING2_PFDENSE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on Blackwell; tiled Mini EXL3 dense prefill)" },
+    .{ .name = "TF_INKLING2_EXL3_GM_ORDERED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 sums Mini EXL3 grouped prompt expert outputs in slot order)" },
+    .{ .name = "TF_INKLING2_DECODE_STABLE_ARITHMETIC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 avoids prompt projection and router rounding changes in batched Mini decode)" },
     .{ .name = "TF_INKLING2_LAST_LOOP_KV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; share looped-layer KV across passes)" },
     .{ .name = "TF_INKLING2_HOST_EMBED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on discrete GPUs, 0 on unified memory; map Mini's embedding from pinned host memory)" },
     .{ .name = "TF_INKLING2_PREFILL_SLIDE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fused Mini EXL3 sliding prompt attention)" },
     .{ .name = "TF_INKLING2_PREFILL_PROJECTIONS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables paired Mini EXL3 prompt projections)" },
     .{ .name = "TF_INKLING2_PREFILL_EXPERTS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables 128-member Mini EXL3 prompt expert blocks)" },
+    .{ .name = "TF_INKLING2_EXL3_MOE_FUSED", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 enables the experimental two-launch Mini EXL3 decode MoE)" },
     .{ .name = "TF_CACHE_EVICT", .scope = .common, .kind = .word, .words = &.{ "main", "decayed_resume" }, .forms = "main or decayed_resume (default main)" },
     .{ .name = "TF_STARTUP_RECEIPT", .scope = .common, .kind = .flag, .forms = "0 or 1 (opt-in startup and first completion receipts)" },
     .{ .name = "TF_SHARED_PRICE_LOG", .scope = .common, .kind = .flag, .forms = "0 or 1 (1 logs the shared plain price, a line a round)" },
     .{ .name = "TF_INKLING2_TOPK_WARP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 uses the Mini warp router)" },
     .{ .name = "TF_INKLING2_LAZY_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 prunes certified losers in Mini greedy decode)" },
     .{ .name = "TF_INKLING2_ATTN_FP8_PREFETCH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 prefetches Mini FP8 KV in decode)" },
+    .{ .name = "TF_INKLING2_DECODE_BATCH", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (batch Mini EXL3 decode attention and residual conv over streams, defaults to sampled-only on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fuse Mini EXL3 decode K/V convolution and cache preparation, default 1 on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_DECODE_GATES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (batch Mini single-stream attention controller roles, default 1 on sm_120 and sm_121)" },
+    .{ .name = "TF_INKLING2_EXPERT_SENTINEL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (omit no-assignment expert IDs from Mini decode groups)" },
+    .{ .name = "TF_INKLING2_VERIFY_CAP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (cap Mini sampled verify width using prior acceptance)" },
     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 gives Mini shared verify its own graph cache)" },
     .{ .name = "TF_INKLING2_DRAFT_FP8_LAYERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft projections; default 1 for DFlash2 on Blackwell)" },
     .{ .name = "TF_INKLING2_DRAFT_FP8_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft head weights; default 1 for DFlash2 on Blackwell)" },
     .{ .name = "TF_INKLING2_DFLASH2_DIR", .scope = .cuda, .kind = .path, .forms = "a local Mini DFlash2 checkpoint directory" },
     .{ .name = "TF_INKLING2_DFLASH2_TRIM_SELECTOR", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 stores only Mini's real tokenizer rows in both DFlash2 selector codebooks)" },
+    .{ .name = "TF_INKLING2_PROMPT_TRIM", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; trim expired last-visit prompt work)" },
+    .{ .name = "TF_INKLING2_DFLASH2_HOT", .scope = .cuda, .kind = .u32, .only = &.{ 0, 32768, 49152, 65536 }, .forms = "0, 32768, 49152 or 65536 (default 0; DFlash2 hot vocabulary)" },
+    .{ .name = "TF_INKLING2_DFLASH2_RADIX_CHECK", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; compare DFlash2 top-16 implementations)" },
+    .{ .name = "TF_INKLING2_DFLASH2_TOP16_RADIX", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; radix DFlash2 top-16)" },
     .{ .name = "TF_INKLING2_DFLASH2_SHARED", .scope = .cuda, .kind = .u32, .only = &.{ 0, 2, 4, 8, 16 }, .forms = "0, 2, 4, 8 or 16 (maximum active streams for Mini DFlash2 shared pricing; default 16)" },
     .{ .name = "TENSORFOLD_DEVICE_CHECK", .scope = .common, .kind = .flag, .forms = "0 or 1 (0 skips serve's device-profile check; default 1)" },
     .{ .name = "TENSORFOLD_MAX_PDF_PAGES", .scope = .common, .kind = .positive, .forms = "a whole number from 1 to 4294967295 (capped by --vision-max-images)" },
@@ -97,7 +114,7 @@ pub const rules = [_]Rule{
     .{ .name = "HF_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
     .{ .name = "HUGGING_FACE_HUB_TOKEN", .scope = .hub, .kind = .path, .trim = " \t\n\r\x0b\x0c", .forms = "a Hugging Face token without control characters (pull only)" },
     .{ .name = "HF_TOKEN_PATH", .scope = .hub, .kind = .path, .forms = "a path without control characters to the Hugging Face token file (pull only)" },
-};
+} ++ @import("environment_inkling2_prompt.zig").rules;
 
 /// An alias the server refuses at `version` (semantic versions; a pre-release is before its release), else null.
 pub fn retired(name: []const u8, version: []const u8) ?Rule {
@@ -108,7 +125,6 @@ pub fn retired(name: []const u8, version: []const u8) ?Rule {
     };
     return null;
 }
-
 pub fn rule(name: []const u8) Rule {
     for (rules) |r| if (std.mem.eql(u8, name, r.name)) return r;
     @panic("unregistered strict environment parser");
@@ -222,7 +238,6 @@ fn checked(name: [:0]const u8, raw: ?[]const u8) Error!?u64 {
         return error.InvalidEnvironment;
     };
 }
-
 pub fn check(name: [:0]const u8, raw: ?[]const u8) Error!void {
     _ = try checked(name, raw);
 }
@@ -232,11 +247,9 @@ pub fn value(comptime T: type, name: [:0]const u8, raw: ?[]const u8, default: T)
     std.debug.assert(isReal(rule(name).kind) == (@typeInfo(Plain(T)) == .float) and rule(name).kind != .range and rule(name).kind != .path);
     return decode(T, (try checked(name, raw)) orelse return default);
 }
-
 fn Plain(comptime T: type) type {
     return if (@typeInfo(T) == .optional) @typeInfo(T).optional.child else T;
 }
-
 fn decode(comptime T: type, n: u64) T {
     return switch (@typeInfo(T)) {
         .optional => |o| decode(o.child, n),
@@ -277,7 +290,6 @@ pub fn checkScope(scope: Scope, environment: anytype) Error!void {
         _ = try checked(r.name, environment.get(r.name));
     };
 }
-
 fn masked(r: Rule, environment: anytype) bool {
     return if (r.alias_of) |canonical| environment.get(canonical) != null else false;
 }
@@ -338,7 +350,6 @@ pub fn refusal(a: std.mem.Allocator, environment: anytype, flags: Flags) !?[]con
     }
     return null;
 }
-
 pub const Process = struct {
     pub fn get(_: Process, name: [:0]const u8) ?[]const u8 {
         return sys.getenv(name);

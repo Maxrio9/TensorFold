@@ -21,7 +21,7 @@ pub const none: [limits.sms.len]U = @splat(.{ .regs = 0, .static = 0 });
 const gelu_usage: [limits.sms.len]U = .{ .{ .regs = 29, .static = 0, .bound = 256 }, .{ .regs = 29, .static = 0, .bound = 256 }, .{ .regs = 29, .static = 0, .bound = 256 }, .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 32, .static = 0, .bound = 256 } };
 const qmmf_f32_symbol = "_ZN7tf_qmmf11qmmf_kernelILi0ELi{d}ELi64ELi1ELi4ELi4ELb1ELb{d}ELb{d}EEEvPK13__nv_bfloat16PKhS5_fPvPfiiiiiii";
 /// CUDA launch records for the shipped images.
-pub const cuda = [_]CudaRecord{
+pub const cuda = @import("inkling2_track4_records.zig").cuda ++ [_]CudaRecord{
     .{ .launch = .{ .name = "act_rows tf_gelu_erf_rows", .symbol = "tf_gelu_erf_rows", .image = "act_rows", .threads = 256 }, .usage = gelu_usage },
     .{ .launch = .{ .name = "act_rows tf_gelu_erf_rows, 16 rows or fewer", .symbol = "tf_gelu_erf_rows", .image = "act_rows", .threads = 128 }, .usage = gelu_usage },
     .{ .launch = .{ .name = "qmmf FP4 fp32 out 16-row tile", .symbol = std.fmt.comptimePrint(qmmf_f32_symbol, .{ 16, 0, 0 }), .image = "qmmf", .threads = 128, .dynamic = 17408 }, .usage = .{ .{ .regs = 88, .static = 0, .bound = 128 }, .{ .regs = 88, .static = 0, .bound = 128 }, .{ .regs = 94, .static = 0, .bound = 128 }, .{ .regs = 56, .static = 0, .bound = 128 }, .{ .regs = 56, .static = 0, .bound = 128 } } },
@@ -177,6 +177,10 @@ pub fn setFor(release: ?limits.Nvcc) limits.Nvcc {
 }
 /// A record's usage on every SM for images built by `release` (null: an image that names no compiler, cuda's).
 pub fn usageFor(r: CudaRecord, release: ?limits.Nvcc) [limits.sms.len]U {
+    if (std.mem.startsWith(u8, r.launch.name, "inkling2 track1 ")) {
+        const v = release orelse return r.usage;
+        return if (v.major > 13 or (v.major == 13 and v.minor >= 4)) r.usage else none;
+    }
     if (@import("exl3_prompt_pending.zig").owns(r.launch.name)) return none;
     if (release) |v| if (v.major == 13 and v.minor == 0) if (@import("measurements/main_130.zig").lookup(r.launch.name)) |u| return u;
     var u = r.usage;

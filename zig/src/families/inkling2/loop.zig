@@ -10,12 +10,56 @@ pub fn validateLoad(c: *const config.Config, rank: usize, images: bool) !void {
     if (lp.gate_rank != 64) return error.UnsupportedLoopGateRank;
 }
 
+pub const max_slots = 16;
 pub const modelopt_prompt_rows: usize = 2048;
-pub const exl3_prompt_rows: usize = 4096;
+pub const exl3_prompt_rows: usize = 8192;
 
 pub fn promptRows(exl3: bool) usize {
-    if (!exl3) return modelopt_prompt_rows;
-    return @import("sys").environment.read(usize, "TF_INKLING2_PREFILL_ROWS", modelopt_prompt_rows) catch modelopt_prompt_rows;
+    return promptRowsOverride(exl3) orelse modelopt_prompt_rows;
+}
+
+pub fn promptRowsOverride(exl3: bool) ?usize {
+    if (!exl3) return null;
+    return @import("sys").environment.read(?usize, "TF_INKLING2_PREFILL_ROWS", null) catch null;
+}
+
+/// 4096 rows give discrete Blackwell cards about 5% more prefill; on unified memory (DGX Spark) they add about 1% and
+/// cost pool pages, so it keeps 2048. The planner also drops back to 2048 wherever 4096 would shorten the context.
+pub fn defaultPromptRows(exl3: bool, total: u64, capability: u32, unified: bool) usize {
+    const tier24 = (24 << 30) - (512 << 20);
+    return if (exl3 and capability >= 120 and !unified and total >= tier24) 4096 else modelopt_prompt_rows;
+}
+
+pub fn chunkEnd(at: usize, next_mark: usize, reuse: []const u32, max_rows: usize, balanced: bool) usize {
+    var boundary = next_mark;
+    for (reuse) |token| {
+        if (token > at and token < boundary) boundary = token;
+    }
+    if (!balanced) return @min(boundary, (at / max_rows + 1) * max_rows);
+    const remaining = boundary - at;
+    const passes = (remaining + max_rows - 1) / max_rows;
+    return at + (remaining + passes - 1) / passes;
+}
+
+test "default prompt rows widen only on discrete Blackwell cards of 24 GB class and up" {
+    const gib: u64 = 1 << 30;
+    try std.testing.expectEqual(@as(usize, 4096), defaultPromptRows(true, 32 * gib, 120, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 16 * gib, 120, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 128 * gib, 121, true));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(true, 24 * gib, 89, false));
+    try std.testing.expectEqual(@as(usize, 2048), defaultPromptRows(false, 32 * gib, 120, false));
+}
+
+test "balanced prompt chunks finish exactly at the next required boundary" {
+    const boundary = 8212;
+    var at: usize = 0;
+    for ([_]usize{ 1643, 1643, 1642, 1642, 1642 }) |length| {
+        const end = chunkEnd(at, boundary, &.{}, 2048, true);
+        try std.testing.expectEqual(length, end - at);
+        at = end;
+    }
+    try std.testing.expectEqual(boundary, at);
+    try std.testing.expectEqual(@as(usize, 8192), chunkEnd(6144, 16384, &.{ 6144, 8192, 9000 }, 8192, true));
 }
 
 pub fn lastLoopKv(flag: bool) bool {

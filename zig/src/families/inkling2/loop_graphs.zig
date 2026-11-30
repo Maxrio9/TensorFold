@@ -37,7 +37,7 @@ pub const Graphs = struct {
                 try round.execute(b.model, b.kernels, stream, b.shape);
             }
         };
-        const shape = try round.prepareDecode(m, s, chains, heads, taps, lazy_k);
+        const shape = try round.prepareDecode(m, k, s, chains, heads, taps, lazy_k);
         var body: Body = .{ .model = m, .kernels = k, .shape = shape };
         const cache = if (shape.count > 1 and shape.rows > shape.count and g.verify_cache != null) &g.verify_cache.? else &g.cache;
         _ = try cache.run(shape, s, 0, .{ .ctx = &body, .run = Body.run });

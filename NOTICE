@@ -11,3 +11,20 @@ Inkling 2 Mini structured output, OpenAI compatibility, CUDA vision, prefill and
 Copyright 2026 MiaAI-Lab
 https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
 Apache License, Version 2.0.
+
+Inkling 2 Mini EXL3 v4 (branch inkling2-mini-exl3-v4) adapts ideas and data from:
+
+  MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold, patches 0020, 0023, 0024, 0027, 0028, 0029 and 0030
+  https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold
+  Copyright 2026 MiaAI-Lab. Apache License, Version 2.0. Patches 0029 and 0030 were contributed to
+  MiaAI-Lab by plotarmordev (PRs #6 and #7). The patches target a different TensorFold layout and were
+  re-implemented here; see THIRD_PARTY_NOTICES.md, "Inkling 2 Mini v4 sources".
+
+  knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc928f46a245212f72f2dfe776283b80307da
+  https://github.com/knapcio/Inkling-2-Mini-1x-DGX-Spark
+  Copyright (c) 2026 Zbigniew Majewski. MIT License (LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt).
+  The hot-vocabulary id list zig/src/families/inkling2/hotvocab.bin is the first 65,536 ids of its
+  overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json.
+
+  ExLlamaV3, https://github.com/turboderp-org/exllamav3 (local clone b66aafcbe0f3)
+  Copyright (c) 2025 Turboderp. MIT License (text in THIRD_PARTY_NOTICES.md).

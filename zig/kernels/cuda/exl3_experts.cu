@@ -282,7 +282,7 @@ struct DownArgs {
     int p, d, sk, experts, slots;
 };
 
-template <int Slots, bool StorePairs>
+template <int Slots, bool StorePairs, bool NoAssignment = false>
 __device__ __forceinline__ void downCombine(const DownArgs a) {
     __shared__ float4 part[Slots][32]; // [slot][lane]: the slot's 4 outputs of the lane
     const int r = blockIdx.x, blk = blockIdx.y;
@@ -305,6 +305,8 @@ __device__ __forceinline__ void downCombine(const DownArgs a) {
             o[j] = v[j] * HAD_SCALE * __half2float(a.svh_d[(size_t)e * a.d + n + j]);
             if constexpr (StorePairs) a.y[(size_t)p * a.d + n + j] = o[j];
         }
+    } else if constexpr (NoAssignment) {
+        o[0] = o[1] = o[2] = o[3] = 0.f;
     } else {
 #pragma unroll
         for (int j = 0; j < 4; ++j) o[j] = a.y[(size_t)p * a.d + n + j];
@@ -315,6 +317,10 @@ __device__ __forceinline__ void downCombine(const DownArgs a) {
     if (k != 0) return;
     float acc[4] = {0.f, 0.f, 0.f, 0.f};
     for (int q = 0; q < a.slots; ++q) {
+        if constexpr (NoAssignment) {
+            const int expert = a.pick[r * a.slots + q];
+            if (expert < 0 || expert >= a.experts) continue;
+        }
         const float w = a.wts[r * a.slots + q];
         const float4 u = part[q][lane];
         acc[0] = fmaf(w, u.x, acc[0]);
@@ -328,6 +334,10 @@ __device__ __forceinline__ void downCombine(const DownArgs a) {
 
 extern "C" __global__ void tf_exl3_down_combine(const DownArgs a) {
     downCombine<32, true>(a);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_exl3_combine_live_experts(const DownArgs a) {
+    downCombine<8, false, true>(a);
 }
 
 #if __CUDA_ARCH__ == 1210

@@ -64,6 +64,7 @@ pub const Kernels = struct {
     rowdot_mma: bool,
     rowdot_tiles: cuda.Function,
     rowdot_tiles_bf16: ?cuda.Function,
+    stable_decode_arithmetic: bool,
     prompt_tail: cuda.Function,
     embed: cuda.Function,
     mix: cuda.Function,
@@ -74,6 +75,7 @@ pub const Kernels = struct {
     warp_router: bool,
     gateup: cuda.Function,
     conv: cuda.Function,
+    decode_conv: cuda.Function,
     softcap: cuda.Function,
     top1: cuda.Function,
     tobf: cuda.Function,
@@ -83,6 +85,7 @@ pub const Kernels = struct {
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
+        const stable_decode_arithmetic = try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_STABLE_ARITHMETIC", false);
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_ops);
         errdefer mod.unload();
         var rows_mod = try cuda.Module.load(d, cuda.kernels.inkling2_rows);
@@ -92,6 +95,7 @@ pub const Kernels = struct {
         return .{
             .mod = mod,
             .rowdot_mma = rowdot_mma,
+            .stable_decode_arithmetic = stable_decode_arithmetic,
             .rows_mod = rows_mod,
             .rowdot_tiles = try rows_mod.function("tf_ink2_rowdot_tiles"),
             .rowdot_tiles_bf16 = if (rowdot_mma)
@@ -108,6 +112,7 @@ pub const Kernels = struct {
             .warp_router = warp_router,
             .gateup = try mod.function("tf_ink2_gateup"),
             .conv = try mod.function("tf_ink2_conv"),
+            .decode_conv = try mod.function("tf_ink2_decode_conv"),
             .softcap = try mod.function("tf_ink2_softcap"),
             .top1 = try mod.function("tf_ink2_top1"),
             .tobf = try mod.function("tf_ink2_tobf"),
@@ -152,6 +157,12 @@ pub fn mix(k: *const Kernels, s: cuda.Stream, m: MixArgs) !void {
 /// out[row, j] = x[row] . w[j] over `c` (bf16 in), `j` outputs a row, bf16 or fp32 out, sigmoid when `sigmoid`.
 pub fn rowdot(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool) !void {
     return rowdotWithTiles(k, s, x, w, out, rows, j, c, out_bf16, sigmoid, 32);
+}
+
+/// The router and dynamic convolution taps can keep the solo row's sums across decode widths.
+pub fn rowdotDecode(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, sigmoid: bool, decode: bool) !void {
+    const tiled_from: usize = if (decode and k.stable_decode_arithmetic) std.math.maxInt(usize) else 32;
+    return rowdotWithTiles(k, s, x, w, out, rows, j, c, false, sigmoid, tiled_from);
 }
 
 pub fn unembed(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, decode: bool) !void {
@@ -214,6 +225,17 @@ pub fn conv(k: *const Kernels, s: cuda.Stream, c: ConvArgs, streams: usize) !voi
     // a stream's rows in blocks of 32 (blocks past a stream's rows return at once)
     const z: u32 = @intCast(std.math.divCeil(i32, c.rows, 32) catch unreachable);
     try go(k.conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams), .z = z }, 128, &a);
+}
+
+pub const ConvPart = extern struct { state: u64, hist: u64, row0: i32, rows: i32 };
+pub const ConvParts = extern struct { part: [@import("loop.zig").max_slots]ConvPart };
+
+/// Decode parts each run one chronological convolution block along the row dimension.
+pub fn convDecode(k: *const Kernels, s: cuda.Stream, c: ConvArgs, parts: ConvParts, streams: usize) !void {
+    var a: cuda.Args = .{};
+    a.add(c);
+    a.add(parts);
+    try go(k.decode_conv, s, .{ .x = @intCast(std.math.divCeil(i32, c.c, 128) catch unreachable), .y = @intCast(streams) }, 128, &a);
 }
 
 /// ops.cu's RewindSite: a conv site's slot-0 state, byte offsets of its rows in a hist and in a slot's backup, its C.

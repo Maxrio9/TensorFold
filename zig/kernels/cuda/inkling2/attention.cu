@@ -38,6 +38,50 @@ __device__ __forceinline__ void clip(float* x, float thr) {
     for (int i = 0; i < 4; ++i) x[i] *= f;
 }
 
+__device__ __forceinline__ void prepQRel(
+    const uint16_t* q_raw, const uint16_t* rel_raw, const uint16_t* q_scale, const uint16_t* rel_scale,
+    uint16_t* q_out, uint16_t* rel_out, int row, int y, int lane, int heads, int pos, int global,
+    float qk_clip, float rel_clip, float floor_pos, float alpha) {
+    const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
+    float x[4];
+    const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
+    for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
+    clip(x, qk_clip);
+    uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
+    for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
+    float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
+                                bf(rel_scale[y * kRel + lane])
+                          : 0.0f;
+    const float norm = sqrtf(warpSum(r * r));
+    r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
+    if (lane < kRel) {
+        const uint16_t v = global ? tobf(bf(tobf(r)) * tau) : tobf(r);
+        rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = v;
+    }
+}
+
+template <typename Cache>
+__device__ __forceinline__ void storeKV(Cache* cache, Seg s, int pos, int h, int lane, int kv_heads, int ring,
+                                       bool key, float qk_clip, float eps, float (&x)[4]) {
+    if (key) {
+        clip(x, qk_clip);
+    } else {
+        const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
+        for (int i = 0; i < 4; ++i) x[i] *= r;
+    }
+    Cache* base = cache + s.offset();
+    const size_t slot = static_cast<size_t>(h) * ring + s.physical(pos, ring);
+    Cache* dst = base + slot * kDim;
+    if constexpr (sizeof(Cache) == 1) {
+        // Keep the BF16 preparation boundary before compressing a cache row.
+        for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i]));
+        auto* scales = reinterpret_cast<float*>(base + static_cast<size_t>(kv_heads) * ring * kDim);
+        tf_kv_fp8::quant_warp(x, lane, dst, scales + slot);
+    } else {
+        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
+    }
+}
+
 // Per row and head: q = clip(q * q_scale) (* tau), rel = clip(rel * rel_scale) (* tau), k = clip(k), v = rms(v).
 template <typename Cache>
 __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, const uint16_t* __restrict__ k_raw,
@@ -51,47 +95,17 @@ __device__ __forceinline__ void prepRow(const uint16_t* __restrict__ q_raw, cons
 
     const int row = blockIdx.x, y = blockIdx.y, lane = threadIdx.x;
     const int pos = rpos[row];
-    const float tau = global ? 1.0f + alpha * logf(fmaxf(static_cast<float>(pos + 1) / floor_pos, 1.0f)) : 1.0f;
-    float x[4];
     if (y < heads) {
-        const uint16_t* src = q_raw + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]) * bf(q_scale[y * kDim + lane * 4 + i]);
-        clip(x, qk_clip);
-        uint16_t* dst = q_out + (static_cast<size_t>(row) * heads + y) * kDim;
-        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = global ? tobf(bf(tobf(x[i])) * tau) : tobf(x[i]);
-        float r = lane < kRel ? bf(rel_raw[(static_cast<size_t>(row) * heads + y) * kRel + lane]) *
-                                    bf(rel_scale[y * kRel + lane])
-                              : 0.0f;
-        const float norm = sqrtf(warpSum(r * r));
-        r *= fminf(rel_clip / (norm + 1e-6f), 1.0f);
-        if (lane < kRel) {
-            const uint16_t v = global ? tobf(bf(tobf(r)) * tau) : tobf(r);
-            rel_out[(static_cast<size_t>(row) * heads + y) * kRel + lane] = v;
-        }
+        prepQRel(q_raw, rel_raw, q_scale, rel_scale, q_out, rel_out,
+                 row, y, lane, heads, pos, global, qk_clip, rel_clip, floor_pos, alpha);
         return;
     }
     const bool key = y < heads + kv_heads;
     const int h = key ? y - heads : y - heads - kv_heads;
     const uint16_t* src = (key ? k_raw : v_raw) + (static_cast<size_t>(row) * kv_heads + h) * kDim;
+    float x[4];
     for (int i = 0; i < 4; ++i) x[i] = bf(src[lane * 4 + i]);
-    if (key) {
-        clip(x, qk_clip);
-    } else {
-        const float r = rsqrtf(warpSum(x[0] * x[0] + x[1] * x[1] + x[2] * x[2] + x[3] * x[3]) / kDim + eps);
-        for (int i = 0; i < 4; ++i) x[i] *= r;
-    }
-    const Seg s = segs[rseg[row]];
-    Cache* base = (key ? kc : vc) + s.offset();
-    const size_t slot = static_cast<size_t>(h) * ring + s.physical(pos, ring);
-    Cache* dst = base + slot * kDim;
-    if constexpr (sizeof(Cache) == 1) {
-        // Keep the BF16 preparation boundary before compressing a cache row.
-        for (int i = 0; i < 4; ++i) x[i] = bf(tobf(x[i]));
-        auto* scales = reinterpret_cast<float*>(base + static_cast<size_t>(kv_heads) * ring * kDim);
-        tf_kv_fp8::quant_warp(x, lane, dst, scales + slot);
-    } else {
-        for (int i = 0; i < 4; ++i) dst[lane * 4 + i] = tobf(x[i]);
-    }
+    storeKV(key ? kc : vc, segs[rseg[row]], pos, h, lane, kv_heads, ring, key, qk_clip, eps, x);
 }
 
 }  // namespace ink2
@@ -131,7 +145,7 @@ extern "C" __global__ void tf_ink2_rel_table(const uint16_t* __restrict__ rel, c
     }
 }
 
-#if __CUDA_ARCH__ == 1210
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rel_table_tiles(
     const uint16_t* rel, const uint16_t* proj, uint16_t* tab, int head_rows) {
     constexpr int Rows = 8, Dists = 256;
@@ -210,16 +224,13 @@ __device__ __forceinline__ void prefetchFp8(Fp8Tile& tile, const uint8_t* kc, co
 template <bool FOLD, bool PREFETCH = false, typename Cache>
 __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const Cache* __restrict__ kc,
                                          const Cache* __restrict__ vc, const uint16_t* __restrict__ tab,
-                                         const Seg* __restrict__ segs, const int2* __restrict__ tiles,
+                                         Seg s, int m0,
                                          float* __restrict__ part_o, float2* __restrict__ part_ml, int heads,
                                          int kv_heads, int ring, int window, int chunk, int c0, int chunks,
                                          float scale, int split, uint16_t* ks, uint16_t* vs, Fp8Tile* input = nullptr) {
     static_assert(!PREFETCH || (!FOLD && sizeof(Cache) == 1));
-    const int2 tile = tiles[blockIdx.x];
-    const Seg s = segs[tile.x];
     const int group = heads / kv_heads;
     const int total = s.n * group;
-    const int m0 = tile.y;
     const int m_last = min(m0 + 63, total - 1);
     const int tile_hi = s.p0 + m_last / group;
     const int tile_lo = window > 0 ? max(0, s.p0 + m0 / group - window + 1) : 0;
@@ -410,7 +421,7 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0, chunks,
+    attnTile<false>(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0, chunks,
                     scale, split, ks, vs);
 }
 
@@ -423,7 +434,7 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
+    attnTile<true>(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
                    0, ks, vs);
 }
 
@@ -435,7 +446,7 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<false>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0, chunks,
+    attnTile<false>(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0, chunks,
                     scale, split, ks, vs);
 }
 
@@ -450,7 +461,7 @@ extern "C" __global__ void __launch_bounds__(128)
     uint16_t* ks = scratch;
     uint16_t* vs = ks + kKeys * kPad;
     auto* stage = reinterpret_cast<Fp8Tile*>(vs + kKeys * kPad);
-    attnTile<false, true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+    attnTile<false, true>(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
                          chunks, scale, split, ks, vs, stage);
 }
 
@@ -462,7 +473,7 @@ extern "C" __global__ void __launch_bounds__(128)
     using namespace ink2;
     __shared__ __align__(16) uint16_t ks[kKeys * kPad];
     __shared__ __align__(16) uint16_t vs[kKeys * kPad];
-    attnTile<true>(q, kc, vc, tab, segs, tiles, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
+    attnTile<true>(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, 0, chunk, c0, chunks, scale,
                    0, ks, vs);
 }
 
@@ -510,3 +521,5 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
     const float gv = bf(gate[rh * kDim + d]);
     out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
 }
+
+#include "decode_attention.cuh"

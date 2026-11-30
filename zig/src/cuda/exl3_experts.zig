@@ -61,6 +61,8 @@ pub const Items = struct {
     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
     resident: ?Resident = null, // one ordered item per expert
     vector: bool = false,
+    no_assignment: bool = false,
+    f16acc: bool = false,
 };
 
 fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
@@ -92,6 +94,7 @@ pub const Scratch = struct {
     members: u64, // int32 [min(P, E), rows], row * 32 + slot, -1 after the last member
     rows: usize, // the row capacity the buffers hold
     slots: usize, // slots a row, at most 32
+    arrival: u64 = 0, // Mini decode's counters in its unused core plan, zeroed on the execution stream
 };
 
 /// The byte size of the scratch buffers for a layer and row capacity, or error.TileNotBuilt when plan() fails.
@@ -162,8 +165,10 @@ pub const Experts = struct {
     grouped: [3]Function, // one per codebook
     gateup: Function,
     down_combine: Function,
+    live_combine: ?Function = null,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
     x3ld: ?VectorLoads = null,
+    f16acc: ?Function = null,
     short: ?Function = null, // tf_exl3_grouped_short_2: 8-member items by 128 columns, mul1
     prefill_128: ?Function = null, // 128-member items, shared gate/up and down
     prefill: ?Function = null, // tf_exl3_grouped_prefill_2: 64-member gate/up items by 64 columns, mul1
@@ -258,7 +263,11 @@ pub const Experts = struct {
         const large_prefill = tile == 128;
         if (items and (it.?.plan.members == 0 or it.?.plan.items == 0 or it.?.plan.counts == 0)) return error.TileNotBuilt;
         if (tile != 16 and l.codebook != .mul1) return error.TileNotBuilt;
-        const nx: usize = if (items) grouped.maxItems(p, l.experts + 1, tile) else maxu; // grid x and nexp_max
+        const live_combine = if (it) |item| item.no_assignment else false;
+        if (live_combine and (p > grouped.small or slots != 8 or wts == 0 or out == 0 or ey != 0))
+            return error.BadExpertPlan;
+        const plan_experts = l.experts + @intFromBool(!live_combine);
+        const nx: usize = if (items) grouped.maxItems(p, plan_experts, tile) else maxu; // grid x and nexp_max
         const mtu: usize = if (items) 1 else mt; // member tiles a program (one item, or ceil(rows/16))
         const uids = if (items) it.?.plan.items else sc.ids;
         const ucount = if (items) it.?.plan.counts else sc.count;
@@ -267,7 +276,7 @@ pub const Experts = struct {
         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
         const vector = if (use_vector) e.x3ld else null;
-        const proj = if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+        const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,
@@ -282,8 +291,10 @@ pub const Experts = struct {
         const std_a: i32 = if (items) 1 else 0;
         const skip_a: i32 = if (items) i32d(l.experts) else -1;
 
-        if (items) {
-            try it.?.router.route(s, pick, p, l.experts + 1, tile, it.?.plan);
+        if (live_combine) {
+            try it.?.router.routeLive(s, pick, p, plan_experts, tile, it.?.plan);
+        } else if (items) {
+            try it.?.router.route(s, pick, p, plan_experts, tile, it.?.plan);
         } else {
             var a: launch_.Args = .{};
             a.add(pick);
@@ -405,7 +416,7 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        const weighted = if (slots == 8 and ey == 0 and wts != 0) if (resident) |cfg| cfg.weighted_combine else null else null;
+        const weighted = if (live_combine) e.live_combine orelse return error.BadExpertPlan else if (slots == 8 and ey == 0 and wts != 0) if (resident) |cfg| cfg.weighted_combine else null else null;
         try launch_.launch(weighted orelse e.down_combine, .{
             .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) },
             .block = .{ .x = @intCast(32 * slots) },

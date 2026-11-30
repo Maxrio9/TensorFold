@@ -11,6 +11,7 @@ const graph = @import("loop_graphs.zig");
 const masked_draw = @import("loop_masked_draw.zig");
 const pages = @import("loop_pages.zig");
 const prefix = @import("loop_prompt.zig");
+const loop = @import("loop.zig");
 const core = @import("core");
 const kv = core.kv_pool;
 
@@ -19,6 +20,17 @@ const Kernels = engine.Kernels;
 const window_rows = engine.window_rows;
 const round = engine.round;
 const token_ring = 1024;
+
+fn trimTail(at: usize, end: usize, mark: usize) usize {
+    return @max(at, @min(end -| 8, mark -| (2047 + 8))) - at;
+}
+
+test "prompt trim retains warmup and the next mark's drafter window" {
+    try std.testing.expectEqual(@as(usize, 2040), trimTail(0, 2048, 8192));
+    try std.testing.expectEqual(@as(usize, 2040), trimTail(4096, 6144, 8192));
+    try std.testing.expectEqual(@as(usize, 0), trimTail(6144, 8192, 8192));
+    try std.testing.expectEqual(@as(usize, 0), trimTail(0, 128, 128));
+}
 
 const Lane = struct {
     len: usize = 0,
@@ -51,6 +63,7 @@ pub fn streamBytes(m: *const Model) u64 {
 }
 
 pub const Backend = struct {
+    balance_prefill: bool = false,
     gpa: std.mem.Allocator,
     d: *const cuda.Driver,
     m: *Model,
@@ -147,7 +160,7 @@ pub const Backend = struct {
 
     fn decodeRoundMode(b: *Backend, chains: []const round.Chain, rows: usize, taps: bool, lazy_k: u8) !void {
         if (b.graphs) |*g| return g.forward(b.m, b.k, b.s, chains, rows, taps, lazy_k);
-        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.s, chains, rows, taps, lazy_k));
+        try round.execute(b.m, b.k, b.s, try round.prepareDecode(b.m, b.k, b.s, chains, rows, taps, lazy_k));
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, m: *Model, k: *Kernels, s: cuda.Stream) !Backend {
@@ -159,6 +172,7 @@ pub const Backend = struct {
         var meta = try cuda.DeviceBuffer.alloc(d, sizes[2]);
         errdefer meta.free();
         var b: Backend = .{ .gpa = gpa, .d = d, .m = m, .k = k, .s = s, .tokens = tokens, .logits16 = logits16, .meta = meta };
+        b.balance_prefill = m.w.c.exl3 and try @import("sys").environment.read(bool, "TF_INKLING2_PREFILL_BALANCE", false);
         try b.slotBuffers(m.n_slots);
         return b;
     }
@@ -204,7 +218,7 @@ pub const Backend = struct {
     }
 
     pub fn backend(b: *Backend) be.Backend {
-        return .{ .ptr = b, .vtable = &vtable, .draft_grammar = false };
+        return .{ .ptr = b, .vtable = if (draft_runtime.verifyCapEnabled()) &capped_vtable else &vtable, .draft_grammar = false };
     }
 
     pub fn facts(b: *const Backend) lanes.Model {
@@ -326,14 +340,17 @@ pub const Backend = struct {
         const prompt = s.prompt();
         const at = l.fill.?;
         if (s.isCancelled()) return error.Cancelled;
-        const rows_per_pass = b.m.promptRows();
-        var end = @min(prompt.len, (at / rows_per_pass + 1) * rows_per_pass);
         const mark = prefix.nextMark(l.cache.marks, at, prompt.len);
-        end = @min(end, mark);
-        for (s.reuse.marks) |reuse_at| {
-            if (reuse_at > at and reuse_at < end) end = reuse_at;
-        }
+        const end = loop.chunkEnd(at, @min(mark, prompt.len), s.reuse.marks, b.m.promptRows(), b.balance_prefill);
         const done = end == prompt.len;
+        if (s.images.len == 0 and b.m.w.c.exl3 and
+            (b.drafter == null or (b.m.capture_taps and b.drafter.? == .dflash2)) and
+            (@import("sys").environment.read(bool, "TF_INKLING2_PROMPT_TRIM", true) catch true))
+        {
+            b.m.trim_tail = trimTail(at, end, mark);
+            b.m.trim_pos = at;
+        }
+        defer b.m.trim_tail = 0;
         if (s.images.len == 0) {
             try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
         } else {
@@ -396,6 +413,7 @@ pub const Backend = struct {
         .release = release,
         .reports_fill = true,
     };
+    const capped_vtable = draft_runtime.withVerifyCap(Backend, vtable);
 
     fn prefill(ptr: *anyopaque, s: *lanes.Stream) anyerror!void {
         const b = self(ptr);
@@ -479,7 +497,7 @@ pub const Backend = struct {
             }
             try l.rows.appendSlice(b.gpa, w.tokens);
             for (w.positions, 0..) |position, i| if (position != l.base + i + 1) return error.PositionMismatch;
-            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1 };
+            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1, .sampled = l.sampled };
             rows += n;
             taps = taps or b.m.capture_taps;
             const k = if (w.masks.len == 0) lazy_head.decodeTopK(w.stream, l.sampled) else 0;

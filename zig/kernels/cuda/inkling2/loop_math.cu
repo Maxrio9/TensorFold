@@ -403,10 +403,9 @@ extern "C" __global__ void __launch_bounds__(64)
     ink2l::gateUp(h, m, zeta, forget, gain, out, c);
 }
 
-extern "C" __global__ void __launch_bounds__(512)
-    tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
-                              const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
-                              uint16_t* out, float eps) {
+__device__ __forceinline__ void gateUpNorm(
+    const float* h, const float* m, const uint16_t* zeta, const uint16_t* forget, const uint16_t* gain,
+    const uint16_t* norm, uint16_t* out, float eps) {
     using namespace ink2l;
     constexpr int C = 2304, Threads = 512;
     const size_t row = blockIdx.x;
@@ -430,6 +429,39 @@ extern "C" __global__ void __launch_bounds__(512)
         if (col < C) out[row * C + col] = tobf(bf(norm[col]) * (values[j] * scale));
     }
 }
+extern "C" __global__ void __launch_bounds__(512)
+    tf_ink2_loop_gate_up_norm(const float* h, const float* m, const uint16_t* zeta,
+                              const uint16_t* forget, const uint16_t* gain, const uint16_t* norm,
+                              uint16_t* out, float eps) {
+    gateUpNorm(h, m, zeta, forget, gain, norm, out, eps);
+}
+
+struct DecodeGateRole {
+    const float* state;
+    const float* message;
+    const uint16_t* down;
+    const uint16_t* forget;
+    const uint16_t* gain;
+    uint16_t* zeta;
+    const uint16_t* norm;
+    uint16_t* out;
+};
+
+struct DecodeGates {
+    DecodeGateRole roles[3];
+};
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_decode_gate_down(const __grid_constant__ DecodeGates g, float eps) {
+    const DecodeGateRole& a = g.roles[blockIdx.z];
+    ink2l::gateDown(a.state, a.message, a.down, a.zeta, 2304, eps);
+}
+
+extern "C" __global__ void __launch_bounds__(512)
+tf_ink2_decode_gate_up_norm(const __grid_constant__ DecodeGates g, float eps) {
+    const DecodeGateRole& a = g.roles[blockIdx.y];
+    gateUpNorm(a.state, a.message, a.zeta, a.forget, a.gain, a.norm, a.out, eps);
+}
 
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 #include "loop_gate_tiles.cuh"
@@ -437,6 +469,12 @@ extern "C" __global__ void __launch_bounds__(512)
 extern "C" __global__ void __launch_bounds__(128)
     tf_ink2_loop_gate_down_tiles(const uint16_t* prepared, const uint16_t* down, uint16_t* zeta, int rows) {
     ink2l::gateDownTiles(prepared, down, zeta, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+    tf_ink2_loop_gate_down_fused(const float* h, const float* m, const uint16_t* down, uint16_t* zeta,
+                                int rows, float eps) {
+    ink2l::gateDownFused(h, m, down, zeta, rows, eps);
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_loop_messages_roles(

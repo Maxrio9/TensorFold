@@ -44,7 +44,8 @@ pub fn codeBytes(n: usize, k: usize) usize {
 pub fn allocationBytes(n: usize, k: usize) usize {
     if (!eligible(n, k)) return 0;
     return codeBytes(n, k) + n * 4 + 2 * rank_count * 2 +
-        max_rows * (3 * 4 + sampled_candidates * 4 + tiles(n) * max_top_k * 2);
+        max_rows * (3 * 4 + sampled_candidates * 4 + tiles(n) * max_top_k * 2) +
+        (if (@import("hotvocab.zig").count() != 0 and n == @import("hotvocab.zig").vocab) n * 4 else 0);
 }
 
 fn tiles(n: usize) usize {
@@ -63,10 +64,16 @@ fn go(f: cuda.Function, s: cuda.Stream, x: usize, y: usize, args: *cuda.Args) !v
 pub fn pack(d: *const cuda.Driver, s: cuda.Stream, source: u64, dest: u64, n: usize, k: usize) !cuda.qmmf.Weight {
     var mod = try cuda.Module.load(d, cuda.kernels.inkling2_ops);
     defer mod.unload();
-    return packWithModule(mod, d, s, source, dest, n, k);
+    return packWithModule(mod, d, s, source, dest, n, n, k, 0);
 }
 
-fn packWithModule(mod: cuda.Module, d: *const cuda.Driver, s: cuda.Stream, source: u64, dest: u64, n: usize, k: usize) !cuda.qmmf.Weight {
+pub fn packMapped(d: *const cuda.Driver, s: cuda.Stream, source: u64, dest: u64, source_n: usize, n: usize, k: usize, map: u64) !cuda.qmmf.Weight {
+    var mod = try cuda.Module.load(d, cuda.kernels.inkling2_ops);
+    defer mod.unload();
+    return packWithModule(mod, d, s, source, dest, source_n, n, k, map);
+}
+
+fn packWithModule(mod: cuda.Module, d: *const cuda.Driver, s: cuda.Stream, source: u64, dest: u64, source_n: usize, n: usize, k: usize, map: u64) !cuda.qmmf.Weight {
     if (!eligible(n, k)) return error.Inkling2FP8HeadShape;
     var amax = try cuda.DeviceBuffer.alloc(d, 4);
     defer amax.free();
@@ -74,7 +81,7 @@ fn packWithModule(mod: cuda.Module, d: *const cuda.Driver, s: cuda.Stream, sourc
     try amax.fill8(0, s.handle);
     var a: cuda.Args = .{};
     a.add(source);
-    a.add(@as(i64, @intCast(n * k)));
+    a.add(@as(i64, @intCast(source_n * k)));
     a.add(amax.ptr);
     try go(try mod.function("tf_ink2_lazy_amax"), s, 256, 1, &a);
     try s.synchronize();
@@ -91,6 +98,7 @@ fn packWithModule(mod: cuda.Module, d: *const cuda.Driver, s: cuda.Stream, sourc
     a.add(int(k));
     a.add(1.0 / scale);
     a.add(@as(i64, @intCast(total)));
+    a.add(map);
     try go(try mod.function("tf_ink2_lazy_pack"), s, (total + 255) / 256, 1, &a);
     try s.synchronize();
     return .{ .mode = .fp8, .codes = dest, .scales = 0, .scale = scale, .n = @intCast(n), .k = @intCast(k), .npad = @intCast(cuda.fp8.padded(n)), .sk = 1 };
@@ -156,18 +164,33 @@ pub const Head = struct {
     funcs: [6]cuda.Function,
     device: Device,
     cap: f32,
+    row_map: u64,
+    hot: usize,
 
     pub fn init(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, source: u64, n: usize, k: usize, cap: f32) !Head {
+        return initHot(a, d, s, source, n, k, cap, 0);
+    }
+
+    pub fn initHot(a: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, source: u64, n: usize, k: usize, cap: f32, hot: usize) !Head {
         if (!eligible(n, k)) return error.Inkling2FP8HeadShape;
         if (!std.math.isFinite(cap) or cap <= 0) return error.Inkling2FP8HeadCap;
-        var buf = try cuda.DeviceBuffer.alloc(d, allocationBytes(n, k));
+        // Explicit callers can request a mapped head even when the process default is off.
+        const extra_map = hot != 0 and @import("hotvocab.zig").count() == 0 and n == @import("hotvocab.zig").vocab;
+        const bytes = allocationBytes(n, k) + if (extra_map) n * 4 else 0;
+        var buf = try cuda.DeviceBuffer.alloc(d, bytes);
         errdefer buf.free();
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_ops);
         errdefer mod.unload();
         var lane = try cuda.qmmf.Lane.load(d, (try d.currentCapability()) / 10);
         errdefer lane.unload();
         errdefer s.synchronize() catch {};
-        const weight = try packWithModule(mod, d, s, source, buf.ptr, n, k);
+        const row_map = if (hot != 0) buf.ptr + bytes - n * 4 else 0;
+        if (hot != 0) {
+            const map = try @import("hotvocab.zig").mapping(a, hot, n);
+            defer a.free(map);
+            try buf.upload(row_map - buf.ptr, std.mem.sliceAsBytes(map));
+        }
+        const weight = try packWithModule(mod, d, s, source, buf.ptr, n, n, k, row_map);
         const device = Device.layout(buf.ptr, n, k);
         var args: cuda.Args = .{};
         args.add(source);
@@ -176,6 +199,7 @@ pub const Head = struct {
         args.add(int(k));
         args.add(weight.scale);
         args.add(1.0 / weight.scale);
+        args.add(row_map);
         try go(try mod.function("tf_ink2_lazy_coeff"), s, (n + 7) / 8, 1, &args);
         try uploadCutoffs(a, d, s, mod, buf, device.cutoffs - buf.ptr, cap);
         return .{
@@ -185,6 +209,8 @@ pub const Head = struct {
             .weight = weight,
             .device = device,
             .cap = cap,
+            .row_map = row_map,
+            .hot = hot,
             .funcs = .{
                 try mod.function("tf_ink2_lazy_prepare"),
                 try mod.function("tf_ink2_lazy_floor"),
@@ -242,6 +268,7 @@ pub const Head = struct {
         a.add(d.counts);
         a.add(d.picks);
         a.add(int(limit));
+        a.add(head.row_map);
         try go(head.funcs[2], s, 96, rows, &a);
         a = .{};
         for ([_]u64{ x, weights, logits, d.counts, d.picks }) |p| a.add(p);

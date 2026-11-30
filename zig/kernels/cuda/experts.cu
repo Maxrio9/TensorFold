@@ -196,8 +196,8 @@ __device__ int place_items(int c, int E, int T, int* __restrict__ items, int* __
   return off;
 }
 
-__global__ void __launch_bounds__(PLAN_THREADS)
-    plan_kernel(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+template <bool Skip>
+__device__ __forceinline__ void planSmall(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
                 int* __restrict__ items, int* __restrict__ counts) {
   __shared__ int pk[PSMALL];
   __shared__ int cnt[EMAX];
@@ -208,6 +208,9 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = picks[p];
     pk[p] = e;
+    if constexpr (Skip) {
+      if (e < 0 || e >= E) continue;
+    }
     atomicAdd(&cnt[e], 1);
   }
   __syncthreads();
@@ -216,10 +219,26 @@ __global__ void __launch_bounds__(PLAN_THREADS)
   __syncthreads();
   for (int p = tid; p < P; p += PLAN_THREADS) {
     const int e = pk[p];
+    if constexpr (Skip) {
+      if (e < 0 || e >= E) continue;
+    }
     int rank = 0;
     for (int q = 0; q < p; ++q) rank += pk[q] == e;
     members[off[e] + rank] = p;
   }
+}
+
+__global__ void __launch_bounds__(PLAN_THREADS)
+    plan_kernel(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+                int* __restrict__ items, int* __restrict__ counts) {
+  planSmall<false>(picks, P, E, T, members, items, counts);
+}
+
+// Zbigniew Majewski, knapcio/Inkling-2-Mini-1x-DGX-Spark 426bc928f46a, overlay/inkling_noexp (MIT).
+extern "C" __global__ void __launch_bounds__(PLAN_THREADS)
+    tf_ink2_plan_live_experts(const int* __restrict__ picks, int P, int E, int T, int* __restrict__ members,
+                             int* __restrict__ items, int* __restrict__ counts) {
+  planSmall<true>(picks, P, E, T, members, items, counts);
 }
 
 // plan_kernel over the first *rows rows' pairs (per a row): a captured bucket's padding rows get no items.

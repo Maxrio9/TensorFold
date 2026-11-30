@@ -157,6 +157,8 @@ fn jsonResult(j: *std.json.Stringify, r: mini.Result) !void {
     try j.objectField("context");
     try j.write(r.context);
     if (r.paging) |pg| {
+        try j.objectField("prompt_rows");
+        try j.write(pg.prompt_rows);
         try j.objectField("pool_tokens");
         try j.write(pg.pool.pages * pg.layout.page_tokens);
         try j.objectField("fixed_bytes_per_stream");
@@ -263,6 +265,7 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
         }
         if (r.result.components) |c| try printAmounts(out, "Allocation components", c);
         if (r.result.paging) |pg| {
+            try out.print("Prompt chunk {d} rows\n", .{pg.prompt_rows});
             try out.print("Shared KV pool {d} tokens, {d} fixed bytes per stream\n", .{
                 pg.pool.pages * pg.layout.page_tokens, pg.layout.fixed_bytes,
             });

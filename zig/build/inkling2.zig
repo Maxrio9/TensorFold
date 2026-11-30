@@ -19,7 +19,7 @@ pub fn targets(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.bu
         .optimize = optimize,
         .link_libc = true,
         .strip = strip,
-        .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "inkling2", .module = family } },
+        .imports = &.{ .{ .name = "cuda", .module = cuda }, .{ .name = "core", .module = core }, .{ .name = "inkling2", .module = family }, .{ .name = "lanes", .module = lanes } },
     }) });
     b.step("tf-inkling2-mini-exl3-test", "Build the Mini EXL3 grouped contract and teacher-forced check tool").dependOn(&b.addInstallArtifact(exe, .{}).step);
 }

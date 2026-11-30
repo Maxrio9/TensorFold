@@ -31,7 +31,9 @@ pub const Kernels = struct {
     gate_prepared_fn: cuda.Function,
     gate_up_fn: cuda.Function,
     gate_up_norm: cuda.Function,
+    decode_gates: ?[2]cuda.Function = null,
     gate_down_tiles: ?cuda.Function = null,
+    gate_down_fused: ?cuda.Function = null,
     gate_up_tiles: ?cuda.Function = null,
     project_qkv_fn: cuda.Function,
     round_bf16_fn: cuda.Function,
@@ -40,7 +42,9 @@ pub const Kernels = struct {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
         errdefer mod.unload();
-        const tiled = try d.currentCapability() >= 120;
+        const sm = try d.currentCapability();
+        const tiled = sm >= 120;
+        const fused = tiled and try @import("sys").environment.read(bool, "TF_INKLING2_GATE_DOWN_FUSED", false);
         return .{
             .mod = mod,
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
@@ -52,7 +56,12 @@ pub const Kernels = struct {
             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
             .gate_up_fn = try mod.function("tf_ink2_loop_gate_up"),
             .gate_up_norm = try mod.function("tf_ink2_loop_gate_up_norm"),
+            .decode_gates = if (try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_GATES", sm >= 120))
+                .{ try mod.function("tf_ink2_decode_gate_down"), try mod.function("tf_ink2_decode_gate_up_norm") }
+            else
+                null,
             .gate_down_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_down_tiles") else null,
+            .gate_down_fused = if (fused) try mod.function("tf_ink2_loop_gate_down_fused") else null,
             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
@@ -160,6 +169,28 @@ pub fn gateNorm(k: *const Kernels, s: cuda.Stream, state: u64, message: u64, dow
     try go(k.gate_up_norm, s, .{ .x = @intCast(rows) }, 512, &a);
 }
 
+pub const DecodeGateRole = extern struct {
+    state: u64,
+    message: u64,
+    down: u64,
+    forget: u64,
+    gain: u64,
+    zeta: u64,
+    norm: u64,
+    out: u64,
+};
+
+const DecodeGates = extern struct { roles: [3]DecodeGateRole };
+
+/// All three roles share the down and up/norm launches. Each keeps its original reduction tree.
+pub fn gateNormRoles(f: [2]cuda.Function, s: cuda.Stream, roles: [3]DecodeGateRole, rows: u32, eps: f32) !void {
+    var a: cuda.Args = .{};
+    a.add(DecodeGates{ .roles = roles });
+    a.add(eps);
+    try go(f[0], s, .{ .x = rows, .y = rank / 2, .z = roles.len }, 256, &a);
+    try go(f[1], s, .{ .x = rows, .y = roles.len }, 512, &a);
+}
+
 /// The down half alone: `pairs` rank pairs from the first (all 32 in `gate`; fewer only for a contract control).
 pub fn gateDown(k: *const Kernels, s: cuda.Stream, state_f32: u64, message_f32: u64, down_bf16: u64, zeta_bf16: u64, rows: usize, pairs: usize, c: usize, eps: f32) !void {
     if (rows == 0 or c == 0 or pairs == 0 or pairs > rank / 2) return error.Inkling2LoopGateShape;
@@ -185,6 +216,13 @@ pub fn gateDownPrepared(
 ) !void {
     if (rows == 0 or c == 0) return error.Inkling2LoopGateShape;
     const grid: u32 = @intCast(rows);
+    if (rows > 128 and c == 2304 and (state | message | down) % 16 == 0) if (k.gate_down_fused) |f| {
+        var args: cuda.Args = .{};
+        for ([_]u64{ state, message, down, zeta }) |v| args.add(v);
+        args.add(int(rows));
+        args.add(eps);
+        return go(f, s, .{ .x = (grid + 63) / 64 }, 128, &args);
+    };
     var a: cuda.Args = .{};
     for ([_]u64{ state, message, prepared }) |v| a.add(v);
     a.add(int(c));

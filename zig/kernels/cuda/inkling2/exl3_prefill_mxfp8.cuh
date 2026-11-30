@@ -210,7 +210,7 @@ __device__ __forceinline__ void rotated_row(const float* src, int lane, float (&
     fwht128(v, lane);
 }
 
-template <int MATS>
+template <int MATS, bool Ordered = false>
 __device__ __forceinline__ void grouped(const ink2_gm::ProjectArgs& a, const uint8_t* weights,
                                        uint8_t* ring, int* members) {
     using C = Config<MATS>;
@@ -256,8 +256,7 @@ __device__ __forceinline__ void grouped(const ink2_gm::ProjectArgs& a, const uin
                 const float weight = a.wts[pair];
 #pragma unroll
                 for (int j = 0; j < 4; ++j) v[j] = v[j] * HAD_SCALE * __half2float(a.sv0[e + j]) * weight;
-                atomicAdd(reinterpret_cast<float4*>(a.out + size_t(pair / a.slots) * N + c),
-                          make_float4(v[0], v[1], v[2], v[3]));
+                ink2_gm::down_store<Ordered>(a, pair, col, lane, v);
             }
         }
         __syncthreads();
@@ -327,6 +326,15 @@ tf_ink2_exl3_mxfp8_down(ink2_gm::ProjectArgs a, const uint8_t* weights) {
     extern __shared__ __align__(16) uint8_t ring[];
     __shared__ int members[ink2_mx::BM];
     ink2_mx::grouped<1>(a, weights, ring, members);
+#endif
+}
+
+extern "C" __global__ void __launch_bounds__(ink2_mx::THREADS, 2)
+tf_ink2_exl3_mxfp8_down_ordered(ink2_gm::ProjectArgs a, const uint8_t* weights) {
+#if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
+    extern __shared__ __align__(16) uint8_t ring[];
+    __shared__ int members[ink2_mx::BM];
+    ink2_mx::grouped<1, true>(a, weights, ring, members);
 #endif
 }
 

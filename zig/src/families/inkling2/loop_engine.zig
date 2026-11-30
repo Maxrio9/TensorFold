@@ -34,7 +34,7 @@ const Slot = struct {
         if (slot.page_table) |*b| b.free();
     }
 };
-pub const max_slots = 16;
+pub const max_slots = loop.max_slots;
 
 pub fn slotAllocs(layout: *const loop.CacheLayout, n_visits: u32) [4]usize {
     const conv = layout.bytes - layout.at(0).conv_offset;
@@ -55,6 +55,8 @@ pub const Model = struct {
     slot: usize = 0, // the slot forwards, snapshots and rewinds use; forwards share the scratch
     taps: ?struct { function: cuda.Function, buffer: u64 } = null,
     capture_taps: bool = false,
+    trim_tail: usize = 0,
+    trim_pos: usize = 0,
     lazy_head: ?@import("loop_lazy_head.zig").Head = null,
     s: Scratch = undefined,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
@@ -172,11 +174,10 @@ pub const Model = struct {
     }
 
     pub fn init(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat) !Model {
-        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false));
+        return initWithPages(gpa, d, s, w, context, format, 0, loop.lastLoopKv(false), loop.promptRows(w.c.exl3));
     }
 
-    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool) !Model {
-        const rows = loop.promptRows(w.c.exl3);
+    pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool, rows: usize) !Model {
         const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
         var m: Model = .{
             .gpa = gpa,
@@ -188,24 +189,26 @@ pub const Model = struct {
         errdefer m.deinitBuffers();
         if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format, last_loop));
         errdefer if (m.pages) |*p| p.deinit();
-        try m.initScratch();
+        try m.initScratch(s);
         try m.addSlots(s, 1);
         return m;
     }
 
-    pub fn initScratch(m: *Model) !void {
+    pub fn initScratch(m: *Model, s: cuda.Stream) !void {
         const expert = switch (m.w.layers[0].experts) {
             .modelopt => null,
             .exl3 => |e| e.layer,
         };
         m.s = try scratchAlloc(m, m.w.c.text, m.context, m.promptRows(), expert, m.pages != null);
+        if (expert) |l| if (try @import("loop_exl3_moe.zig").enabled())
+            try @import("loop_exl3_moe.zig").prepare(m.d, s, l, &m.s.exl3_scratch.?);
     }
 
     pub fn planScratch(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer) !usize {
-        return planScratchMode(c, context, expert, false);
+        return planScratchMode(c, context, expert, false, loop.promptRows(expert != null));
     }
 
-    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool) !usize {
+    pub fn planScratchMode(c: config.Text, context: usize, expert: ?cuda.exl3_experts.Layer, paged: bool, rows: usize) !usize {
         const Counter = struct {
             bytes: usize = 0,
             fn alloc(self: *@This(), bytes: usize) !u64 {
@@ -214,7 +217,7 @@ pub const Model = struct {
             }
         };
         var counter: Counter = .{};
-        _ = try scratchAlloc(&counter, c, context, loop.promptRows(expert != null), expert, paged);
+        _ = try scratchAlloc(&counter, c, context, rows, expert, paged);
         return counter.bytes;
     }
 
@@ -237,7 +240,7 @@ pub const Model = struct {
             .pos = try buffers.alloc(rows * 4),
             .seg_of = try buffers.alloc(rows * 4),
             .segs = try buffers.alloc((@as(usize, 1) + @intFromBool(paged)) * max_slots * @sizeOf(attention.Seg)),
-            .tiles = try buffers.alloc(round.tile_storage * @sizeOf(attention.Tile)),
+            .tiles = try buffers.alloc(round.tileStorage(rows) * @sizeOf(attention.Tile)),
             .partial_a = try buffers.alloc(rows * h * 2),
             .partial_b = try buffers.alloc(rows * h * 2),
             .prelude = try buffers.alloc(rows * h * 2),

@@ -382,7 +382,7 @@ struct ConvArgs {
 };
 
 // Rows in blocks of 32 (z), each from its three prior inputs recomputed (same bits); block 0 owns the state.
-extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a) {
+__device__ __forceinline__ void ink2Conv(const ConvArgs& a) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int C = a.C, r0 = blockIdx.z * 32, hd = a.dyn ? c / (C / a.heads) : 0;
     const int4 sg = a.segs ? a.segs[blockIdx.y] : make_int4(0, a.rows, 0, 0);
@@ -426,7 +426,7 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_conv(const ConvArgs a)
     state[C + c] = last ? h1 : input(end - 2);
     state[2 * C + c] = last ? h2 : input(end - 1);
 }
-
+#include "decode_conv.cuh"
 // A conv site of every slot: slot 0's state, its C, and byte offsets of its rows in a hist and in a slot's backup.
 struct RewindSite {
     float* state;

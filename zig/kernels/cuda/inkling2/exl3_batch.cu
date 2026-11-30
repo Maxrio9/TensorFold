@@ -66,15 +66,39 @@ extern "C" __global__ void tf_ink2_exl3_rot_mxfp8(ink2_gm::RotArgs a) {
     ink2_gm::rotate<true>(a);
 }
 
-#define INK2_GM_ENTRY(NAME, MATS, MX)                                                                  \
-    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) {    \
-        extern __shared__ __align__(16) uint8_t ring[];                                                 \
-        __shared__ int members[ink2_gm::BM];                                                           \
-        ink2_gm::project<MATS, MX>(a, ring, members);                                                   \
+#define INK2_GM_ENTRY(NAME, MATS, MX, ROWS, ORDERED)                                               \
+    extern "C" __global__ void __launch_bounds__(ink2_gm::THREADS, 2) NAME(ink2_gm::ProjectArgs a) { \
+        extern __shared__ __align__(16) uint8_t ring[];                                            \
+        __shared__ int members[ROWS];                                                             \
+        ink2_gm::project<MATS, MX, ROWS, ORDERED>(a, ring, members);                                \
     }
 
-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true)
-INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_f16, 2, false, ink2_gm::BM, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16, 1, false, ink2_gm::BM, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_f16_ordered, 1, false, ink2_gm::BM, true)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8, 2, true, ink2_gm::BM, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8, 1, true, ink2_gm::BM, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_ordered, 1, true, ink2_gm::BM, true)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_gateup_mxfp8_wide, 2, true, 88, false)
+INK2_GM_ENTRY(tf_ink2_exl3_gm_down_mxfp8_wide, 1, true, 88, false)
 #undef INK2_GM_ENTRY
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_exl3_gm_combine(
+    const float4* part, const int* pick, float4* out, int pairs, int slots, int experts, int rows) {
+    constexpr int vectors = ink2_gm::COLS / 4;
+    const int row = blockIdx.x * 4 + threadIdx.x / vectors;
+    const int col = blockIdx.y, lane = threadIdx.x % vectors;
+    if (row >= rows) return;
+    float4 sum = {};
+    for (int slot = 0; slot < slots; ++slot) {
+        const int pair = row * slots + slot;
+        // The plan omits sentinel picks. Their scratch slots may contain old data.
+        if (unsigned(pick[pair]) >= unsigned(experts)) continue;
+        const float4 value = part[(size_t(col) * pairs + pair) * vectors + lane];
+        sum.x += value.x;
+        sum.y += value.y;
+        sum.z += value.z;
+        sum.w += value.w;
+    }
+    out[size_t(row) * (ink2_gm::D / 4) + col * vectors + lane] = sum;
+}

@@ -65,6 +65,7 @@ pub const Checkpoint = struct {
     vision_weights: u64 = 0,
     vision: ?native.VisionOptions = null,
     last_loop_kv: bool = false,
+    prompt_rows: usize = loop.modelopt_prompt_rows,
 
     pub fn scheduleGlobalVisits(ck: *const Checkpoint, last_loop: bool) u32 {
         var seen: [config.max_layers]bool = @splat(false);
@@ -136,7 +137,7 @@ pub const Checkpoint = struct {
     }
 
     pub fn allocationsMode(ck: *const Checkpoint, context: u32, format: Format, paged: bool) !Components {
-        const rows_per_pass = loop.promptRows(ck.exl3);
+        const rows_per_pass = ck.prompt_rows;
         const layout = try loop.CacheLayout.makeWithMode(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv);
         const slot = engine.slotAllocs(&layout, ck.schedule.n_visits);
         const lane = backend.laneAllocs(ck.text.unpadded_vocab);
@@ -163,7 +164,7 @@ pub const Checkpoint = struct {
             .drafter_weights_and_padding = ck.draft_arena - prepared_head,
             .drafter_prepared_head = prepared_head,
             .dense_scratch = ck.dense_scratch,
-            .model_working = ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged),
+            .model_working = ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged, rows_per_pass),
             .backend_shared = shared[0] + shared[1] + shared[2],
             .drafter_shared_other = draft_scratch - shared_taps - draft_partials,
             .drafter_shared_taps = shared_taps,
@@ -248,7 +249,7 @@ test "Mini capacity: published stream and FP8 KV sizes" {
     var ck = try testCheckpoint(std.testing.allocator);
     const drafted = try ck.allocations(131072, .fp8);
     const conv = drafted.target_conv;
-    const local_wider = (loop.promptRows(ck.exl3) - loop.modelopt_prompt_rows) * 40 * 2 * 8 * 132;
+    const local_wider = (ck.prompt_rows - loop.modelopt_prompt_rows) * 40 * 2 * 8 * 132;
     const legacy_stream = drafted.stream() - drafted.drafterSession() - conv - conv / 3 * engine.window_rows;
     try std.testing.expectEqual(2_478_755_336 + local_wider, legacy_stream);
     try std.testing.expectEqual(3_048_988_680 + local_wider, drafted.stream());
@@ -325,16 +326,24 @@ test "Mini capacity: shared, first-slot and additional-slot allocations across c
     const before = r.start();
     defer cuda.memory.setHook(before);
     const held = cuda.usage(false).device;
-    for ([_]u32{ 8192, 8704, 131072, 1048576 }) |context| {
+    const cases = [_]struct { context: u32, rows: usize }{
+        .{ .context = 8192, .rows = 2048 },
+        .{ .context = 8704, .rows = 4096 },
+        .{ .context = 131072, .rows = 8192 },
+        .{ .context = 1048576, .rows = 2048 },
+    };
+    for (cases) |case| {
+        const context = case.context;
         for ([_]Format{ .fp8, .bf16 }) |format| {
             for ([_]bool{ false, true }) |drafts| {
                 var request = ck;
+                request.prompt_rows = case.rows;
                 if (!drafts) request.draft_arena = 0;
                 const c = try request.allocations(context, format);
-                const layout = try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, loop.promptRows(ck.exl3));
+                const layout = try loop.CacheLayout.init(&ck.text, &ck.schedule, context, format, request.prompt_rows);
                 var m: engine.Model = .{ .gpa = a, .d = d, .w = &w, .context = context, .layout = layout };
                 defer m.deinit();
-                try m.initScratch();
+                try m.initScratch(s);
                 try r.expect(c.model_working);
 
                 m.slots[0] = try m.newSlot();

@@ -38,6 +38,7 @@ pub const Router = struct {
     plan_scatter: Function,
     plan_rank_rows: Function,
     plan_scatter_rows: Function,
+    plan_live: ?Function = null,
 
     /// The plan kernels from a loaded experts module (kernels.experts).
     pub fn resolve(mod: Module) !Router {
@@ -63,11 +64,21 @@ pub const Router = struct {
     /// experts.route: `pairs` int32 expert ids at `picks` grouped into items of at most `tile` pairs (16 decode).
     pub fn route(r: Router, s: Stream, picks: u64, pairs: usize, count: usize, tile: usize, p: Plan) !void {
         if (pairs > small) return r.wide(s, picks, pairs, count, tile, p, null);
+        return routeSmall(r.plan_small, s, picks, pairs, count, tile, p);
+    }
+
+    /// Mini decode: the expert count is also the no-assignment ID.
+    pub fn routeLive(r: Router, s: Stream, picks: u64, pairs: usize, count: usize, tile: usize, p: Plan) !void {
+        if (pairs > small) return error.BadExpertPlan;
+        return routeSmall(r.plan_live orelse return error.BadExpertPlan, s, picks, pairs, count, tile, p);
+    }
+
+    fn routeSmall(f: Function, s: Stream, picks: u64, pairs: usize, count: usize, tile: usize, p: Plan) !void {
         var a: launch_.Args = .{};
         a.add(picks);
         for ([_]usize{ pairs, count, tile }) |v| a.add(@as(c_int, @intCast(v)));
         for ([_]u64{ p.members, p.items, p.counts }) |v| a.add(v);
-        return go(r.plan_small, s, 1, 1024, &a);
+        return go(f, s, 1, 1024, &a);
     }
 
     /// The plan ranked in blocks of 1024 pairs; `live` (a device row count and pairs a row) caps the pairs planned.

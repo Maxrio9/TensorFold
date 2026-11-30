@@ -4,9 +4,11 @@ pub const cuda_after = @import("inkling2_cuda_records.zig").cuda ++
     @import("inkling2_dflash2_records.zig").cuda ++
     @import("experts_bf16_records.zig").cuda ++
     @import("exl3_dense_records.zig").cuda ++
-    @import("exl3_finish_records.zig").cuda;
+    @import("exl3_finish_records.zig").cuda ++
+    @import("inkling2_track1_records.zig").cuda;
 
 pub const cuda_pending = @import("exl3_prompt_pending.zig").records ++
+    @import("inkling2_experts_records.zig").gm_pending ++
     @import("qmmf_prompt_records.zig").records ++
     @import("exl3_grouped_records.zig").records ++
     @import("penalty_sampling_records.zig").records;

@@ -1,3 +1,5 @@
+// Hot vocabulary idea: knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92, overlay/inkling_dfbytes/patches.py,
+// Zbigniew Majewski, MIT.
 // Copyright 2026 MiaAI-Lab
 
 // Adapted from MiaAI-Lab patch 0008 for Mini's row-major BF16 head and E4M3 qmmf proxy.
@@ -106,22 +108,22 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_amax(
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_pack(
-    const uint16_t* __restrict__ weights, uint8_t* __restrict__ codes, int n, int k, float inv, long long total) {
+    const uint16_t* __restrict__ weights, uint8_t* __restrict__ codes, int n, int k, float inv, long long total, const unsigned* map) {
     const long long i = static_cast<long long>(blockIdx.x) * 256 + threadIdx.x;
     if (i >= total) return;
     const int lane = (i / 16) % 32, kg = k / 64;
     const long long tile = i / 4096;
     const long long row = (tile / kg) * 64 + (i / 512 % 8) * 8 + lane / 4;
     const int col = (tile % kg) * 64 + (i / 8 % 2) * 32 + ink2h::fp8Column(lane, i % 8);
-    codes[i] = row < n ? ink2h::quantize(bf(weights[row * k + col]), inv) : 0;
+    codes[i] = row < n ? ink2h::quantize(bf(weights[static_cast<long long>(map ? map[row] : row) * k + col]), inv) : 0;
 }
 
 // Cauchy-Schwarz coefficient: ||w - proxy|| + scalar dot rounding + tensor-core dot rounding.
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_coeff(
-    const uint16_t* __restrict__ weights, float* __restrict__ coeff, int n, int k, float scale, float inv) {
+    const uint16_t* __restrict__ weights, float* __restrict__ coeff, int n, int k, float scale, float inv, const unsigned* map) {
     const int v = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (v >= n) return;
-    const uint16_t* row = weights + static_cast<size_t>(v) * k;
+    const uint16_t* row = weights + static_cast<size_t>(map ? map[v] : v) * k;
     double wn = 0.0, pn = 0.0, dn = 0.0;
     for (int i = lane; i < k; i += 32) {
         const float w = bf(row[i]);
@@ -259,7 +261,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_floor_merge(
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_select(
     float* __restrict__ logits, const float* __restrict__ coeff, const float* __restrict__ norm,
     const unsigned* __restrict__ floor, const uint16_t* __restrict__ cutoffs, int vocab,
-    int* __restrict__ counts, int* __restrict__ picks, int limit) {
+    int* __restrict__ counts, int* __restrict__ picks, int limit, const unsigned* map) {
     const int row = blockIdx.y, lane = threadIdx.x & 31;
     const float n = norm[row];
     if (!isfinite(n)) return;
@@ -279,7 +281,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_select(
         const int lead = __ffs(mask) - 1;
         const int start = lane == lead ? atomicAdd(counts + row, __popc(mask)) : 0;
         const int i = __shfl_sync(0xffffffffu, start, lead) + __popc(mask & ((1u << lane) - 1));
-        if (keep && i < limit) ids[i] = v;
+        if (keep && i < limit) ids[i] = map ? map[v] : v;
     }
 }
 

@@ -607,3 +607,28 @@ arithmetic. `zig/kernels/cuda/inkling2/vision.cu` and `zig/src/families/inkling2
 vision tower: `Inkling2VisionEmbeddings`, `Inkling2VisionRotaryEmbedding`, `Inkling2VisionAttention`,
 `Inkling2VisionMLP` and `Inkling2VisionMerger`. `zig/src/families/inkling2/image.zig` follows `Inkling2ImageProcessor`
 in `image_processing_inkling2.py` at the same commit for its 40-pixel patches and the tower's input tables.
+
+## Inkling 2 Mini v4 sources
+
+The v4 work on branch `inkling2-mini-exl3-v4` (base `497e459fb4`) ports ideas from the projects below onto this
+engine's own Inkling 2 Mini EXL3 code. None of their patches applied to this layout, so each idea was
+re-implemented; files that follow a source closely name it in their header.
+
+| v4 change | Source | License |
+|---|---|---|
+| Two-pass radix top-16 for the DFlash2 candidates (T1) | MiaAI-Lab patch 0027 | Apache-2.0 |
+| Last-visit prompt trim (T1) | MiaAI-Lab patch 0020 | Apache-2.0 |
+| Hot-vocabulary draft head and its ranked id list `hotvocab.bin` (T1, opt-in) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_dfbytes`, `overlay/inkling_draftbytes/hotvocab/inkling2-mini-hot-r2.json`), Zbigniew Majewski; idea credited there to FR-Spec and SGLang EAGLE | MIT |
+| Relative bias computed inside prompt attention (T2) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_attn`) | MIT |
+| FP8 QK, paired FP8 widening, live-chunk global grid (T2) | MiaAI-Lab patches 0023, 0024 | Apache-2.0 |
+| Prompt passes of 4096/8192 rows; fused prompt gate preparation (T3) | MiaAI-Lab patches 0030, 0029 (contributed by plotarmordev, PRs #6/#7) | Apache-2.0 |
+| Two-launch last-arrival fused decode MoE (T4, opt-in) | ExLlamaV3 `exl3_moe_coop_kernel.cuh`, Turboderp | MIT |
+| Decode K/V convolution fused into prep (T5) | MiaAI-Lab patch 0028 | Apache-2.0 |
+| Sentinel ("phantom") expert ids and verify-width cap (T5, opt-in) | knapcio/Inkling-2-Mini-1x-DGX-Spark @ 426bc92 (`overlay/inkling_noexp`, `overlay/inkling_vcap`) | MIT |
+| FP16-accumulator MMA with periodic FP32 folding (T6, opt-in) | ExLlamaV3 `hgemm_f16acc.cu`, `quant/exl3_gemm_inner.cuh`, Turboderp | MIT |
+
+Alexintosh/Frankengine @ bf9a5f6 (Apache-2.0) was studied for logits-free exact rejection sampling and its D-cut
+verify widths; no code or design from it is included, because the engine's verifier uses a different sampling
+coupling. The knapcio MIT license text is in `LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt`; the ExLlamaV3
+MIT attribution (Copyright (c) 2025 Turboderp) is the one given under "CUDA" above; MiaAI-Lab's Apache-2.0 work is
+covered by `LICENSE` and the MiaAI-Lab entry in `NOTICE`.
