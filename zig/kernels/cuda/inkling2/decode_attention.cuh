@@ -14,7 +14,7 @@ struct DecodePart {
 };
 
 struct DecodeParts {
-    DecodePart part[16];
+    DecodePart part[32];
 };
 
 template <typename Cache, bool Dynamic>

@@ -11,7 +11,7 @@ struct ConvPart {
 };
 
 struct ConvParts {
-    ConvPart part[16];
+    ConvPart part[32];
 };
 
 extern "C" __global__ void __launch_bounds__(128)

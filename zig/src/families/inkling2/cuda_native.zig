@@ -353,7 +353,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         .rows = window_rows,
         .prompt_rows = @intCast(out.model.promptRows()),
         .stream_bytes = out.backend.streamBytesWithDraft(),
-        .auto_stream_limit = engine.max_slots,
+        .auto_stream_limit = @import("loop.zig").auto_slots,
         .ctx = out,
         .deinit = release,
         .target = out,
@@ -399,7 +399,7 @@ pub fn explain(_: ?*anyopaque, err: anyerror) ?[]const u8 {
         error.Inkling2CacheRoom => "the CUDA memory budget cannot fit Mini’s working state and KV cache: lower --context or free device memory",
         error.Inkling2AllocationMismatch => "Mini CUDA tracked allocation differs from its capacity plan",
         error.Inkling2CapturedKernels => "Inkling 2 Mini runs the engine's own kernels: unset TENSORFOLD_CUDA_KERNELS",
-        error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 16 streams: lower --parallel",
+        error.Inkling2TooManyStreams => "Inkling 2 Mini on CUDA holds at most 32 streams: lower --parallel",
         error.ChainsOnly => "Inkling 2 Mini supports only non-branching text drafts",
         else => null,
     };
@@ -409,7 +409,8 @@ test "Mini native registration and refusal wording are explicit" {
     _ = dflash_weights;
     try std.testing.expectEqualStrings("inkling2_loop", model_type);
     try std.testing.expect(max_segments == 1 and prompt_rows == 8192 and window_rows == 16);
-    try std.testing.expectEqual(16, engine.max_slots); // the stream cap explain() names
+    try std.testing.expectEqual(32, engine.max_slots); // the stream cap explain() names
+    try std.testing.expectEqual(16, @import("loop.zig").auto_slots); // streams without --parallel
     for ([_]anyerror{ error.Inkling2LoopOneRankOnly, error.Inkling2LoopTextOnly, error.Inkling2DraftNeedsExl3, error.Inkling2CapturedKernels, error.Inkling2TooManyStreams }) |err| {
         try std.testing.expect(explain(null, err) != null);
     }
