@@ -98,21 +98,17 @@ __device__ __forceinline__ uint32_t pack_mul1(uint32_t lo, uint32_t hi, uint32_t
     return quad_lane < 2 ? __byte_perm(even, odd, 0x5410) : __byte_perm(even, odd, 0x7632);
 }
 
-// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125].
+// All 1021 mul1 byte sums yield normal FP16 magnitudes in [0.0018157958984375, 3.453125]. Times 2^6 they span
+// [0.1162, 221]: normal E4M3 values (2^-6 .. 448) for every block, so one fixed E8M0 scale (2^-6) gives each weight the
+// same 3-bit rounding and the same scaled product as the block's own amax scale did, without the amax search.
+constexpr int kMul1Scale = 127 - 6;
 __device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uint32_t lo1, uint32_t hi1,
                                                 int quad_lane, uint32_t& a0, uint32_t& a1) {
-    constexpr uint32_t abs = 0x7fff7fffu;
-    uint32_t max_pair = max_half2(max_half2(lo0 & abs, hi0 & abs), max_half2(lo1 & abs, hi1 & abs));
-    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 1));
-    max_pair = max_half2(max_pair, __shfl_xor_sync(WARP, max_pair, 2));
-    const uint32_t amax = max(max_pair & 0xffffu, max_pair >> 16);
-    // 448 = 1.75 * 2^8. Its exponent and mantissa select exactly the rounded-up E8M0 scale.
-    const int scale = (amax >> 10) + 104 + ((amax & 0x3ffu) > 0x300u);
-    // Scaling these normals up to at most 448 only raises their exponents. Neither half carries into the other.
-    const uint32_t shift = uint32_t(127 - scale) * 0x04000400u;
+    // Scaling these normals up by 2^6 only raises their exponents. Neither half carries into the other.
+    constexpr uint32_t shift = uint32_t(127 - kMul1Scale) * 0x04000400u;
     a0 = pack_mul1(lo0, hi0, shift, quad_lane);
     a1 = pack_mul1(lo1, hi1, shift, quad_lane);
-    return scale;
+    return kMul1Scale;
 }
 
 __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
