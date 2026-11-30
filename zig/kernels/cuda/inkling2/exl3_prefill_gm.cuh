@@ -111,6 +111,17 @@ __device__ __forceinline__ int quantize_mul1_row(uint32_t lo0, uint32_t hi0, uin
     return kMul1Scale;
 }
 
+// The wide kernels' A fragment from a lane's own decoded values (activations in store_mx<true> order): rows g / g + 8
+// take their k16 halves' pairs (2t, 2t + 1) and (2t + 8, 2t + 9) as four E4M3 bytes, no shuffles.
+__device__ __forceinline__ int pack_mul1_direct(const uint32_t (&lo)[4], const uint32_t (&hi)[4], uint32_t (&a)[4]) {
+    constexpr uint32_t shift = uint32_t(127 - kMul1Scale) * 0x04000400u;
+    a[0] = uint32_t(pack_half2(lo[0], shift)) | (uint32_t(pack_half2(lo[2], shift)) << 16);
+    a[1] = uint32_t(pack_half2(lo[1], shift)) | (uint32_t(pack_half2(lo[3], shift)) << 16);
+    a[2] = uint32_t(pack_half2(hi[0], shift)) | (uint32_t(pack_half2(hi[2], shift)) << 16);
+    a[3] = uint32_t(pack_half2(hi[1], shift)) | (uint32_t(pack_half2(hi[3], shift)) << 16);
+    return kMul1Scale;
+}
+
 __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const uint32_t (&hi)[4],
                                                   int quad_lane, uint32_t (&a)[4]) {
     const int scale0 = quantize_mul1_row(lo[0], lo[2], hi[0], hi[2], quad_lane, a[0], a[2]);
@@ -118,14 +129,26 @@ __device__ __forceinline__ uint32_t quantize_mul1(const uint32_t (&lo)[4], const
     return quad_lane == 0 ? scale0 : scale1;
 }
 
+// Permuted: within each 32-element block, element k goes to byte 16 (k / 16) + 4 (k % 8 / 2) + 2 (k % 16 / 8) + k % 2,
+// the order in which the wide kernels' trellis decode leaves a quad lane's weights (see pack_mul1_direct): their MMA
+// then takes its A fragment without cross-lane shuffles. The same block permutation of both operands keeps every
+// product; only the order of the k terms inside the MMA changes.
+template <bool Permuted = false>
 __device__ __forceinline__ void store_mx(uint8_t* data, uint8_t* scales, const float (&v)[4], int lane) {
     float amax = HAD_SCALE * fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
 #pragma unroll
     for (int mask = 1; mask < 8; mask *= 2) amax = fmaxf(amax, __shfl_xor_sync(WARP, amax, mask));
     const int scale = mx_scale(amax);
     const float inverse = HAD_SCALE * mx_inverse(scale);
-    reinterpret_cast<uint32_t*>(data)[lane] =
-        uint32_t(mx_pair(v[0] * inverse, v[1] * inverse)) | (uint32_t(mx_pair(v[2] * inverse, v[3] * inverse)) << 16);
+    const uint16_t lo = mx_pair(v[0] * inverse, v[1] * inverse), hi = mx_pair(v[2] * inverse, v[3] * inverse);
+    if constexpr (Permuted) {
+        const int l = lane & 7;
+        uint8_t* at = data + 32 * (lane >> 3) + 16 * (l >> 2) + 8 * (l & 1) + 2 * ((l >> 1) & 1);
+        *reinterpret_cast<uint16_t*>(at) = lo;
+        *reinterpret_cast<uint16_t*>(at + 4) = hi;
+    } else {
+        reinterpret_cast<uint32_t*>(data)[lane] = uint32_t(lo) | (uint32_t(hi) << 16);
+    }
     if ((lane & 7) == 0) scales[lane / 8] = uint8_t(scale);
 }
 #endif
@@ -138,6 +161,7 @@ struct RotArgs {
     uint8_t* xg;
     uint8_t* xu;
     int stride, dtype, slots, experts, pairs;
+    int permute;  // MXFP8 rows for the wide kernels: store_mx<true>
 };
 
 struct ProjectArgs {
@@ -301,7 +325,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* s
             uint32_t lo[4], hi[4];
             decodeAt<K2>(w + m * k2 * 4, map, lo);
             decodeAt<K2>(w + (C::CHUNKS + m * k2) * 4, map, hi);
-            if constexpr (Rows > BM) sfa[m] = quantize_mul1(lo, hi, t, a[m]);
+            if constexpr (Rows > BM) sfa[m] = pack_mul1_direct(lo, hi, a[m]);
             else sfa[m] = quantize_weight(lo, hi, t, a[m]);
         }
 #pragma unroll
@@ -391,7 +415,7 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const 
                 fwht128(v, lane);
                 if constexpr (MX) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-                    store_mx(a.xd + size_t(pair) * C::N + col * COLS,
+                    store_mx<(Rows > BM)>(a.xd + size_t(pair) * C::N + col * COLS,
                              a.xd + size_t(a.pairs) * C::N + size_t(pair) * (C::N / 32) + col * 4, v, lane);
 #endif
                 } else {
@@ -470,8 +494,10 @@ __device__ __forceinline__ void rotate(const RotArgs& a) {
     fwht128(v, lane);
     if constexpr (MX) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
-        store_mx(dst + size_t(pair) * D + col * COLS,
-                 dst + size_t(a.pairs) * D + size_t(pair) * (D / 32) + col * 4, v, lane);
+        uint8_t* data = dst + size_t(pair) * D + col * COLS;
+        uint8_t* scales = dst + size_t(a.pairs) * D + size_t(pair) * (D / 32) + col * 4;
+        if (a.permute) store_mx<true>(data, scales, v, lane);
+        else store_mx(data, scales, v, lane);
 #endif
     } else {
         store_f16(dst + (size_t(pair) * D + c) * 2, v);

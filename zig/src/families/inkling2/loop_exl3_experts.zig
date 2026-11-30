@@ -229,6 +229,7 @@ const RotArgs = extern struct {
     slots: i32,
     experts: i32,
     pairs: i32,
+    permute: i32, // exl3_prefill_gm.cuh RotArgs.permute: the wide kernels' activation order
 };
 
 const ProjectArgs = extern struct {
@@ -484,6 +485,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         .slots = @intCast(sc.slots),
         .experts = @intCast(l.experts),
         .pairs = @intCast(pairs),
+        .permute = @intFromBool(mx == null and gm.rows > Gm.tile),
     });
     // A CTA a (pair, matrix): a warp a 128-column chunk. Its 8-byte row loads need a stride of 4 elements.
     if (stride % 4 != 0) return error.BadExperts;
