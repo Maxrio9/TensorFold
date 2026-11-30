@@ -58,6 +58,7 @@ pub const Model = struct {
     trim_tail: usize = 0,
     trim_pos: usize = 0,
     lazy_head: ?@import("loop_lazy_head.zig").Head = null,
+    fp8_head: bool = false, // TF_INKLING2_FP8_TARGET_HEAD: target logits from the lazy head's E4M3 codes (lossy)
     s: Scratch = undefined,
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
 

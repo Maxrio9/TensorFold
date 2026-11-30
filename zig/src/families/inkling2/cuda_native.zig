@@ -308,6 +308,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop, rows);
     errdefer if (!moved) m.deinit();
     m.lazy_head = lazy;
+    m.fp8_head = try @import("sys").environment.read(bool, "TF_INKLING2_FP8_TARGET_HEAD", false);
     lazy = null;
     var be = try backend.Backend.init(gpa, ctx.d, &m, &k, stream);
     errdefer if (!moved) be.deinit();

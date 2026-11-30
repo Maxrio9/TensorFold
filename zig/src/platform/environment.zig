@@ -65,6 +65,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (fuse Mini EXL3 decode K/V convolution and cache preparation, default 1 on sm_120 and sm_121)" },
     .{ .name = "TF_INKLING2_DECODE_GATES", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (batch Mini single-stream attention controller roles, default 1 on sm_120 and sm_121)" },
     .{ .name = "TF_INKLING2_EXPERT_SENTINEL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (omit no-assignment expert IDs from Mini decode groups)" },
+    .{ .name = "TF_INKLING2_FP8_TARGET_HEAD", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1: Mini target logits from the E4M3 lazy-head codes; lossy, half the head bytes)" },
     .{ .name = "TF_INKLING2_VERIFY_CAP", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (cap Mini sampled verify width using prior acceptance)" },
     .{ .name = "TF_INKLING2_VERIFY_GRAPHS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (1 gives Mini shared verify its own graph cache)" },
     .{ .name = "TF_INKLING2_DRAFT_FP8_LAYERS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (FP8 Mini draft projections; default 1 for DFlash2 on Blackwell)" },
