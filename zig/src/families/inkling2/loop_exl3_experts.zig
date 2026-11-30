@@ -504,7 +504,8 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         args.add(ptr.?);
     }
     try launch.launch(if (mx) |kernels| kernels.gateup else gm.gateup, .{
-        .grid = .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = if (mx != null) 2 else 1 },
+        // The gm kernels take column blocks in x (an item's blocks run together); the MXFP8 scratch kernels take items in x.
+        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.width / Gm.cols), .z = 2 } else .{ .x = @intCast(l.width / Gm.cols), .y = items },
         .block = .{ .x = Gm.threads },
         .shared = if (mx != null) MxExperts.gate_shared else gm.gate_shared,
     }, s, &args);
@@ -527,7 +528,7 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         args.add(ptr.?);
     }
     try launch.launch(if (mx) |kernels| kernels.down else gm.down, .{
-        .grid = .{ .x = items, .y = @intCast(l.dims / Gm.cols) },
+        .grid = if (mx != null) .{ .x = items, .y = @intCast(l.dims / Gm.cols) } else .{ .x = @intCast(l.dims / Gm.cols), .y = items },
         .block = .{ .x = Gm.threads },
         .shared = if (mx != null) MxExperts.shared else gm.down_shared,
     }, s, &args);

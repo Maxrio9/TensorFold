@@ -400,7 +400,8 @@ __device__ __forceinline__ void epilogue(const ProjectArgs& a, float* ep, const 
 template <int MATS, bool MX, int Rows, bool Ordered = false>
 __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int* members) {
     using C = Config<MATS, MX, Rows>;
-    const int item = blockIdx.x, col = blockIdx.y;
+    // Column blocks of one item are adjacent in launch order, so its activation rows are re-read from L2.
+    const int item = blockIdx.y, col = blockIdx.x;
     if (item >= a.counts[0]) return;
     const int expert = a.items[3 * item];
     if (expert >= a.experts) return;
