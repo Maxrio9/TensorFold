@@ -344,7 +344,7 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_exl3_combine_live_expe
     downCombine<8, false, true>(a);
 }
 
-#if __CUDA_ARCH__ == 1210
+#if __CUDA_ARCH__ >= 1200
 // The Mini target consumes the weighted row only; sentinel slots still read the original fallback.
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_exl3_down_combine_rows(const DownArgs a) {
     downCombine<8, false>(a);

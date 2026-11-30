@@ -64,6 +64,7 @@ pub const Items = struct {
     k8: bool = false,
     no_assignment: bool = false,
     f16acc: bool = false,
+    weighted_combine: ?Function = null,
 };
 
 fn projectionGrid(resident: bool, items: usize, columns: usize, slices: usize) launch_.Dim3 {
@@ -166,6 +167,7 @@ pub const Experts = struct {
     grouped: [3]Function, // one per codebook
     gateup: Function,
     down_combine: Function,
+    down_combine_rows: ?Function = null,
     live_combine: ?Function = null,
     wide: Function = undefined, // tf_exl3_grouped_wide_2: 32-member items by 64 columns, mul1
     x3ld: ?VectorLoads = null,
@@ -222,6 +224,7 @@ pub const Experts = struct {
         e.wide = try e.mod.function("tf_exl3_grouped_wide_2");
         e.capped = try e.mod.function("tf_exl3_gateup_capped");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
+        e.down_combine_rows = e.mod.function("tf_ink2_exl3_down_combine_rows") catch null;
         return e;
     }
 
@@ -421,7 +424,7 @@ pub const Experts = struct {
         cb.add(i32d(d_sk));
         cb.add(i32d(l.experts));
         cb.add(i32d(slots));
-        const weighted = if (live_combine) e.live_combine orelse return error.BadExpertPlan else if (slots == 8 and ey == 0 and wts != 0) if (resident) |cfg| cfg.weighted_combine else null else null;
+        const weighted = if (live_combine) e.live_combine orelse return error.BadExpertPlan else if (slots == 8 and ey == 0 and wts != 0) ((if (resident) |cfg| cfg.weighted_combine else null) orelse (if (it) |item| item.weighted_combine else null)) else null;
         try launch_.launch(weighted orelse e.down_combine, .{
             .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) },
             .block = .{ .x = @intCast(32 * slots) },
