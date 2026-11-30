@@ -202,6 +202,129 @@ __device__ __forceinline__ void linear_wc_body(const WcArgs& a) {
     }
 }
 
+
+template <int K2, int MT>
+__device__ __forceinline__ void linear_wc_seg_body(const LinearArgs& a, int nb, int wk) {
+    constexpr int CB = 2;
+    constexpr int NW = 8, NTH = NW * 32, RG = 16 * MT, KS = 1, NS = 4;
+    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+    using Lay = WcLayout<K2, RG, KS, NS>;
+    extern __shared__ __align__(128) unsigned char smb[];
+    const int M = a.m, K = a.k, N = a.n, SK = a.sk, WK = wk;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int per_warp = (K >> 4) / SK / WK, S = K >> 4;
+    const uint32_t* tiles = a.t + nb * a.stride_nb;
+    const half* xh = static_cast<const half*>(a.xh);
+    const int col0 = nb * 128;
+
+    auto issue_w = [&](int s) {
+        if (s < S) {
+            unsigned char* st = smb + (s % NS) * Lay::STAGE;
+            constexpr int RC = Lay::RAW / 4;
+            for (int c = threadIdx.x; c < RC; c += NTH)
+                wc_cp16(st + c * 16, tiles + (size_t)s * a.stride_k + c * 4);
+        }
+    };
+    auto issue_a = [&](int s) {
+        if (s < S) {
+            unsigned char* sa = smb + (s % NS) * Lay::STAGE + Lay::RAW_STAGE;
+            for (int c = threadIdx.x; c < RG * 2; c += NTH) {
+                const int r = c >> 1, ch = c & 1;
+                const int row = imin(r, M - 1);
+                wc_cp16(sa + r * 32 + ((ch ^ ((r >> 2) & 1)) << 4),
+                        xh + (size_t)row * K + s * 16 + ch * 8);
+            }
+        }
+        wc_commit();
+    };
+    auto issue = [&](int s) {
+        issue_w(s);
+        issue_a(s);
+    };
+
+    float acc[MT][2][4], tot[MT][2][4], gtot[MT][2][4];
+#pragma unroll
+    for (int q = 0; q < MT; ++q)
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+#pragma unroll
+            for (int c = 0; c < 4; ++c) acc[q][h][c] = tot[q][h][c] = 0.f;
+
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) issue_w(s);
+    pdl_wait();
+#pragma unroll
+    for (int s = 0; s < NS - 1; ++s) issue_a(s);
+    const int lrow = (lane & 7) + 8 * ((lane >> 3) & 1), lch = lane >> 4;
+    int r = 0, left = per_warp, sp = 0;
+#pragma unroll 1
+    for (int s = 0; s < S; ++s) {
+        wc_wait<NS - 2>();
+        __syncthreads();
+        issue(s + NS - 1);
+        const unsigned char* st = smb + (s % NS) * Lay::STAGE;
+        const uint32_t* raw = reinterpret_cast<const uint32_t*>(st);
+        const unsigned char* sa = st + Lay::RAW_STAGE;
+        uint32_t w[LW], b0[2], b1[2];
+        sh_lane_words<K2>(raw + warp * TW, lane, w);
+        decode_lane<K2, CB>(w, lane, b0, b1);
+#pragma unroll
+        for (int q = 0; q < MT; ++q) {
+            uint32_t af[4];
+            const int rr = 16 * q + lrow;
+            wc_ldsm4(af, sa + rr * 32 + ((lch ^ ((rr >> 2) & 1)) << 4));
+            mma16816(acc[q][0], af, b0);
+            mma16816(acc[q][1], af, b1);
+        }
+        if (--left == 0) {
+#pragma unroll
+            for (int q = 0; q < MT; ++q)
+#pragma unroll
+                for (int h = 0; h < 2; ++h)
+#pragma unroll
+                    for (int c = 0; c < 4; ++c) {
+                        tot[q][h][c] = r ? tot[q][h][c] + acc[q][h][c] : acc[q][h][c];
+                        acc[q][h][c] = 0.f;
+                    }
+            ++r;
+            left = per_warp;
+            if (r == WK) {
+#pragma unroll
+                for (int q = 0; q < MT; ++q)
+#pragma unroll
+                    for (int h = 0; h < 2; ++h)
+#pragma unroll
+                        for (int c = 0; c < 4; ++c)
+                            gtot[q][h][c] = sp ? gtot[q][h][c] + tot[q][h][c] : tot[q][h][c];
+                r = 0;
+                ++sp;
+            }
+        }
+    }
+    wc_wait<0>();
+    pdl_trigger();
+    __syncthreads();
+
+    float* red = reinterpret_cast<float*>(smb);
+#pragma unroll
+    for (int q = 0; q < MT; ++q) {
+        const int rr = 16 * q + g;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int col = warp * 16 + h * 8 + 2 * t;
+            *reinterpret_cast<float2*>(red + rr * 128 + col) = make_float2(gtot[q][h][0], gtot[q][h][1]);
+            *reinterpret_cast<float2*>(red + (rr + 8) * 128 + col) = make_float2(gtot[q][h][2], gtot[q][h][3]);
+        }
+    }
+    __syncthreads();
+    for (int rr = warp; rr < M; rr += NW) {
+        const float4 u = *reinterpret_cast<const float4*>(red + rr * 128 + 4 * lane);
+        float v[4] = {u.x, u.y, u.z, u.w};
+        finish(v, lane, a.svh, a.bias, col0 + 4 * lane);
+        store4(a.y, a.y_dtype, (size_t)rr * N + col0 + 4 * lane, v);
+    }
+}
+
 // The host picks one by row count and shape (exl3.zig wcPick); grid (NB * ceil(M / RG), FOLD ? 1 : SK), 256 threads.
 #define TF_EXL3_WC(K2, MT, KS, F, FN)                                                    \
     extern "C" __global__ void __launch_bounds__(256)                                    \

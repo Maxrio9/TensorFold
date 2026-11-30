@@ -456,6 +456,30 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
 
 #include "exl3_linear_wc.cuh"
 
+struct SegWcTable { LinearArgs lin[4]; int halves[4]; int ends[4]; int wk; };
+
+template <int MT>
+__device__ __forceinline__ void seg_wc_dispatch(const SegWcTable& tab) {
+    const int bid = blockIdx.x;
+    if (bid >= tab.ends[3]) return;
+    const int i = bid < tab.ends[0] ? 0 : bid < tab.ends[1] ? 1 : bid < tab.ends[2] ? 2 : 3;
+    const int nb = bid - (i ? tab.ends[i - 1] : 0);
+    const LinearArgs& a = tab.lin[i];
+    switch (tab.halves[i]) {
+        case 8: linear_wc_seg_body<8, MT>(a, nb, tab.wk); break;
+        case 10: linear_wc_seg_body<10, MT>(a, nb, tab.wk); break;
+        case 12: linear_wc_seg_body<12, MT>(a, nb, tab.wk); break;
+    }
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_seg_wc_2(const SegWcTable tab) {
+    tf_exl3::seg_wc_dispatch<2>(tab);
+}
+
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_seg_wc_4(const SegWcTable tab) {
+    tf_exl3::seg_wc_dispatch<4>(tab);
+}
+
 // One extern "C" kernel per instantiation: the fatbin carries __global__ functions, the host resolves them by name.
 #define TF_EXL3_LINEAR(K2, CB, WK)                                                       \
     extern "C" __global__ void __launch_bounds__((WK) * 32)                              \

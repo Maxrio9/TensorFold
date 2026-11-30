@@ -59,21 +59,30 @@ pub const segment_rows = 64;
 pub const Segments = struct {
     rot: Function,
     linear: [2]Function,
+    wc: [2]?Function = .{ null, null },
 
     const Rot = extern struct { x: u64, suh: u64, xh: u64, x_dtype: i32, m: i32, k: i32 };
     const RotTable = extern struct { rot: [4]Rot };
     const LinearTable = extern struct { lin: [4]LinearArgsC, halves: [4]i32 };
+    const WcTable = extern struct { lin: [4]LinearArgsC, halves: [4]i32, ends: [4]i32, wk: i32 };
 
     pub fn resolve(mod: Module) !Segments {
+        const wc2 = mod.function("tf_exl3_seg_wc_2") catch null;
+        if (wc2) |f| try f.allowDynamicShared(16384);
+        const wc4 = mod.function("tf_exl3_seg_wc_4") catch null;
+        if (wc4) |f| try f.allowDynamicShared(32768);
         return .{
             .rot = try mod.function("tf_exl3_seg_rot_in"),
             .linear = .{ try mod.function("tf_exl3_seg_linear_4"), try mod.function("tf_exl3_seg_linear_8") },
+            .wc = .{ wc2, wc4 },
         };
     }
 
     pub fn run(seg: Segments, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize, sc: GroupScratch, pdl: bool) !void {
         var rot: RotTable = undefined;
         var linears: LinearTable = undefined;
+        var ends: [4]i32 = undefined;
+        var total_nb: usize = 0;
         var xh = sc.xh;
         var z = sc.z;
         var counters = sc.counters;
@@ -98,6 +107,8 @@ pub const Segments = struct {
                 .k = @intCast(w.k),
             };
             linears.halves[i] = @intCast(w.halves);
+            total_nb += w.n / 128;
+            ends[i] = @intCast(total_nb);
             xh += rows * w.k * 2;
             z += Linear.zBytes(w, rows);
             counters += Linear.counterBytes(w);
@@ -110,9 +121,21 @@ pub const Segments = struct {
             .block = .{ .x = 128 },
             .pdl = pdl,
         }, s, &ra);
+        const wk = planOf(ws[0]).wk;
+        if (rows > 16 and wk == 4) {
+            if (seg.wc[@intFromBool(rows > 32)]) |f| {
+                var wca: launch_.Args = .{};
+                wca.add(WcTable{ .lin = linears.lin, .halves = linears.halves, .ends = ends, .wk = @intCast(wk) });
+                return launch_.launch(f, .{
+                    .grid = .{ .x = @intCast(total_nb) },
+                    .block = .{ .x = 256 },
+                    .shared = if (rows <= 32) 16384 else 32768,
+                    .pdl = pdl,
+                }, s, &wca);
+            }
+        }
         var ga: launch_.Args = .{};
         ga.add(linears);
-        const wk = planOf(ws[0]).wk;
         try launch_.launch(seg.linear[@intFromBool(wk == 8)], .{
             .grid = .{ .x = @intCast(blocks), .z = ws.len },
             .block = .{ .x = wk * 32 },
