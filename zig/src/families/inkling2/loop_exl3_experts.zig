@@ -485,7 +485,9 @@ fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: 
         .experts = @intCast(l.experts),
         .pairs = @intCast(pairs),
     });
-    try launch.launch(gm.rot, .{ .grid = .{ .x = @intCast(pairs), .y = @intCast(l.dims / Gm.cols), .z = 2 }, .block = .{ .x = 32 } }, s, &args);
+    // A CTA a (pair, matrix): a warp a 128-column chunk. Its 8-byte row loads need a stride of 4 elements.
+    if (stride % 4 != 0) return error.BadExperts;
+    try launch.launch(gm.rot, .{ .grid = .{ .x = @intCast(pairs), .y = 1, .z = 2 }, .block = .{ .x = @intCast(32 * (l.dims / Gm.cols)) } }, s, &args);
     var project: ProjectArgs = .{
         .x0 = sc.xg,
         .x1 = sc.xu,

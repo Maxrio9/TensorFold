@@ -449,19 +449,23 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
 
 template <bool MX>
 __device__ __forceinline__ void rotate(const RotArgs& a) {
-    const int pair = blockIdx.x, col = blockIdx.y, mat = blockIdx.z, lane = threadIdx.x;
+    // One CTA a (pair, matrix), a warp a 128-column chunk (D / COLS warps).
+    const int pair = blockIdx.x, col = threadIdx.x >> 5, mat = blockIdx.z, lane = threadIdx.x & 31;
     const int expert = a.pick[pair];
     if (expert < 0 || expert >= a.experts) return;
     const int c = col * COLS + 4 * lane;
     const uint16_t* src = a.x + size_t(pair / a.slots) * a.stride + c;
     const half* suh = (mat ? a.suh_u : a.suh_g) + expert * D + c;
     uint8_t* dst = mat ? a.xu : a.xg;
+    // 8-byte loads: c is a multiple of 4 and the row stride and D are multiples of 4 elements.
+    const uint2 xs = *reinterpret_cast<const uint2*>(src), ss = *reinterpret_cast<const uint2*>(suh);
+    const uint16_t xv[4] = {uint16_t(xs.x), uint16_t(xs.x >> 16), uint16_t(xs.y), uint16_t(xs.y >> 16)};
+    const uint16_t sv[4] = {uint16_t(ss.x), uint16_t(ss.x >> 16), uint16_t(ss.y), uint16_t(ss.y >> 16)};
     float v[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
-        const float x = a.dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(src[j]))
-                                     : __half2float(__ushort_as_half(src[j]));
-        v[j] = x * __half2float(suh[j]);
+        const float x = a.dtype == 1 ? __bfloat162float(__ushort_as_bfloat16(xv[j])) : __half2float(__ushort_as_half(xv[j]));
+        v[j] = x * __half2float(__ushort_as_half(sv[j]));
     }
     fwht128(v, lane);
     if constexpr (MX) {
