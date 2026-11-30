@@ -135,6 +135,18 @@ __device__ __forceinline__ void decodeAttention(INK2_DECODE_ATTN_ARGS, const Dec
                               chunk, 0, chunks, scale, split, ks, vs, stage);
 }
 
+__device__ __forceinline__ void decodeAttentionSplitFp8(INK2_DECODE_ATTN_ARGS, const DecodeParts& parts,
+                                                      uint16_t* kv_buf, Fp8Tile* stage) {
+    const int part = blockIdx.x / tiles_per_part, m0 = blockIdx.x % tiles_per_part * 64;
+    const DecodePart& p = parts.part[part];
+    Seg seg = segs[part];
+    if (m0 >= seg.n * (heads / kv_heads)) return;
+    seg.row0 = p.row0;
+    attnTileSplitFp8(q, static_cast<const uint8_t*>(p.k_cache), static_cast<const uint8_t*>(p.v_cache),
+                     tab, seg, m0, part_o, part_ml, heads, kv_heads, ring, window,
+                     chunk, 0, chunks, scale, split, kv_buf, stage);
+}
+
 }  // namespace ink2
 
 extern "C" __global__ void tf_ink2_decode_prep(INK2_DECODE_PREP_ARGS,
@@ -170,6 +182,15 @@ tf_ink2_decode_attn_fp8_prefetch(INK2_DECODE_ATTN_ARGS, const __grid_constant__ 
     uint16_t* vs = ks + kKeys * kPad;
     auto* stage = reinterpret_cast<Fp8Tile*>(vs + kKeys * kPad);
     decodeAttention<uint8_t, true>(INK2_DECODE_ATTN_PASS, parts, ks, vs, stage);
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+tf_ink2_decode_attn_fp8_split(INK2_DECODE_ATTN_ARGS, const __grid_constant__ ink2::DecodeParts parts) {
+    using namespace ink2;
+    extern __shared__ __align__(16) uint16_t scratch[];
+    uint16_t* kv_buf = scratch;
+    auto* stage = reinterpret_cast<Fp8Tile*>(kv_buf + kKeys * kPad);
+    decodeAttentionSplitFp8(INK2_DECODE_ATTN_PASS, parts, kv_buf, stage);
 }
 
 #undef INK2_DECODE_ATTN_SHARED

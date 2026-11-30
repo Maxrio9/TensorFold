@@ -26,6 +26,7 @@ const pipeline_shared = 4 * tile_keys * (head_dim + @sizeOf(f32)) + tile_keys * 
 const fused_shared = pipeline_shared + (2 * d_rel * 128 + 8 * 16 * 88) * @sizeOf(u16);
 pub const sliding_prompt_min_rows = 64;
 pub const prefetch_shared_fp8 = 2 * tile_keys * ((head_dim + 8) * 2 + head_dim + @sizeOf(f32));
+pub const prefetch_split_shared_fp8 = tile_keys * ((head_dim + 8) * 2 + 2 * head_dim + 2 * @sizeOf(f32));
 
 /// A stream's rows. With paging, off is the global page table address. Otherwise it is an element offset.
 pub const Seg = extern struct { row0: i32, n: i32, p0: i32, paged: i32 = 0, off: i64 };
@@ -126,6 +127,7 @@ pub const Kernels = struct {
     attn: cuda.Function,
     attn_fp8: cuda.Function,
     attn_fp8_prefetch: ?cuda.Function = null,
+    prefetch_shared: u32 = prefetch_shared_fp8,
     attn_fold: cuda.Function,
     attn_fold_fp8: cuda.Function,
     merge: cuda.Function,
@@ -196,7 +198,9 @@ pub const Kernels = struct {
             if (fused) try k.enableFusedPrompt(qk, widen);
         }
         k.trim_prompt_grid = try environment.read(bool, "TF_INKLING2_PROMPT_GRID_TRIM", sm >= 120);
-        if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) try k.enableFp8Prefetch();
+        if (try environment.read(bool, "TF_INKLING2_ATTN_FP8_PREFETCH", true)) {
+            if (sm >= 120) try k.enableFp8PrefetchSplit() else try k.enableFp8Prefetch();
+        }
         return k;
     }
 
@@ -219,6 +223,16 @@ pub const Kernels = struct {
         const batched = try k.mod.function("tf_ink2_decode_attn_fp8_prefetch");
         try batched.allowDynamicShared(prefetch_shared_fp8);
         k.decode_attn_prefetch = batched;
+    }
+
+    pub fn enableFp8PrefetchSplit(k: *Kernels) !void {
+        const f = try k.mod.function("tf_ink2_attn_fp8_split");
+        try f.allowDynamicShared(prefetch_split_shared_fp8);
+        k.attn_fp8_prefetch = f;
+        const batched = try k.mod.function("tf_ink2_decode_attn_fp8_split");
+        try batched.allowDynamicShared(prefetch_split_shared_fp8);
+        k.decode_attn_prefetch = batched;
+        k.prefetch_shared = prefetch_split_shared_fp8;
     }
 
     pub fn unload(k: *Kernels) void {
@@ -264,7 +278,7 @@ fn goShared(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, sha
 fn chunkAttention(k: *const Kernels, s: cuda.Stream, r: Rows, kv: Cache, z: u32, a: *cuda.Args) !void {
     const grid: cuda.Dim3 = .{ .x = r.n_tiles, .y = r.kv_heads, .z = z };
     const prefetch = if (r.decode and kv.format == .fp8) k.attn_fp8_prefetch else null;
-    if (prefetch) |f| return goShared(f, s, grid, 128, prefetch_shared_fp8, a);
+    if (prefetch) |f| return goShared(f, s, grid, 128, k.prefetch_shared, a);
     try go(if (kv.format == .fp8) k.attn_fp8 else k.attn, s, grid, 128, a);
 }
 
@@ -357,7 +371,7 @@ pub fn attendDecode(k: *const Kernels, s: cuda.Stream, r: Rows, l: Layer, stride
     const grid: cuda.Dim3 = .{ .x = r.n_tiles * r.streams, .y = r.kv_heads, .z = z };
     const prefetch = if (fp8) k.decode_attn_prefetch else null;
     if (prefetch) |f| {
-        try goShared(f, s, grid, 128, prefetch_shared_fp8, &a);
+        try goShared(f, s, grid, 128, k.prefetch_shared, &a);
     } else {
         try go(k.decode_attn[@intFromBool(fp8)], s, grid, 128, &a);
     }

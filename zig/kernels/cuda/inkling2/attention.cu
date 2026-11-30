@@ -410,6 +410,196 @@ __device__ __forceinline__ void attnTile(const uint16_t* __restrict__ q, const C
     }
 }
 
+template <bool IsKey>
+__device__ __forceinline__ void prefetchFp8Half(Fp8Tile& tile, const uint8_t* cache, size_t head_base,
+                                                size_t scales, size_t head_row, size_t slot0, int kt,
+                                                int lo, int hi) {
+    const size_t src = head_base + slot0 * kDim;
+    uint8_t* dst = IsKey ? tile.k : tile.v;
+    for (int col = threadIdx.x * 16; col < kKeys * kDim; col += 128 * 16) {
+        const int pos = kt + col / kDim;
+        const bool live = pos >= lo && pos <= hi;
+        tf_common::cp16z(dst + col, cache + src + col, live);
+    }
+    if (threadIdx.x < kKeys / 4) {
+        const int key = threadIdx.x * 4;
+        const float* scale = reinterpret_cast<const float*>(cache + scales) + head_row + slot0 + key;
+        float* dest = (IsKey ? tile.k_scale : tile.v_scale) + key;
+        const int pos = kt + key;
+        if (pos >= lo && pos + 3 <= hi) {
+            tf_common::cp16(dest, scale);
+        } else {
+            for (int i = 0; i < 4; ++i) dest[i] = pos + i >= lo && pos + i <= hi ? scale[i] : 0.0f;
+        }
+    }
+    tf_common::cp_commit();
+}
+
+// 2x-occupancy split-K/V FP8 attention: aliases ks/vs into one kv_buf and overlaps K/V cp.async with MMAs.
+__device__ __forceinline__ void attnTileSplitFp8(
+    const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+    const uint16_t* __restrict__ tab, Seg s, int m0, float* __restrict__ part_o,
+    float2* __restrict__ part_ml, int heads, int kv_heads, int ring, int window, int chunk, int c0,
+    int chunks, float scale, int split, uint16_t* kv_buf, Fp8Tile* input) {
+    const int group = heads / kv_heads;
+    const int total = s.n * group;
+    const int m_last = min(m0 + 63, total - 1);
+    const int tile_hi = s.p0 + m_last / group;
+    const int tile_lo = window > 0 ? max(0, s.p0 + m0 / group - window + 1) : 0;
+    const int subs = chunk / kSub;
+    int c, sub = 0;
+    if (split) {
+        c = c0 + static_cast<int>(blockIdx.z) / subs;
+        sub = static_cast<int>(blockIdx.z) % subs;
+    } else {
+        c = (window > 0 ? tile_lo / chunk : c0) + static_cast<int>(blockIdx.z);
+    }
+    const int b_lo = c * chunk + sub * kSub, b_hi = b_lo + (split ? kSub : chunk) - 1;
+    if (b_lo > tile_hi || b_hi < tile_lo) return;
+    const int kvh = blockIdx.y;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const bool busy = m0 + warp * 16 < total;
+    int mr[2], pos[2], lo[2];
+    bool ok[2];
+    size_t prow[2];
+    uint32_t qa[8][4];
+    for (int i = 0; i < 2; ++i) {
+        mr[i] = m0 + warp * 16 + g + i * 8;
+        ok[i] = mr[i] < total;
+        const int lr = ok[i] ? mr[i] / group : 0;
+        pos[i] = ok[i] ? s.p0 + lr : -1;
+        lo[i] = window > 0 ? max(0, pos[i] - window + 1) : 0;
+        prow[i] = static_cast<size_t>(s.row0 + lr) * heads + kvh * group + (ok[i] ? mr[i] % group : 0);
+    }
+    for (int k = 0; k < 8; ++k) {
+        for (int i = 0; i < 2; ++i) {
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(q + prow[i] * kDim + 16 * k + 2 * t);
+            qa[k][i] = ok[i] ? src[0] : 0u;
+            qa[k][i + 2] = ok[i] ? src[4] : 0u;
+        }
+    }
+    float acc[16][4];
+    for (int n = 0; n < 16; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    float m[2] = {-INFINITY, -INFINITY};
+    float l[2] = {0.0f, 0.0f};
+    const size_t head_row = static_cast<size_t>(kvh) * ring;
+    const size_t head_base = s.offset() + head_row * kDim;
+    const size_t scales = s.offset() + static_cast<size_t>(kv_heads) * ring * kDim;
+    const int s_lo = b_lo, s_hi = b_hi;
+    const int k_lo = max(s_lo, tile_lo), k_hi = min(s_hi, tile_hi);
+    const int first = k_lo & ~(kKeys - 1);
+    if (first <= k_hi) {
+        const size_t slot0 = s.physical(first, ring);
+        prefetchFp8Half<true>(*input, kc, head_base, scales, head_row, slot0, first, k_lo, k_hi);
+        prefetchFp8Half<false>(*input, vc, head_base, scales, head_row, slot0, first, k_lo, k_hi);
+    }
+    for (int kt = first; kt <= k_hi; kt += kKeys) {
+        const bool has_next = kt + kKeys <= k_hi;
+        const size_t next_slot = has_next ? s.physical(kt + kKeys, ring) : 0;
+        tf_common::cp_wait<1>();
+        __syncthreads();
+        for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
+            const int key = e >> 4, col = (e & 15) * 8;
+            const uint4 kv = tf_kv_fp8::bf16x8(input->k + key * kDim + col, input->k_scale[key]);
+            *reinterpret_cast<uint4*>(kv_buf + key * kPad + col) = kv;
+        }
+        __syncthreads();
+        if (has_next)
+            prefetchFp8Half<true>(*input, kc, head_base, scales, head_row, next_slot, kt + kKeys, k_lo, k_hi);
+        float alpha[2];
+        uint32_t pp[4][4];
+        if (busy) {
+            float sc[8][4];
+            for (int j = 0; j < 8; ++j) {
+                sc[j][0] = sc[j][1] = sc[j][2] = sc[j][3] = 0.0f;
+                const uint16_t* krow = kv_buf + (8 * j + g) * kPad + 2 * t;
+                for (int k = 0; k < 8; ++k) {
+                    const uint32_t b0 = *reinterpret_cast<const uint32_t*>(krow + 16 * k);
+                    const uint32_t b1 = *reinterpret_cast<const uint32_t*>(krow + 16 * k + 8);
+                    qmm_frag::mma(sc[j], qa[k][0], qa[k][1], qa[k][2], qa[k][3], b0, b1);
+                }
+            }
+            float mx[2] = {-INFINITY, -INFINITY};
+            for (int j = 0; j < 8; ++j) {
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    const int kp = kt + 8 * j + 2 * t + (e & 1);
+                    const bool live = ok[i] && kp >= lo[i] && kp <= pos[i] && kp >= s_lo && kp <= s_hi;
+                    const int d = pos[i] - kp;
+                    const float bias = live && d < kExtent ? bf(tab[prow[i] * kExtent + d]) : 0.0f;
+                    sc[j][e] = live ? (sc[j][e] * scale + bias) * kLog2e : -INFINITY;
+                    mx[i] = fmaxf(mx[i], sc[j][e]);
+                }
+            }
+            float mu[2];
+            for (int i = 0; i < 2; ++i) {
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 1));
+                mx[i] = fmaxf(mx[i], __shfl_xor_sync(0xffffffffu, mx[i], 2));
+                const float mn = fmaxf(m[i], mx[i]);
+                mu[i] = mn == -INFINITY ? 0.0f : mn;
+                alpha[i] = exp2f(m[i] - mu[i]);
+                m[i] = mn;
+                l[i] *= alpha[i];
+            }
+            uint16_t p[8][4];
+            for (int j = 0; j < 8; ++j) {
+                for (int e = 0; e < 4; ++e) {
+                    const int i = e >> 1;
+                    p[j][e] = tobf(exp2f(sc[j][e] - mu[i]));
+                    l[i] += bf(p[j][e]);
+                }
+            }
+            for (int u = 0; u < 4; ++u) {
+                pp[u][0] = pack(p[2 * u][0], p[2 * u][1]);
+                pp[u][1] = pack(p[2 * u][2], p[2 * u][3]);
+                pp[u][2] = pack(p[2 * u + 1][0], p[2 * u + 1][1]);
+                pp[u][3] = pack(p[2 * u + 1][2], p[2 * u + 1][3]);
+            }
+        }
+        if (has_next) tf_common::cp_wait<1>(); else tf_common::cp_wait<0>();
+        __syncthreads();
+        for (int e = threadIdx.x; e < kKeys * (kDim / 8); e += 128) {
+            const int key = e >> 4, col = (e & 15) * 8;
+            const uint4 vv = tf_kv_fp8::bf16x8(input->v + key * kDim + col, input->v_scale[key]);
+            *reinterpret_cast<uint4*>(kv_buf + key * kPad + col) = vv;
+        }
+        __syncthreads();
+        if (has_next)
+            prefetchFp8Half<false>(*input, vc, head_base, scales, head_row, next_slot, kt + kKeys, k_lo, k_hi);
+        if (busy) {
+            for (int n = 0; n < 16; ++n) {
+                acc[n][0] *= alpha[0];
+                acc[n][1] *= alpha[0];
+                acc[n][2] *= alpha[1];
+                acc[n][3] *= alpha[1];
+            }
+            for (int u = 0; u < 4; ++u) {
+                const uint16_t* v0 = kv_buf + (16 * u + 2 * t) * kPad + g;
+                for (int n = 0; n < 16; ++n) {
+                    const uint16_t* vp = v0 + 8 * n;
+                    const uint32_t b0 = pack(vp[0], vp[kPad]);
+                    const uint32_t b1 = pack(vp[8 * kPad], vp[9 * kPad]);
+                    qmm_frag::mma(acc[n], pp[u][0], pp[u][1], pp[u][2], pp[u][3], b0, b1);
+                }
+            }
+        }
+    }
+    if (!busy) return;
+    for (int i = 0; i < 2; ++i) {
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 1);
+        l[i] += __shfl_xor_sync(0xffffffffu, l[i], 2);
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (!ok[i] || c < lo[i] / chunk || c > pos[i] / chunk || b_lo > pos[i]) continue;
+        const size_t at = split ? prow[i] * chunks + (c - c0) * subs + sub
+                                : prow[i] * chunks + (c - (window > 0 ? lo[i] / chunk : c0));
+        if (t == 0) part_ml[at] = make_float2(m[i], l[i]);
+        float* o = part_o + at * kDim + 2 * t;
+        for (int n = 0; n < 16; ++n)
+            *reinterpret_cast<float2*>(o + 8 * n) = make_float2(acc[n][2 * i], acc[n][2 * i + 1]);
+    }
+}
+
 }  // namespace ink2
 
 // Sliding layers (a chunk a block) and split global calls (a sub-chunk a block, `chunks` partials a row and head).
@@ -520,6 +710,20 @@ extern "C" __global__ void tf_ink2_merge(const float* __restrict__ part_o, const
     const float y = o * a / (ll * a + exp2f(sk - mf));
     const float gv = bf(gate[rh * kDim + d]);
     out[rh * kDim + d] = tobf(y * (1.0f / (1.0f + expf(-gv))));
+}
+
+extern "C" __global__ void __launch_bounds__(128, 2)
+    tf_ink2_attn_fp8_split(const uint16_t* __restrict__ q, const uint8_t* __restrict__ kc,
+                           const uint8_t* __restrict__ vc, const uint16_t* __restrict__ tab,
+                           const Seg* __restrict__ segs, const int2* __restrict__ tiles, float* __restrict__ part_o,
+                           float2* __restrict__ part_ml, int heads, int kv_heads, int ring, int window,
+                           int chunk, int c0, int chunks, float scale, int split) {
+    using namespace ink2;
+    extern __shared__ __align__(16) uint16_t scratch[];
+    uint16_t* kv_buf = scratch;
+    auto* stage = reinterpret_cast<Fp8Tile*>(kv_buf + kKeys * kPad);
+    attnTileSplitFp8(q, kc, vc, tab, segs[tiles[blockIdx.x].x], tiles[blockIdx.x].y, part_o, part_ml, heads, kv_heads, ring, window, chunk, c0,
+                     chunks, scale, split, kv_buf, stage);
 }
 
 #include "decode_attention.cuh"
