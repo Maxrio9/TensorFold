@@ -248,7 +248,9 @@ __device__ __forceinline__ void promptTile(const uint16_t* __restrict__ q, const
                 }
             }
             float mx[2] = {-INFINITY, -INFINITY};
-            if (!Pipeline && full && d0 >= kExtent) {  // every key live, every bias 0
+            // Every key live, every bias 0. Pipeline tiles check no sub-chunk bounds, and a tile at least kExtent behind the
+            // warp's first row lies before every row's position, so the same holds for them (most global tiles at 128K).
+            if (full && d0 >= kExtent) {
                 for (int j = 0; j < 8; ++j) {
                     for (int e = 0; e < 4; ++e) {
                         const int i = e >> 1;
