@@ -224,7 +224,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                     };
                 }
                 // The head's logits buffer (round_rows x vocab FP32) is idle inside the layers: the split gate's values.
-                try loop_math.gateNormRoles(f, s, args, @intCast(rows), c.eps, m.s.logits);
+                try loop_math.gateNormRoles(&k.loop, f, s, args, @intCast(rows), c.eps, m.s.logits);
             } else {
                 if (nq == 3) {
                     try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));

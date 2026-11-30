@@ -522,6 +522,145 @@ tf_ink2_decode_gate_up_values(const __grid_constant__ DecodeGates g, float* valu
     gateUpValues(a.state, a.message, a.zeta, a.forget, a.gain, values + size_t(blockIdx.z) * gridDim.x * 2304);
 }
 
+
+#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
+namespace ink2l {
+
+template <int R>
+__device__ __forceinline__ void gateDownTiled(
+    const float* __restrict__ h, const float* __restrict__ m, const uint16_t* __restrict__ down,
+    const float2* __restrict__ norms, uint16_t* __restrict__ zeta, int rows) {
+    constexpr int C = 2304;
+    __shared__ float sh[2 * 32];
+    __shared__ float2 inv[R];
+    const int base = static_cast<int>(blockIdx.x) * R;
+    const int rem = rows - base;
+    const int count = rem < R ? rem : R;
+    const int r_pair = 2 * static_cast<int>(blockIdx.y);
+    if (threadIdx.x < count) inv[threadIdx.x] = norms[base + threadIdx.x];
+    __syncthreads();
+    float acc0[R] = {}, acc1[R] = {};
+    const uint16_t* d0 = down + static_cast<size_t>(r_pair) * (2 * C);
+    const uint16_t* d1 = d0 + 2 * C;
+    for (int i = threadIdx.x; i < 2 * C; i += blockDim.x) {
+        const bool message = i >= C;
+        const int col = message ? i - C : i;
+        const float* src = (message ? m : h) + static_cast<size_t>(base) * C + col;
+        const float w0 = bf(__ldg(d0 + i)), w1 = bf(__ldg(d1 + i));
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            if (r < count) {
+                const float iv = message ? inv[r].y : inv[r].x;
+                const float n = bfr(__fmul_rn(src[static_cast<size_t>(r) * C], iv));
+                acc0[r] = __fmaf_rn(w0, n, acc0[r]);
+                acc1[r] = __fmaf_rn(w1, n, acc1[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        if (r < count) {
+            float pair[2] = {acc0[r], acc1[r]};
+            blockSums<2>(pair, sh);
+            if (threadIdx.x == 0) {
+                zeta[static_cast<size_t>(base + r) * kRank + r_pair] = tobf(pair[0]);
+                zeta[static_cast<size_t>(base + r) * kRank + r_pair + 1] = tobf(pair[1]);
+            }
+        }
+    }
+}
+
+__device__ __forceinline__ void gateUpValuesTiled(
+    const float* __restrict__ h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
+    const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain,
+    float* __restrict__ values, int rows) {
+    constexpr int C = 2304, Tile = 64, Rows = 8, Threads = 128;
+    __shared__ float z[2][Rows][kRank];
+    const int tid = threadIdx.x, group = tid / Tile, col = static_cast<int>(blockIdx.y) * Tile + tid % Tile;
+    const int base = static_cast<int>(blockIdx.x) * (2 * Rows);
+    for (int i = tid; i < 2 * Rows * kRank; i += Threads) {
+        const int r = base + i / kRank;
+        z[i / (Rows * kRank)][(i / kRank) % Rows][i % kRank] =
+            r < rows ? bf(zeta[static_cast<size_t>(r) * kRank + i % kRank]) : 0.f;
+    }
+    __syncthreads();
+    const auto* f = reinterpret_cast<const uint4*>(forget + static_cast<size_t>(col) * kRank);
+    const auto* g = reinterpret_cast<const uint4*>(gain + static_cast<size_t>(col) * kRank);
+    float sf[Rows] = {}, sg[Rows] = {};
+#pragma unroll
+    for (int q = 0; q < kRank / 8; ++q) {
+        const uint4 fq = __ldg(f + q), gq = __ldg(g + q);
+        const uint32_t fb[4] = {fq.x, fq.y, fq.z, fq.w}, gb[4] = {gq.x, gq.y, gq.z, gq.w};
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const float fv = bf(static_cast<uint16_t>(fb[t >> 1] >> (16 * (t & 1))));
+            const float gv = bf(static_cast<uint16_t>(gb[t >> 1] >> (16 * (t & 1))));
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                const float v = z[group][r][8 * q + t];
+                sf[r] = __fmaf_rn(fv, v, sf[r]);
+                sg[r] = __fmaf_rn(gv, v, sg[r]);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const int row = base + group * Rows + r;
+        if (row < rows) {
+            const size_t i = static_cast<size_t>(row) * C + col;
+            const float old = __fmul_rn(__fsub_rn(1.f, tanhf(sf[r])), h[i]);
+            const float added = __fmul_rn(tanhf(sg[r]), m[i]);
+            values[i] = __fadd_rn(old, added);
+        }
+    }
+}
+
+}  // namespace ink2l
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_loop_gate_norms(const float* __restrict__ h, const float* __restrict__ m, float2* __restrict__ norms, float eps) {
+    __shared__ float sh[2 * 32];
+    const size_t row = blockIdx.x;
+    const float2 inv = ink2l::gateNorms(h + row * 2304, m + row * 2304, 2304, eps, sh);
+    if (threadIdx.x == 0) norms[row] = inv;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_decode_gate_norms(const __grid_constant__ DecodeGates g, float2* __restrict__ norms, int rows, float eps) {
+    __shared__ float sh[2 * 32];
+    const DecodeGateRole& a = g.roles[blockIdx.y];
+    const size_t row = blockIdx.x;
+    const float2 inv = ink2l::gateNorms(a.state + row * 2304, a.message + row * 2304, 2304, eps, sh);
+    if (threadIdx.x == 0) norms[static_cast<size_t>(blockIdx.y) * rows + row] = inv;
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_loop_gate_down_tiled(const float* __restrict__ h, const float* __restrict__ m, const uint16_t* __restrict__ down,
+                              const float2* __restrict__ norms, uint16_t* __restrict__ zeta, int rows) {
+    ink2l::gateDownTiled<8>(h, m, down, norms, zeta, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(256)
+tf_ink2_decode_gate_down_tiled(const __grid_constant__ DecodeGates g, const float2* __restrict__ norms,
+                                int rows) {
+    const DecodeGateRole& a = g.roles[blockIdx.z];
+    ink2l::gateDownTiled<16>(a.state, a.message, a.down, norms + static_cast<size_t>(blockIdx.z) * rows, a.zeta, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_ink2_loop_gate_up_values_tiled(const float* __restrict__ h, const float* __restrict__ m, const uint16_t* __restrict__ zeta,
+                                   const uint16_t* __restrict__ forget, const uint16_t* __restrict__ gain,
+                                   float* __restrict__ values, int rows) {
+    ink2l::gateUpValuesTiled(h, m, zeta, forget, gain, values, rows);
+}
+
+extern "C" __global__ void __launch_bounds__(128)
+tf_ink2_decode_gate_up_values_tiled(const __grid_constant__ DecodeGates g, float* __restrict__ values, int rows) {
+    const DecodeGateRole& a = g.roles[blockIdx.z];
+    ink2l::gateUpValuesTiled(a.state, a.message, a.zeta, a.forget, a.gain, values + static_cast<size_t>(blockIdx.z) * rows * 2304, rows);
+}
+#endif
+
 extern "C" __global__ void __launch_bounds__(512)
 tf_ink2_decode_gate_norm_values(const __grid_constant__ DecodeGates g, const float* values, float eps) {
     const DecodeGateRole& a = g.roles[blockIdx.y];
