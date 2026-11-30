@@ -455,6 +455,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         .resident = resident,
         .f16acc = use_f16acc,
         .vector = !use_f16acc and mini and bits.lo >= 6 and bits.hi <= 8,
+        .k8 = mini and bits.lo == 8 and bits.hi == 8,
         .no_assignment = decode and rows * sc.slots <= grouped.small and sc.slots == 8 and e.main.live_combine != null,
     };
     try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);

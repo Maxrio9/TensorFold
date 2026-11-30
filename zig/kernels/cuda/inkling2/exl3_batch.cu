@@ -12,6 +12,10 @@ extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_8(tf_exl3::Gro
     tf_exl3::grouped_short<true>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
 
+extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_x3ld_8_k8(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_short<true, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
+
 template <bool Mini4>
 __device__ __forceinline__ void prefill_stripes(const tf_exl3::GroupedArgs a) {
 #pragma unroll 1

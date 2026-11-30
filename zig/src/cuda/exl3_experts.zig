@@ -61,6 +61,7 @@ pub const Items = struct {
     tile: usize = 16, // 8, 32 and 64 select mul1-specific kernels
     resident: ?Resident = null, // one ordered item per expert
     vector: bool = false,
+    k8: bool = false,
     no_assignment: bool = false,
     f16acc: bool = false,
 };
@@ -182,12 +183,14 @@ pub const Experts = struct {
         rot: Function,
         gateup: Function,
         projection: [3]Function,
+        projection_k8: [2]?Function,
 
         pub fn resolve(experts: Module, batch: Module) !VectorLoads {
             return .{
                 .rot = try experts.function("tf_exl3_x3ld_rot_in"),
                 .gateup = try experts.function("tf_exl3_x3ld_gateup"),
                 .projection = .{ try batch.function("tf_exl3_x3ld_8"), try experts.function("tf_exl3_x3ld_16"), try experts.function("tf_exl3_x3ld_32") },
+                .projection_k8 = .{ batch.function("tf_exl3_x3ld_8_k8") catch null, experts.function("tf_exl3_x3ld_16_k8") catch null },
             };
         }
     };
@@ -277,7 +280,8 @@ pub const Experts = struct {
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
         const gate_sk: u32 = if (use_vector and tile >= 16 and d % (16 * 4 * 2) == 0) 2 else g_sk;
         const vector = if (use_vector) e.x3ld else null;
-        const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2] else if (resident) |r| r.down.function else switch (tile) {
+        const k8 = items and it.?.k8;
+        const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| (if (k8 and tile == 8) (v.projection_k8[0] orelse v.projection[0]) else if (k8 and tile == 16) (v.projection_k8[1] orelse v.projection[1]) else v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2]) else if (resident) |r| r.down.function else switch (tile) {
             8 => e.short orelse return error.TileNotBuilt,
             16 => e.grouped[@backingInt(l.codebook)],
             32, 64 => e.wide,

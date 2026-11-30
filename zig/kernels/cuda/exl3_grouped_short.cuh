@@ -75,7 +75,7 @@ __device__ __forceinline__ void short_vector_tiles(const uint32_t* T, int nt0, i
     }
 }
 
-template <bool Vector = false>
+template <bool Vector = false, int FixedK2 = 0>
 __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int nblock, int z) {
     if (item >= a.ucount[0]) return;
     const int* plan = a.uids + 3 * item;
@@ -98,15 +98,23 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
     float acc[SHORT_NT][4] = {};
     constexpr int COLS = SHORT_NT * 16;
     // Pad the member stride so the ordered K reduction can read by column.
-    __shared__ __align__(16) float red[SHORT_WARPS][COLS][SHORT_ROWS + 1];
+    constexpr int HALF_NT = SHORT_NT / 2, HALF_COLS = HALF_NT * 16;
+    __shared__ __align__(16) union {
+        uint32_t stages[SHORT_WARPS][SHORT_NT * tile_words<8>()];
+        float red[SHORT_WARPS][HALF_COLS][SHORT_ROWS + 1];
+    } sh;
     if constexpr (Vector) {
-        __shared__ __align__(16) uint32_t stages[SHORT_WARPS][SHORT_NT * tile_words<8>()];
-        uint32_t* stage = stages[warp];
-        switch (k2) {
-            case 6: short_vector_tiles<6>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
-            case 7: short_vector_tiles<7>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
-            case 8: short_vector_tiles<8>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
-            default: __trap();
+        uint32_t* stage = sh.stages[warp];
+        if constexpr (FixedK2 != 0) {
+            if (k2 != FixedK2) __trap();
+            short_vector_tiles<FixedK2>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc);
+        } else {
+            switch (k2) {
+                case 6: short_vector_tiles<6>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+                case 7: short_vector_tiles<7>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+                case 8: short_vector_tiles<8>(trellis, nt0, stride, kt0, per_warp, x, lane, stage, acc); break;
+                default: __trap();
+            }
         }
     } else {
         switch (k2) {
@@ -132,21 +140,27 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
     }
 
 #pragma unroll
-    for (int j = 0; j < SHORT_NT; ++j) {
-        const int col = j * 16 + g, member = 2 * t;
-        red[warp][col][member] = acc[j][0];
-        red[warp][col][member + 1] = acc[j][1];
-        red[warp][col + 8][member] = acc[j][2];
-        red[warp][col + 8][member + 1] = acc[j][3];
-    }
-    __syncthreads();
-    const int col = threadIdx.x;
-    for (int m = 0; m < count; ++m) {
-        float sum = red[0][col][m];
+    for (int half_j = 0; half_j < 2; ++half_j) {
+        __syncthreads();
+        const int j0 = half_j * HALF_NT;
 #pragma unroll
-        for (int w = 1; w < SHORT_WARPS; ++w) sum += red[w][col][m];
-        const int row = a.members[first + m];
-        a.z[(((size_t)mat * a.sk + split) * a.p + row) * a.n + nt0 * 16 + col] = sum;
+        for (int jj = 0; jj < HALF_NT; ++jj) {
+            const int j = j0 + jj;
+            const int col = jj * 16 + g, member = 2 * t;
+            sh.red[warp][col][member] = acc[j][0];
+            sh.red[warp][col][member + 1] = acc[j][1];
+            sh.red[warp][col + 8][member] = acc[j][2];
+            sh.red[warp][col + 8][member + 1] = acc[j][3];
+        }
+        __syncthreads();
+        for (int idx = threadIdx.x; idx < count * HALF_COLS; idx += SHORT_WARPS * 32) {
+            const int m = idx / HALF_COLS, col = idx % HALF_COLS;
+            float sum = sh.red[0][col][m];
+#pragma unroll
+            for (int w = 1; w < SHORT_WARPS; ++w) sum += sh.red[w][col][m];
+            const int row = a.members[first + m];
+            a.z[(((size_t)mat * a.sk + split) * a.p + row) * a.n + (nt0 + j0) * 16 + col] = sum;
+        }
     }
 }
 
