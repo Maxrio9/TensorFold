@@ -319,7 +319,7 @@ pub const Kernels = struct {
             if (mx != null or dense != null) mx_scratch = try MxScratch.create(batch.?, dense);
             // The desktop decode and Spark prefill variants are selected independently.
             main.x3ld = try ex.Experts.VectorLoads.resolve(main.mod, batch.?);
-            if (sm == 120) main.short = try batch.?.function("tf_exl3_grouped_short_2");
+            if (sm == 120 or sm == 121) main.short = try batch.?.function("tf_exl3_grouped_short_2");
             if (sm == 121) {
                 main.prefill = try batch.?.function("tf_exl3_grouped_prefill_2");
                 const gateup = try batch.?.function("tf_ink2_exl3_resident_gateup");
