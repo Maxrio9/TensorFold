@@ -64,8 +64,9 @@ const Gm = struct {
     fn sharedBytes(matrices: u32, mode: GmMode, rows: u32) u32 {
         const ks: u32 = if (mode == .mxfp8) 2 else 1;
         const data_bytes = matrices * (rows * 32 + ks * (cols / 16) * 12 * 16);
-        const scale_bytes = if (mode == .mxfp8) std.mem.alignForward(u32, rows * matrices, 16) else 0;
-        return @max(3 * (data_bytes + scale_bytes), matrices * 32 * (cols + 4) * 4);
+        // MXFP8: two 4-byte words a row and matrix hold the activation scales of eight K steps, after the ring.
+        const scale_bytes = if (mode == .mxfp8) 2 * matrices * rows * 4 else 0;
+        return @max(3 * data_bytes + scale_bytes, matrices * 32 * (cols + 4) * 4);
     }
 };
 

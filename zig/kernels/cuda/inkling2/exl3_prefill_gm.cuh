@@ -223,10 +223,12 @@ struct Config {
     static constexpr int KS = MX ? 2 : 1, K = MATS == 2 ? D : I, N = MATS == 2 ? I : D;
     static constexpr int MTL = MATS, WPM = 8 / MATS, CHUNKS = NB * 12;
     static constexpr int X_BYTES = MATS * Rows * 32, W_BYTES = MATS * KS * CHUNKS * 16;
-    static constexpr int STAGE = X_BYTES + W_BYTES + (MX ? (MATS * Rows + 15) / 16 * 16 : 0);
+    static constexpr int STAGE = X_BYTES + W_BYTES;
+    // MXFP8 activation scales: one 4-byte word holds a row's scales for four K steps; two words in flight.
+    static constexpr int SCALES = MX ? 2 * MATS * Rows * 4 : 0;
     static constexpr int ER = 32, LDE = COLS + 4;
     static constexpr int EPI = MATS * ER * LDE * sizeof(float);
-    static constexpr int SHARED = 3 * STAGE > EPI ? 3 * STAGE : EPI;
+    static constexpr int SHARED = 3 * STAGE + SCALES > EPI ? 3 * STAGE + SCALES : EPI;
 };
 
 __device__ __forceinline__ void store_f16(uint8_t* dst, const float (&v)[4]) {
@@ -238,7 +240,7 @@ __device__ __forceinline__ void store_f16(uint8_t* dst, const float (&v)[4]) {
 __device__ __forceinline__ int swizzle(int row) { return (row >> 2) & 1; }
 
 template <int MATS, bool MX, int Rows>
-__device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, const int* members,
+__device__ __forceinline__ void load_stage(uint8_t* stage, uint8_t* scales, int step, int col, const int* members,
                                           const uint8_t* x, const uint32_t* w, int k2, int pairs) {
     using C = Config<MATS, MX, Rows>;
     const int tid = threadIdx.x;
@@ -251,9 +253,12 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, co
         const uint8_t* src = x + (pair < 0 ? 0 : size_t(pair) * C::K * (MX ? 1 : 2) + 32 * step + 16 * chunk);
         tf_common::cp16z(stage + (mat * Rows + row) * 32 + 16 * (chunk ^ swizzle(row)), src, pair >= 0);
         if constexpr (MX) {
-            if (chunk == 0)
-                stage[C::X_BYTES + C::W_BYTES + mat * Rows + row] =
-                    pair < 0 ? 127 : x[size_t(pairs) * C::K + size_t(pair) * (C::K / 32) + step];
+            // Asynchronous like the data: a synchronous byte load here stalled every K step on DRAM latency.
+            // K / 32 is a multiple of 4, so a row's four-step word is 4-byte aligned. Absent rows read zero scales
+            // over zero data, and their outputs are never stored.
+            if (chunk == 0 && (step & 3) == 0)
+                tf_common::cp4z(scales + ((((step >> 2) & 1) * MATS + mat) * Rows + row) * 4,
+                                x + size_t(pairs) * C::K + size_t(pair < 0 ? 0 : pair) * (C::K / 32) + step, pair >= 0);
         }
     }
     const int j = tid % (THREADS / MATS);
@@ -269,8 +274,8 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, int step, int col, co
 }
 
 template <int MATS, bool MX, int Rows>
-__device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap& map, int mat, int slice,
-                                         int n8, int lane, float (&acc)[MATS][Rows / 8][4]) {
+__device__ __forceinline__ void mma_stage(const uint8_t* stage, const uint8_t* scales, int step, const DecodeMap& map,
+                                         int mat, int slice, int n8, int lane, float (&acc)[MATS][Rows / 8][4]) {
     using C = Config<MATS, MX, Rows>;
     const uint8_t* x = stage + mat * Rows * 32;
     const uint32_t* w = reinterpret_cast<const uint32_t*>(stage + C::X_BYTES) +
@@ -278,7 +283,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
     if constexpr (MX) {
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM121_ALL)
         const int g = lane >> 2, t = lane & 3;
-        const uint8_t* sf = stage + C::X_BYTES + C::W_BYTES + mat * Rows;
+        const uint8_t* sf = scales + ((((step >> 2) & 1) * MATS + mat) * Rows) * 4 + (step & 3);
         uint32_t a[C::MTL][4], sfa[C::MTL];
 #pragma unroll
         for (int m = 0; m < C::MTL; ++m) {
@@ -294,7 +299,7 @@ __device__ __forceinline__ void mma_stage(const uint8_t* stage, const DecodeMap&
                 const int row = n * 8 + g;
                 const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
                 const uint32_t b[2]{p[4 * swizzle(row) + t], p[4 * (1 ^ swizzle(row)) + t]};
-                const uint32_t sfb = sf[row];
+                const uint32_t sfb = sf[row * 4];
 #pragma unroll
                 for (int m = 0; m < C::MTL; ++m) mma_mxfp8(acc[m][n], a[m], b, sfa[m], sfb);
             }
@@ -410,17 +415,20 @@ __device__ __forceinline__ void project(const ProjectArgs& a, uint8_t* ring, int
     const DecodeMap map(k2, lane);
     constexpr int steps = C::K / (16 * C::KS);
     float acc[MATS][Rows / 8][4] = {};
+    uint8_t* scales = ring + 3 * C::STAGE;
     for (int stage = 0; stage < 2; ++stage) {
-        load_stage<MATS, MX, Rows>(ring + stage * C::STAGE, stage, col, members, x, w, k2, a.pairs);
+        load_stage<MATS, MX, Rows>(ring + stage * C::STAGE, scales, stage, col, members, x, w, k2, a.pairs);
         tf_common::cp_commit();
     }
     tf_common::cp_wait<1>();
     __syncthreads();
     for (int s = 0; s < steps; ++s) {
+        // Step s + 2 refills the scale word of steps s + 2 .. s + 5 only when s + 2 starts a group of four; the
+        // other word still serves steps s .. s + 1, and the last reader of the refilled one passed a barrier.
         if (s + 2 < steps)
-            load_stage<MATS, MX, Rows>(ring + (s + 2) % 3 * C::STAGE, s + 2, col, members, x, w, k2, a.pairs);
+            load_stage<MATS, MX, Rows>(ring + (s + 2) % 3 * C::STAGE, scales, s + 2, col, members, x, w, k2, a.pairs);
         tf_common::cp_commit();
-        mma_stage<MATS, MX, Rows>(ring + s % 3 * C::STAGE, map, mat, slice, (cnt + 7) / 8, lane, acc);
+        mma_stage<MATS, MX, Rows>(ring + s % 3 * C::STAGE, scales, s, map, mat, slice, (cnt + 7) / 8, lane, acc);
         tf_common::cp_wait<1>();
         __syncthreads();
     }

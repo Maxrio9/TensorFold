@@ -24,7 +24,7 @@ fn gmUsage(regs: u32, shared: u32, threads: u32) [limits.sms.len]limits.Usage {
 /// Ordered prompt expert down and slot combine, compiled with nvcc 13.4.92 on sm_120a and sm_121a.
 pub const gm_134 = [_]registry.Override{
     .{ .name = gm_f16, .usage = gmUsage(92, 256, 256) },
-    .{ .name = gm_mxfp8, .usage = gmUsage(110, 256, 256) },
+    .{ .name = gm_mxfp8, .usage = gmUsage(113, 256, 256) },
     .{ .name = gm_packed, .usage = gmUsage(123, 512, 256) },
     .{ .name = gm_combine, .usage = gmUsage(44, 0, 128) },
 };
@@ -59,7 +59,7 @@ pub const cuda = [_]registry.CudaRecord{
             .symbol = "tf_ink2_exl3_gm_gateup_mxfp8_wide",
             .image = "inkling2_exl3_batch",
             .threads = 256,
-            .dynamic = 35856,
+            .dynamic = 36736,
             .min_sm = 120,
         },
         .usage = .{
@@ -76,15 +76,15 @@ pub const cuda = [_]registry.CudaRecord{
             .symbol = "tf_ink2_exl3_gm_down_mxfp8_wide",
             .image = "inkling2_exl3_batch",
             .threads = 256,
-            .dynamic = 17952,
+            .dynamic = 18368,
             .min_sm = 120,
         },
         .usage = .{
             .{ .regs = 0, .static = 0 },
             .{ .regs = 0, .static = 0 },
             .{ .regs = 0, .static = 0 },
-            .{ .regs = 123, .static = 352, .bound = 256 },
-            .{ .regs = 123, .static = 352, .bound = 256 },
+            .{ .regs = 127, .static = 352, .bound = 256 },
+            .{ .regs = 127, .static = 352, .bound = 256 },
         },
     },
     .{
