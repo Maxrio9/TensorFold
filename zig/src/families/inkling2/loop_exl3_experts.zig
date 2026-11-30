@@ -443,7 +443,7 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         64
     else if (rows >= wide_from)
         32
-    else if (rows > 1 and rows <= 8 and e.main.short != null)
+    else if (rows >= 1 and rows <= 8 and e.main.short != null)
         8
     else
         16;
