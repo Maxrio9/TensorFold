@@ -155,7 +155,7 @@ pub const Kernels = struct {
         } else null;
         if (attn_slide) |slide| try slide[0].allowDynamicShared(prompt_shared);
         const sm = try d.currentCapability();
-        const tiled = sm == 121 or (sm == 120 and try environment.read(bool, "TF_INKLING2_REL_TABLE_TILED", false));
+        const tiled = sm == 121 or (sm == 120 and try environment.read(bool, "TF_INKLING2_REL_TABLE_TILED", true));
         const pipeline = sm >= 120;
         const decode_batch = try @import("sys").environment.read(?bool, "TF_INKLING2_DECODE_BATCH", null);
         var k: Kernels = .{
@@ -369,7 +369,7 @@ pub fn relTable(k: *const Kernels, s: cuda.Stream, r: Rows, rel: u64, proj: u64,
     var a: cuda.Args = .{};
     for ([_]u64{ rel, proj, tab }) |v| a.add(v);
     const head_rows = r.rows * r.heads;
-    if (r.rows > 128) if (k.rel_table_tiles) |f| {
+    if (r.rows >= 2) if (k.rel_table_tiles) |f| {
         a.add(int(head_rows));
         return go(f, s, .{ .x = (head_rows + 7) / 8, .y = 4 }, 256, &a);
     };
