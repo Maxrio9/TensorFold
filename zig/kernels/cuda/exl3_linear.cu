@@ -472,6 +472,10 @@ __device__ __forceinline__ void seg_wc_dispatch(const SegWcTable& tab) {
     }
 }
 
+extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_seg_wc_1(const SegWcTable tab) {
+    tf_exl3::seg_wc_dispatch<1>(tab);
+}
+
 extern "C" __global__ void __launch_bounds__(256, 2) tf_exl3_seg_wc_2(const SegWcTable tab) {
     tf_exl3::seg_wc_dispatch<2>(tab);
 }

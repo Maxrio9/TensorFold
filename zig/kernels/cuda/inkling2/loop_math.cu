@@ -767,23 +767,49 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ink2_loop_logit_params(con
     __shared__ float sums[64];
 
     const int ordinary = min(vocab, first_control);
+    const bool f_aligned = (reinterpret_cast<uintptr_t>(final) & 3) == 0;
+    const int head = f_aligned ? min(ordinary, static_cast<int>((4 - ((reinterpret_cast<uintptr_t>(final) >> 2) & 3)) & 3)) : 0;
+    const int vec_end = f_aligned ? (head + ((ordinary - head) & ~3)) : 0;
     float l_first = neg_inf, l_second = neg_inf;
     float l_sum_all = 0.0f, l_sum_ord = 0.0f;
-    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
-        const float v = final[i];
+    auto step_pass1 = [&](float v, bool is_ord) __attribute__((always_inline)) {
         if (v > l_first) {
             const float scale = (l_first > neg_inf) ? expf(l_first - v) : 0.0f;
             l_sum_all = l_sum_all * scale + 1.0f;
-            l_sum_ord = l_sum_ord * scale + (i < ordinary ? 1.0f : 0.0f);
+            l_sum_ord = l_sum_ord * scale + (is_ord ? 1.0f : 0.0f);
             l_second = fmaxf(l_second, l_first);
             l_first = v;
         } else {
             l_second = fmaxf(l_second, v);
             const float e = (v > neg_inf) ? expf(v - l_first) : 0.0f;
             l_sum_all += e;
-            if (i < ordinary) l_sum_ord += e;
+            if (is_ord) l_sum_ord += e;
+        }
+    };
+    if (threadIdx.x < head) step_pass1(final[threadIdx.x], true);
+    if (vec_end > head) {
+        const int n4 = (vec_end - head) >> 2;
+        const float4* f4 = reinterpret_cast<const float4*>(final + head);
+        for (int i4 = threadIdx.x; i4 < n4; i4 += blockDim.x) {
+            const float4 v = f4[i4];
+            const float tmax = fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+            if (tmax <= l_second && l_first > neg_inf) {
+                float e = (v.x > neg_inf) ? expf(v.x - l_first) : 0.0f;
+                e += (v.y > neg_inf) ? expf(v.y - l_first) : 0.0f;
+                e += (v.z > neg_inf) ? expf(v.z - l_first) : 0.0f;
+                e += (v.w > neg_inf) ? expf(v.w - l_first) : 0.0f;
+                l_sum_all += e;
+                l_sum_ord += e;
+            } else {
+                step_pass1(v.x, true);
+                step_pass1(v.y, true);
+                step_pass1(v.z, true);
+                step_pass1(v.w, true);
+            }
         }
     }
+    for (int i = vec_end + threadIdx.x; i < vocab; i += blockDim.x)
+        step_pass1(final[i], i < ordinary);
 
     float first = l_first, second = l_second;
     ink2l::warpTop(first, second);
@@ -805,16 +831,50 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ink2_loop_logit_params(con
     if (ordinary < vocab && weight != 0.0f) {
         // Match the unguided ordinary-token mass to preserve each control token's probability.
         float l_peak = neg_inf, l_gsum = 0.0f;
-        for (int i = threadIdx.x; i < ordinary; i += blockDim.x) {
-            const float fv = final[i];
-            const float gv = fmaf(weight, fv - reference[i], fv);
+        auto step_g = [&](float gv) __attribute__((always_inline)) {
             if (gv > l_peak) {
                 const float scale = (l_peak > neg_inf) ? expf(l_peak - gv) : 0.0f;
                 l_gsum = l_gsum * scale + 1.0f;
                 l_peak = gv;
-            } else {
-                if (gv > neg_inf) l_gsum += expf(gv - l_peak);
+            } else if (gv > neg_inf) {
+                l_gsum += expf(gv - l_peak);
             }
+        };
+        const bool same16 = f_aligned && (reinterpret_cast<uintptr_t>(reference) & 3) == 0 &&
+                            ((reinterpret_cast<uintptr_t>(final) ^ reinterpret_cast<uintptr_t>(reference)) & 15) == 0;
+        const int h2 = same16 ? head : 0;
+        const int v2_end = same16 ? vec_end : 0;
+        if (threadIdx.x < h2) {
+            const float fv = final[threadIdx.x];
+            step_g(fmaf(weight, fv - reference[threadIdx.x], fv));
+        }
+        if (v2_end > h2) {
+            const int n4 = (v2_end - h2) >> 2;
+            const float4* f4 = reinterpret_cast<const float4*>(final + h2);
+            const float4* r4 = reinterpret_cast<const float4*>(reference + h2);
+            for (int i4 = threadIdx.x; i4 < n4; i4 += blockDim.x) {
+                const float4 fv = f4[i4], rv = r4[i4];
+                const float g0 = fmaf(weight, fv.x - rv.x, fv.x);
+                const float g1 = fmaf(weight, fv.y - rv.y, fv.y);
+                const float g2 = fmaf(weight, fv.z - rv.z, fv.z);
+                const float g3 = fmaf(weight, fv.w - rv.w, fv.w);
+                const float tmax = fmaxf(fmaxf(g0, g1), fmaxf(g2, g3));
+                if (tmax <= l_peak && l_peak > neg_inf) {
+                    if (g0 > neg_inf) l_gsum += expf(g0 - l_peak);
+                    if (g1 > neg_inf) l_gsum += expf(g1 - l_peak);
+                    if (g2 > neg_inf) l_gsum += expf(g2 - l_peak);
+                    if (g3 > neg_inf) l_gsum += expf(g3 - l_peak);
+                } else {
+                    step_g(g0);
+                    step_g(g1);
+                    step_g(g2);
+                    step_g(g3);
+                }
+            }
+        }
+        for (int i = v2_end + threadIdx.x; i < ordinary; i += blockDim.x) {
+            const float fv = final[i];
+            step_g(fmaf(weight, fv - reference[i], fv));
         }
         float peak = l_peak, unused = neg_inf;
         ink2l::warpTop(peak, unused);
@@ -831,12 +891,34 @@ extern "C" __global__ __launch_bounds__(1024) void tf_ink2_loop_logit_params(con
     if (threadIdx.x == 0) params[row] = make_float2(weight, offset);
 }
 
-extern "C" __global__ void tf_ink2_loop_logit_apply(float* final, const float* reference,
+extern "C" __global__ __launch_bounds__(256) void tf_ink2_loop_logit_apply(float* final, const float* reference,
     const float2* params, int vocab, int guided_vocab) {
-    const int token = blockIdx.x * blockDim.x + threadIdx.x;
-    if (token >= guided_vocab) return;
-    const float2 p = params[blockIdx.y];
-    if (p.x == 0) return;
-    const size_t i = static_cast<size_t>(blockIdx.y) * vocab + token;
-    final[i] = fmaf(p.x, final[i] - reference[i], final[i]) + p.y;
+    const int row = blockIdx.y;
+    const float2 p = params[row];
+    if (p.x == 0 || guided_vocab <= 0) return;
+    float* f = final + static_cast<size_t>(row) * vocab;
+    const float* r = reference + static_cast<size_t>(row) * vocab;
+    const int tid = blockIdx.x * blockDim.x + threadIdx.x;
+    const bool same16 = ((reinterpret_cast<uintptr_t>(f) | reinterpret_cast<uintptr_t>(r)) & 3) == 0 &&
+                        ((reinterpret_cast<uintptr_t>(f) ^ reinterpret_cast<uintptr_t>(r)) & 15) == 0;
+    if (same16) {
+        const int lead = min(guided_vocab, static_cast<int>((4 - ((reinterpret_cast<uintptr_t>(f) >> 2) & 3)) & 3));
+        if (tid < lead) f[tid] = fmaf(p.x, f[tid] - r[tid], f[tid]) + p.y;
+        const int tok = lead + tid * 4;
+        if (tok + 3 < guided_vocab) {
+            float4 fv = *reinterpret_cast<const float4*>(f + tok);
+            const float4 rv = *reinterpret_cast<const float4*>(r + tok);
+            fv.x = fmaf(p.x, fv.x - rv.x, fv.x) + p.y;
+            fv.y = fmaf(p.x, fv.y - rv.y, fv.y) + p.y;
+            fv.z = fmaf(p.x, fv.z - rv.z, fv.z) + p.y;
+            fv.w = fmaf(p.x, fv.w - rv.w, fv.w) + p.y;
+            *reinterpret_cast<float4*>(f + tok) = fv;
+        } else {
+            for (int k = 0; k < 4 && tok + k < guided_vocab; ++k)
+                f[tok + k] = fmaf(p.x, f[tok + k] - r[tok + k], f[tok + k]) + p.y;
+        }
+    } else {
+        for (int tok = tid; tok < guided_vocab; tok += gridDim.x * blockDim.x)
+            f[tok] = fmaf(p.x, f[tok] - r[tok], f[tok]) + p.y;
+    }
 }

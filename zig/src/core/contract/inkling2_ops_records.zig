@@ -40,6 +40,7 @@ pub const cuda_133 = [_]registry.Override{
 
 /// nvcc 13.4 changes these decode launches.
 pub const cuda_134 = [_]registry.Override{
+    .{ .name = "inkling2 ops tf_ink2_mix", .usage = .{ .{ .regs = 64, .static = 45712, .bound = 512 }, .{ .regs = 62, .static = 45712, .bound = 512 }, .{ .regs = 62, .static = 45712, .bound = 512 }, .{ .regs = 64, .static = 45712, .bound = 512 }, .{ .regs = 64, .static = 45712, .bound = 512 } } },
     .{ .name = "inkling2 ops tf_ink2_lazy_exact", .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 }, .{ .regs = 38, .static = 0, .bound = 256 } } },
     .{ .name = "inkling2 ops tf_ink2_rowdot", .usage = .{ .{ .regs = 32, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 40, .static = 0, .bound = 256 }, .{ .regs = 35, .static = 0, .bound = 256 }, .{ .regs = 35, .static = 0, .bound = 256 } } },
     .{ .name = "inkling2 ops tf_ink2_topk_warp", .usage = .{ .{ .regs = 32, .static = 0, .bound = 128 }, .{ .regs = 37, .static = 0, .bound = 128 }, .{ .regs = 37, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 }, .{ .regs = 40, .static = 0, .bound = 128 } } },

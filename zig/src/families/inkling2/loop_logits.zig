@@ -36,7 +36,7 @@ pub const Guidance = struct {
         args.add(vocab);
         args.add(@min(vocab, first_control));
         try cuda.launch.launch(k.loop.logit_apply_fn, .{
-            .grid = .{ .x = (vocab + threads - 1) / threads, .y = @intCast(rows) },
+            .grid = .{ .x = (@min(vocab, first_control) + 4 * threads - 1) / (4 * threads), .y = @intCast(rows) },
             .block = .{ .x = threads },
         }, s, &args);
     }

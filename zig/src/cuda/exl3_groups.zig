@@ -59,7 +59,7 @@ pub const segment_rows = 64;
 pub const Segments = struct {
     rot: Function,
     linear: [2]Function,
-    wc: [2]?Function = .{ null, null },
+    wc: [3]?Function = .{ null, null, null },
 
     const Rot = extern struct { x: u64, suh: u64, xh: u64, x_dtype: i32, m: i32, k: i32 };
     const RotTable = extern struct { rot: [4]Rot };
@@ -67,6 +67,8 @@ pub const Segments = struct {
     const WcTable = extern struct { lin: [4]LinearArgsC, halves: [4]i32, ends: [4]i32, wk: i32 };
 
     pub fn resolve(mod: Module) !Segments {
+        const wc1 = mod.function("tf_exl3_seg_wc_1") catch null;
+        if (wc1) |f| try f.allowDynamicShared(8192);
         const wc2 = mod.function("tf_exl3_seg_wc_2") catch null;
         if (wc2) |f| try f.allowDynamicShared(16384);
         const wc4 = mod.function("tf_exl3_seg_wc_4") catch null;
@@ -74,7 +76,7 @@ pub const Segments = struct {
         return .{
             .rot = try mod.function("tf_exl3_seg_rot_in"),
             .linear = .{ try mod.function("tf_exl3_seg_linear_4"), try mod.function("tf_exl3_seg_linear_8") },
-            .wc = .{ wc2, wc4 },
+            .wc = .{ wc1, wc2, wc4 },
         };
     }
 
@@ -122,14 +124,16 @@ pub const Segments = struct {
             .pdl = pdl,
         }, s, &ra);
         const wk = planOf(ws[0]).wk;
-        if (rows > 16 and wk == 4) {
-            if (seg.wc[@intFromBool(rows > 32)]) |f| {
+        if (rows >= 4 and wk == 4) {
+            const wi: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else 2;
+            const sh: u32 = if (rows <= 16) 8192 else if (rows <= 32) 16384 else 32768;
+            if (seg.wc[wi]) |f| {
                 var wca: launch_.Args = .{};
                 wca.add(WcTable{ .lin = linears.lin, .halves = linears.halves, .ends = ends, .wk = @intCast(wk) });
                 return launch_.launch(f, .{
                     .grid = .{ .x = @intCast(total_nb) },
                     .block = .{ .x = 256 },
-                    .shared = if (rows <= 32) 16384 else 32768,
+                    .shared = sh,
                     .pdl = pdl,
                 }, s, &wca);
             }

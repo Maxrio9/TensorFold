@@ -99,25 +99,7 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
         return a.partial_bf16 ? bf(reinterpret_cast<const uint16_t*>(sp)[i]) : reinterpret_cast<const float*>(sp)[i];
     };
     if (a.query) {
-        // Normalize each source before its query dot; both passes retain the declared strided/shuffle reduction.
-        float ss[kMaxBlocks + 1] = {};
-        for (int c0 = 0; c0 < C; c0 += kMixCols) {
-            mixStage(a, row, c0, sb, sp);
-            for (int i = threadIdx.x; i < kMixCols && c0 + i < C; i += blockDim.x) {
-#pragma unroll
-                for (int j = 0; j < kMaxBlocks + 1; ++j)
-                    if (j < n) { const float x = entry(j, i); ss[j] += x * x; }
-            }
-            __syncthreads();
-        }
-        blockSums<kMaxBlocks + 1>(ss, sh);
-        // Constant indices keep ss[] and v[] in registers (runtime-bounded loops put them in local memory).
-        if (threadIdx.x == 0) {
-#pragma unroll
-            for (int j = 0; j < kMaxBlocks + 1; ++j)
-                if (j < n) rr[j] = rsqrtf(ss[j] / C + 1e-6f);
-        }
-        __syncthreads();
+        // Accumulate ss[j] and query dot products in one mixStage pass and reduce both in one blockSums<kV>.
         float v[kV] = {};
         for (int c0 = 0; c0 < C; c0 += kMixCols) {
             mixStage(a, row, c0, sb, sp);
@@ -128,21 +110,26 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
                 for (int q = 0; q < kMaxQueries; ++q) qc[q] = q < a.nq ? a.query[static_cast<size_t>(q) * C + c] : 0.0f;
 #pragma unroll
                 for (int j = 0; j < kMaxBlocks + 1; ++j) if (j < n) {
-                    const float normalized = entry(j, i) * rr[j];
+                    const float x = entry(j, i);
+                    v[j * (1 + kMaxQueries)] += x * x;
 #pragma unroll
                     for (int q = 0; q < kMaxQueries; ++q)
-                        if (q < a.nq) v[j * (1 + kMaxQueries) + 1 + q] += qc[q] * normalized;
+                        if (q < a.nq) v[j * (1 + kMaxQueries) + 1 + q] += qc[q] * x;
                 }
             }
             __syncthreads();
         }
         blockSums<kV>(v, sh);
         if (threadIdx.x == 0) {
+            const float inv_sqrt_c = rsqrtf(static_cast<float>(C));
 #pragma unroll
-            for (int j = 0; j < kMaxBlocks + 1; ++j)
+            for (int j = 0; j < kMaxBlocks + 1; ++j) if (j < n) {
+                const float r = rsqrtf(v[j * (1 + kMaxQueries)] / C + 1e-6f);
+                rr[j] = r;
 #pragma unroll
                 for (int q = 0; q < kMaxQueries; ++q)
-                    if (j < n && q < a.nq) wts[q][j] = v[j * (1 + kMaxQueries) + 1 + q] * rsqrtf(static_cast<float>(C));
+                    if (q < a.nq) wts[q][j] = v[j * (1 + kMaxQueries) + 1 + q] * r * inv_sqrt_c;
+            }
         }
         __syncthreads();
         if (threadIdx.x < a.nq) {

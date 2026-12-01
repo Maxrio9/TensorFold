@@ -38,7 +38,8 @@ pub fn wcShared(v: Wc) u32 {
 pub fn wcPick(w: Weight, m: usize, sk: u32, wk: u32, min_rows: usize) ?usize {
     if (w.codebook != .mul1 or (w.halves != 8 and w.halves != 12)) return null;
     const per_warp = w.k / 16 / sk / wk;
-    if (per_warp % 2 != 0 or m < min_rows or m > 128) return null;
+    const floor = if (w.halves == 12) @as(usize, 4) else min_rows;
+    if (per_warp % 2 != 0 or m < floor or m > 128) return null;
     const nb = w.n / 128;
     const fold = sk > 1 and nb >= 32;
     if (!fold and w.halves == 8 and m > 32 and m <= 40) return null;
