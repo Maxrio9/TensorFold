@@ -3,6 +3,7 @@ const std = @import("std");
 const cuda = @import("cuda");
 const config = @import("config.zig");
 const ops = @import("ops.zig");
+const logits = @import("loop_logits.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const exl3_experts = @import("loop_exl3_experts.zig");
@@ -29,6 +30,7 @@ pub const Chain = struct {
     tokens: []const u32,
     record: bool = false,
     sampled: bool = false,
+    thinking_before: bool = false,
 };
 
 const Part = struct {
@@ -50,6 +52,7 @@ pub const Shape = struct {
     decode: bool = false,
     all_sampled: bool = false,
     lazy_k: u8 = 0,
+    skip_ref_head: bool = false,
     global_subs: u16 = 0,
     prompt_last_pos: ?u32 = null,
 };
@@ -123,6 +126,28 @@ pub fn prepare(m: *Model, s: cuda.Stream, chains: []const Chain, head0: usize, h
         try m.upload(s, m.s.segs + engine.max_slots * @sizeOf(attention.Seg), std.mem.sliceAsBytes(segs[0..chains.len]));
     }
     for (shape.parts[0..shape.count]) |part| m.slots[part.slot].recorded = if (part.record) part.rows else 0;
+    if (m.loopcd.skip_rows != 0 and heads > 0) {
+        var flags: [prompt_rows]u8 = undefined;
+        for (chains, shape.parts[0..chains.len]) |chain, part| {
+            var thinking = chain.thinking_before;
+            for (chain.tokens, flags[part.row0..][0..part.rows]) |token, *flag| {
+                thinking = logits.thinkingAfter(thinking, &.{token});
+                flag.* = @intFromBool(thinking);
+            }
+        }
+        var all_thinking = true;
+        for (flags[head0..][0..heads]) |f| {
+            if (f == 0) {
+                all_thinking = false;
+                break;
+            }
+        }
+        shape.skip_ref_head = all_thinking;
+        if (!all_thinking) try m.upload(s, m.loopcd.skip_rows, flags[head0..][0..heads]);
+    }
+    if (m.loopcd.weight != 0 and heads > 0) {
+        m.loopcd.reference = m.s.logits + @as(u64, heads) * c.unpadded_vocab * 4;
+    }
     return shape;
 }
 
@@ -144,7 +169,7 @@ pub fn prepareDecode(m: *Model, k: *const Kernels, s: cuda.Stream, chains: []con
     if (m.lazy_head) |head| {
         // The certified greedy head uses the scalar score order at every width.
         const max_heads: usize = if (lazy_k == 1 and !k.glue.stable_decode_arithmetic) 16 else @import("loop_lazy_head.zig").max_rows;
-        if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100)) shape.lazy_k = lazy_k;
+        if (heads <= max_heads and (lazy_k <= 1 or head.cap <= 0x1p100) and (m.loopcd.weight == 0 or shape.skip_ref_head)) shape.lazy_k = lazy_k;
     }
     return shape;
 }
@@ -187,8 +212,15 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const lp = c.loop.?;
     const taps = if (shape.taps) m.taps else null;
 
-    for (m.w.p.visits[0..m.w.p.n_visits]) |visit| {
-        if (taps) |t| {
+    // Insert the reference coda immediately at the first core exit, before pass two resets the residual.
+    const first_exit = lp.core_end;
+    const main_visits = m.w.p.n_visits;
+    const reference_visits = m.layout.n - main_visits;
+    for (0..m.layout.n) |visit_i| {
+        const reference = visit_i >= first_exit and visit_i < first_exit + reference_visits;
+        const slot = if (reference) main_visits + visit_i - first_exit else visit_i - if (visit_i >= first_exit) reference_visits else 0;
+        const visit = m.w.p.referenceVisit(@intCast(slot), lp);
+        if (if (reference) null else taps) |t| {
             const channel: ?usize = switch (visit.cache_slot) {
                 5 => 0,
                 23 => 1,
@@ -424,6 +456,10 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         std.mem.swap(u64, &partial, &next);
 
         if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
+        if (reference and visit.layer + 1 == c.layers and shape.heads > 0 and !shape.skip_ref_head) {
+            try ops.mix(&k.glue, s, m.mixArgs(m.s.blocks[0..n_blocks], partial, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden, 1, true, shape.rows));
+            try m.copy(s, m.loopcd.pair_hidden + @as(u64, shape.heads) * h * 2, m.s.hidden + shape.head0 * h * 2, shape.heads * h * 2);
+        }
         if (visit.pass > 0 and visit.pass < lp.passes and visit.layer + 1 == lp.core_end) {
             try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
             try m.copy(s, m.s.bank1, partial, rows * h * 2);
@@ -439,6 +475,17 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden + tail * h * 2, t.buffer + tail * @import("dspark_cuda.zig").tap_stride, rows - tail, h, 3);
     if (heads == 0) return;
     const hidden = m.s.hidden + shape.head0 * h * 2;
+    if (m.loopcd.weight != 0 and !shape.skip_ref_head) {
+        try m.copy(s, m.loopcd.pair_hidden, hidden, heads * h * 2);
+        const ref_logits = m.s.logits + @as(u64, heads) * c.unpadded_vocab * 4;
+        const n_head_rows = 2 * heads;
+        const capped = try ops.unembedCap(&k.glue, s, m.loopcd.pair_hidden, m.w.unembed, m.s.logits, n_head_rows, c.unpadded_vocab, h, shape.decode, c.logit_cap);
+        if (!capped) {
+            try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, n_head_rows * c.unpadded_vocab);
+            try ops.softcap(&k.glue, s, m.s.logits, n_head_rows * c.unpadded_vocab, c.logit_cap);
+        }
+        return m.loopcd.applyRef(k, s, m.s.logits, ref_logits, heads, c.unpadded_vocab);
+    }
     if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
     const fp8 = if (m.fp8_head) if (m.lazy_head) |*head| head.row_map == 0 and head.weight.n == c.unpadded_vocab and head.weight.k == h else false else false;
     var capped = false;

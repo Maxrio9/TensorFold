@@ -137,13 +137,17 @@ pub const Checkpoint = struct {
     }
 
     pub fn allocationsMode(ck: *const Checkpoint, context: u32, format: Format, paged: bool) !Components {
+        return ck.allocationsGuided(context, format, paged, false, false);
+    }
+
+    pub fn allocationsGuided(ck: *const Checkpoint, context: u32, format: Format, paged: bool, guided: bool, skip_thinking: bool) !Components {
         const rows_per_pass = ck.prompt_rows;
-        const layout = try loop.CacheLayout.makeWithMode(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv);
-        const slot = engine.slotAllocs(&layout, ck.schedule.n_visits);
+        const layout = try loop.CacheLayout.makeWithModeGuided(&ck.text, &ck.schedule, context, format, rows_per_pass, paged, ck.last_loop_kv, guided);
+        const slot = engine.slotAllocs(&layout);
         const lane = backend.laneAllocs(ck.text.unpadded_vocab);
         const shared = backend.sharedAllocs(ck.text.unpadded_vocab);
         const conv = layout.bytes - layout.at(0).conv_offset;
-        const global = loop.CacheLayout.globalBytesPerToken(&ck.schedule, format, ck.last_loop_kv);
+        const global = layout.global_bytes_per_token;
         const global_kv = if (paged) 0 else global * std.mem.alignForward(u64, context, 64);
         const drafted = ck.draft_arena > 0;
         const shared_taps = if (drafted) draft.sharedTapBytes(rows_per_pass) else 0;
@@ -156,6 +160,7 @@ pub const Checkpoint = struct {
             0;
         const prepared_head: u64 = if (drafted) ck.draft_prepared_head orelse
             (if (ds) draft_weights.prepared_head_bytes else 0) else 0;
+        const guidance = if (guided) @import("loop_logits.zig").bytes(ck.text.unpadded_vocab, ck.text.hidden, skip_thinking) else 0;
         return .{
             .target_weights = ck.target_arena,
             .vision_weights = if (ck.vision != null) ck.vision_weights else null,
@@ -164,7 +169,7 @@ pub const Checkpoint = struct {
             .drafter_weights_and_padding = ck.draft_arena - prepared_head,
             .drafter_prepared_head = prepared_head,
             .dense_scratch = ck.dense_scratch,
-            .model_working = ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged, rows_per_pass),
+            .model_working = guidance + ck.lazy_head_bytes + try engine.Model.planScratchMode(ck.text, context, if (ck.exl3) pack.expertGeometry(ck.text) else null, paged, rows_per_pass),
             .backend_shared = shared[0] + shared[1] + shared[2],
             .drafter_shared_other = draft_scratch - shared_taps - draft_partials,
             .drafter_shared_taps = shared_taps,

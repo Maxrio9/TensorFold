@@ -24,6 +24,8 @@ pub const Query = struct {
     prompt_cache_gib: ?f64 = null,
     cache_entries: usize = kv.most_snaps,
     last_loop_kv: bool = false,
+    loopcd_logits: f32 = 0,
+    loopcd_skip_thinking: bool = false,
     host_embed: ?bool = null,
 };
 
@@ -59,6 +61,8 @@ pub const Report = struct {
     drafts: bool,
     drafter: ?[]const u8,
     last_loop_kv: bool = false,
+    loopcd_logits: f32 = 0,
+    loopcd_skip_thinking: bool = false,
     host_embed: bool = false,
     maximum: ?u32,
     rounded_down: ?u32,
@@ -82,7 +86,7 @@ fn admit(a: Allocator, ck: *const mini.capacity.Checkpoint, before: budget.Pool,
         return r;
     };
     r.context = @intCast(window);
-    var c = try ck.allocationsMode(r.context, q.format, true);
+    var c = try ck.allocationsGuided(r.context, q.format, true, q.loopcd_logits != 0, q.loopcd_skip_thinking);
     r.components = c;
     const state = c.state();
     const model = c.weights() + state;
@@ -98,10 +102,13 @@ fn admit(a: Allocator, ck: *const mini.capacity.Checkpoint, before: budget.Pool,
     const room = after.room(model);
     r.rooms.after_model = room;
     r.rooms.extra_streams = room;
-    const global_layers = ck.scheduleGlobalVisits(ck.last_loop_kv);
-    const full: kv.groups.Group = .{ .kind = .full, .row = c.global_kv_per_token / global_layers, .layers = global_layers };
+    const global_row = 2 * ck.text.global.kv * q.format.rowBytes(ck.text.global.dim);
+    const global_layers: u32 = @intCast(c.global_kv_per_token / global_row);
+    const full: kv.groups.Group = .{ .kind = .full, .row = global_row, .layers = global_layers };
     var layout = kv.Layout.ofRows(full, mini.native.page_tokens, stream, 0);
-    const local_layers = (if (ck.last_loop_kv) ck.text.layers else ck.schedule.n_visits) - full.layers;
+    const extra_visits: u32 = if (q.loopcd_logits != 0) ck.text.layers - ck.text.loop.?.core_end else 0;
+    const total_kv_visits = (if (ck.last_loop_kv) ck.text.layers else ck.schedule.n_visits) + extra_visits;
+    const local_layers = total_kv_visits - full.layers;
     const local: kv.groups.Group = .{ .kind = .window, .row = 2 * ck.text.local.kv * q.format.rowBytes(ck.text.local.dim), .layers = local_layers };
     layout.window = local;
     const request: kv.Budget = .{
@@ -220,6 +227,8 @@ pub fn plan(a: Allocator, io: std.Io, dir: []const u8, before: budget.Pool, q: Q
         if (report.result.paging == null or longer) report = narrow else ck.prompt_rows = wide;
     }
     report.last_loop_kv = ck.last_loop_kv;
+    report.loopcd_logits = q.loopcd_logits;
+    report.loopcd_skip_thinking = q.loopcd_skip_thinking;
     report.host_embed = host_embed;
     return report;
 }
@@ -242,6 +251,8 @@ fn runtime(a: Allocator, io: std.Io, o: api.Open, before: budget.Pool, capabilit
         .vision = opts.vision,
         .prompt_cache_gib = o.prompt_cache_gib,
         .last_loop_kv = opts.last_loop_kv,
+        .loopcd_logits = opts.loopcd_logits,
+        .loopcd_skip_thinking = opts.loopcd_skip_thinking,
         .host_embed = opts.host_embed,
         .cache_entries = if (o.keep) |n| @intCast(@max(n, 0)) else kv.most_snaps,
     };

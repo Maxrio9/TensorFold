@@ -26,6 +26,8 @@ pub const Options = struct {
     unified: bool = false,
     no_drafts: bool = false,
     last_loop_kv: bool = false,
+    loopcd_logits: f32 = 0,
+    loopcd_skip_thinking: bool = false,
     host_embed: ?bool = null,
     drafter: ?[]const u8 = null,
     vision: bool = false,
@@ -57,6 +59,8 @@ pub fn parse(args: []const []const u8) ?Options {
             o.no_drafts = true;
         } else if (eql(u8, flag, "--last-loop-kv")) {
             o.last_loop_kv = true;
+        } else if (eql(u8, flag, "--loopcd-skip-thinking")) {
+            o.loopcd_skip_thinking = true;
         } else if (eql(u8, flag, "--host-embed")) {
             o.host_embed = true;
         } else if (eql(u8, flag, "--no-host-embed")) {
@@ -103,6 +107,10 @@ pub fn parse(args: []const []const u8) ?Options {
                 if (eql(u8, value, "fixed")) o.fixed_image_share = true else if (eql(u8, value, "request")) o.fixed_image_share = false else return null;
             } else if (eql(u8, flag, "--kv-cache")) {
                 if (eql(u8, value, "bf16")) o.bf16 = true else if (eql(u8, value, "fp8")) o.bf16 = false else return null;
+            } else if (eql(u8, flag, "--loopcd-logits")) {
+                const w = std.fmt.parseFloat(f32, value) catch return null;
+                if (!std.math.isFinite(w) or w < 0) return null;
+                o.loopcd_logits = w;
             } else return null;
         }
     }
@@ -194,6 +202,8 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
         .format = if (o.bf16) .bf16 else .fp8,
         .drafts = !o.no_drafts,
         .last_loop_kv = o.last_loop_kv,
+        .loopcd_logits = o.loopcd_logits,
+        .loopcd_skip_thinking = o.loopcd_skip_thinking,
         .host_embed = o.host_embed,
         .drafter = o.drafter,
         .vision = if (o.vision) .{
@@ -237,6 +247,12 @@ pub fn run(a: Allocator, io: std.Io, out: *Writer, model: []const u8, dir: []con
         try j.write(r.drafter);
         try j.objectField("last_loop_kv");
         try j.write(r.last_loop_kv);
+        if (r.loopcd_logits != 0) {
+            try j.objectField("loopcd_logits");
+            try j.write(r.loopcd_logits);
+            try j.objectField("loopcd_skip_thinking");
+            try j.write(r.loopcd_skip_thinking);
+        }
         try j.objectField("host_embed");
         try j.write(r.host_embed);
         try j.objectField("model_cap");

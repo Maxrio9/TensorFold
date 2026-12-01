@@ -45,6 +45,8 @@ pub const Options = struct {
     context: usize,
     drafts: bool,
     last_loop_kv: bool = false,
+    loopcd_logits: f32 = 0,
+    loopcd_skip_thinking: bool = false,
     host_embed: ?bool = null,
     kv8: bool = true,
     segments: usize = 1,
@@ -305,8 +307,9 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (!moved) k.deinit();
     try k.reserveDense(stream, w.layers);
     const rows = if (o.paging) |pg| pg.prompt_rows else loop.promptRows(c.exl3);
-    var m = try engine.Model.initWithPages(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop, rows);
+    var m = try engine.Model.initWithPagesGuided(gpa, ctx.d, stream, &w, o.context, if (o.kv8) .fp8 else .bf16, if (o.paging) |pg| pg.pool.pages else 0, last_loop, rows, o.loopcd_logits, o.loopcd_skip_thinking);
     errdefer if (!moved) m.deinit();
+    if (o.loopcd_logits != 0) std.log.info("inkling2_loop: adaptive LoopCD-Logits cap {d}, skip thinking {}", .{ o.loopcd_logits, o.loopcd_skip_thinking });
     m.lazy_head = lazy;
     m.fp8_head = try @import("sys").environment.read(bool, "TF_INKLING2_FP8_TARGET_HEAD", false);
     lazy = null;
@@ -343,7 +346,7 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
         }
     }
     try out.backend.warm(io);
-    const global_kv = loop.CacheLayout.globalBytesPerToken(&w.p, m.layout.format, last_loop);
+    const global_kv = m.layout.global_bytes_per_token;
     if (last_loop) std.log.info("Mini CUDA last_loop_kv enabled", .{});
     std.log.info("Mini CUDA memory: target weights {d} bytes, drafter weights {d} bytes, {s} target KV {d} bytes per global token, {d} bytes allocated per stream, {d} prompt rows", .{
         target_weights, draft_weights_bytes, @tagName(m.layout.format), global_kv, out.backend.streamBytesWithDraft(), out.model.promptRows(),

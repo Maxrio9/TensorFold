@@ -5,6 +5,7 @@ const cuda = @import("cuda");
 const lanes = @import("lanes");
 const engine = @import("loop_engine.zig");
 const ops = @import("ops.zig");
+const loop_logits = @import("loop_logits.zig");
 const dspark = @import("dspark_cuda.zig");
 const draft_runtime = @import("loop_drafter.zig");
 const graph = @import("loop_graphs.zig");
@@ -41,6 +42,8 @@ const Lane = struct {
     rule: u64,
     rule_val: cuda.sample.Rule = undefined,
     sampled: bool = false,
+    thinking: bool = false,
+    thinking_before_verify: bool = false,
     lease: kv.Lease = .{},
     cache: prefix.State = .{},
 };
@@ -57,7 +60,7 @@ pub fn sharedAllocs(vocab: u32) [3]usize {
 
 /// The device bytes each served stream holds: its model slot (engine.slotAllocs) and its lane buffers.
 pub fn streamBytes(m: *const Model) u64 {
-    const slot = engine.slotAllocs(&m.layout, m.w.p.n_visits);
+    const slot = engine.slotAllocs(&m.layout);
     const lane = laneAllocs(m.w.c.text.unpadded_vocab);
     const table = if (m.pages != null) pages.tableBytes(m.context) else 0;
     return slot[0] + slot[1] + slot[2] + slot[3] + lane[0] + lane[1] + table;
@@ -147,11 +150,11 @@ pub const Backend = struct {
     }
 
     pub fn decode(b: *Backend, tokens: []const u32, position: usize, record: bool) !void {
-        try b.decodeOne(tokens, position, record, 0);
+        try b.decodeOne(tokens, position, record, 0, false);
     }
 
-    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy_k: u8) !void {
-        const chain: round.Chain = .{ .slot = b.m.slot, .position = position, .tokens = tokens, .record = record };
+    fn decodeOne(b: *Backend, tokens: []const u32, position: usize, record: bool, lazy_k: u8, thinking: bool) !void {
+        const chain: round.Chain = .{ .slot = b.m.slot, .position = position, .tokens = tokens, .record = record, .thinking_before = thinking };
         try b.decodeRoundMode(&.{chain}, tokens.len, b.m.capture_taps, lazy_k);
     }
 
@@ -334,6 +337,7 @@ pub const Backend = struct {
         if (s.images.len > 0) try b.vision.?.begin(b.s, s, at, b.image_rows[b.m.slot].?.ptr);
         l.len = at;
         l.fill = at;
+        l.thinking = if (b.m.loopcd.skip_rows != 0) loop_logits.thinkingAfter(false, prompt[0..at]) else false;
         s.fill_at.store(@intCast(at), .monotonic);
         return l;
     }
@@ -353,17 +357,16 @@ pub const Backend = struct {
             b.m.trim_pos = at;
         }
         defer b.m.trim_tail = 0;
-        if (s.images.len == 0) {
-            try b.m.forward(b.k, b.s, prompt[at..end], at, end - at - 1, @intFromBool(done), false);
-        } else {
-            const chain: round.Chain = .{ .slot = b.m.slot, .position = at, .tokens = prompt[at..end] };
-            const shape = try round.prepare(b.m, b.s, &.{chain}, end - at - 1, @intFromBool(done), b.m.capture_taps);
-            try round.executePrompt(b.m, b.k, b.s, shape, .{
-                .buffer = b.image_rows[b.m.slot].?.ptr,
-                .images = s.images,
-                .position = at,
-            });
-        }
+        const tokens = prompt[at..end];
+        const chain: round.Chain = .{ .slot = b.m.slot, .position = at, .tokens = tokens, .thinking_before = l.thinking };
+        const shape = try round.prepare(b.m, b.s, &.{chain}, tokens.len - 1, @intFromBool(done), b.m.capture_taps);
+        const images = if (s.images.len == 0) null else @import("mini_vision.zig").Rows{
+            .buffer = b.image_rows[b.m.slot].?.ptr,
+            .images = s.images,
+            .position = at,
+        };
+        try round.executePrompt(b.m, b.k, b.s, shape, images);
+        if (b.m.loopcd.skip_rows != 0) l.thinking = loop_logits.thinkingAfter(l.thinking, tokens);
         if (b.m.capture_taps) {
             const d = &b.drafter.?;
             try d.prefill(b.m.slot, &b.k.glue, b.s, at, end - at, mark, b.m.w.c.text.eps);
@@ -528,7 +531,8 @@ pub const Backend = struct {
         const l = try b.laneOf(s);
         const token = try b.feed(value);
         if (position != l.len + 1) return error.PositionMismatch;
-        try b.decodeOne(&.{token}, l.len, false, lazy_head.decodeTopK(s, l.sampled));
+        try b.decodeOne(&.{token}, l.len, false, lazy_head.decodeTopK(s, l.sampled), l.thinking);
+        if (b.m.loopcd.skip_rows != 0) l.thinking = loop_logits.thinkingAfter(l.thinking, &.{token});
         l.len += 1;
         const h = b.next;
         try b.drawRows(l, b.m.s.logits, 1, position, b.handle());
@@ -558,7 +562,7 @@ pub const Backend = struct {
             }
             try l.rows.appendSlice(b.gpa, w.tokens);
             for (w.positions, 0..) |position, i| if (position != l.base + i + 1) return error.PositionMismatch;
-            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1, .sampled = l.sampled };
+            chain.* = .{ .slot = b.m.slot, .position = l.base, .tokens = l.rows.items, .record = n > 1, .sampled = l.sampled, .thinking_before = l.thinking };
             rows += n;
             taps = taps or b.m.capture_taps;
             const k = if (w.masks.len == 0) lazy_head.decodeTopK(w.stream, l.sampled) else 0;
@@ -612,6 +616,10 @@ pub const Backend = struct {
             @memcpy(o.sampled[0..n], got[row0..][0..n]);
             @memcpy(o.drafts[0 .. n - 1], chain.tokens[1..]);
             l.len = l.base + n;
+            if (b.m.loopcd.skip_rows != 0) {
+                l.thinking_before_verify = chain.thinking_before;
+                l.thinking = loop_logits.thinkingAfter(chain.thinking_before, chain.tokens);
+            }
             row0 += n;
         }
     }
@@ -625,6 +633,7 @@ pub const Backend = struct {
             for (path, 0..) |row, i| if (row != i) return error.ChainsOnly;
             if (path.len < l.rows.items.len) try b.m.rewind(b.k, b.s, path.len);
             l.len = l.base + path.len;
+            if (b.m.loopcd.skip_rows != 0) l.thinking = loop_logits.thinkingAfter(l.thinking_before_verify, l.rows.items[0..path.len]);
         }
     }
 
@@ -674,13 +683,16 @@ pub const Backend = struct {
     pub fn saveState(b: *Backend, owner: ?*anyopaque, at: u32) !*Model.Saved {
         const l = try b.stateLane(owner);
         if ((l.fill orelse l.len) != at) return error.NotAtMark;
-        return b.m.save(b.s, at);
+        const saved = try b.m.save(b.s, at);
+        saved.thinking = l.thinking;
+        return saved;
     }
 
     pub fn restoreState(b: *Backend, owner: ?*anyopaque, saved: *const Model.Saved) !void {
         const l = try b.stateLane(owner);
         try b.m.restore(b.s, saved);
         l.len = saved.at;
+        l.thinking = saved.thinking;
     }
 
     fn release(ptr: *anyopaque, s: *lanes.Stream) void {

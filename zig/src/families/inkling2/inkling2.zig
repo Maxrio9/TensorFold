@@ -10,6 +10,7 @@ pub const dspark_ops = @import("dspark_ops.zig");
 pub const dflash2_weights = @import("dflash2_weights.zig");
 pub const loop = @import("loop.zig");
 pub const loop_exl3_experts = @import("loop_exl3_experts.zig");
+pub const loop_logits = @import("loop_logits.zig");
 pub const loop_model = @import("loop_model.zig");
 pub const loop_pages = @import("loop_pages.zig");
 pub const lazy_head = @import("loop_lazy_head.zig");
@@ -35,6 +36,7 @@ test {
     _ = loop_model;
     _ = lazy_head;
     _ = loop_exl3_experts;
+    _ = loop_logits;
     _ = @import("pack_weights.zig");
     _ = @import("exl3.zig");
     _ = loop_math_cuda;

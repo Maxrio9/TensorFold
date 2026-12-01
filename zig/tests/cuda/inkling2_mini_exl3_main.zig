@@ -43,6 +43,8 @@ pub fn main(init: std.process.Init) !void {
         return headContract(gpu);
     if (args.len == 2 and std.mem.eql(u8, args[1], "inkling2-mini-rowdot-contract"))
         return rowdotContract(gpu);
+    if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-loopcd-logits-teacher"))
+        return @import("inkling2_loopcd_logits_test.zig").run(gpu, args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-exl3-teacher"))
         return @import("inkling2_mini_exl3_teacher.zig").run(gpu, args[2], args[3]);
     if (args.len == 4 and std.mem.eql(u8, args[1], "inkling2-mini-dflash2-export"))

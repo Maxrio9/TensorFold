@@ -96,41 +96,56 @@ pub const SnapshotSlot = struct {
     global_row: u64 = 0,
 };
 
-/// Each visit has its own convolution state. Last-loop mode shares KV across visits to the same layer.
+/// Each visit has its own convolution state. Last-loop mode shares KV across main-path visits to the same layer.
 pub const CacheLayout = struct {
     slots: [config.max_visits]SnapshotSlot,
     n: u32,
     bytes: u64,
     format: CacheFormat,
     rows_per_pass: usize,
+    global_bytes_per_token: u64,
 
     pub fn init(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
-        return makeWithMode(c, p, context, format, rows_per_pass, false, false);
+        return makeWithModeGuided(c, p, context, format, rows_per_pass, false, false, false);
     }
 
     pub fn initPaged(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize) !CacheLayout {
-        return makeWithMode(c, p, context, format, rows_per_pass, true, false);
+        return makeWithModeGuided(c, p, context, format, rows_per_pass, true, false, false);
     }
 
     pub fn makeWithMode(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool, last_loop: bool) !CacheLayout {
+        return makeWithModeGuided(c, p, context, format, rows_per_pass, paged, last_loop, false);
+    }
+
+    pub fn makeWithModeGuided(c: *const config.Text, p: *const plan_.Plan, context: u32, format: CacheFormat, rows_per_pass: usize, paged: bool, last_loop: bool, reference: bool) !CacheLayout {
         if (context == 0 or context > c.max_context or p.n_visits != c.visitCount() or
             rows_per_pass == 0 or rows_per_pass > exl3_prompt_rows) return error.BadLoopCache;
         var out: CacheLayout = undefined;
         out.n = p.n_visits;
+        if (reference) {
+            const core = c.loop orelse return error.BadLoopCache;
+            if (core.passes < 2 or core.core_end >= c.layers) return error.BadLoopCache;
+            out.n += c.layers - core.core_end;
+            if (out.n > out.slots.len) return error.BadLoopCache;
+        }
         out.format = format;
         out.rows_per_pass = rows_per_pass;
         out.bytes = 0;
+        out.global_bytes_per_token = 0;
         var global_offset: u64 = 0;
         const KvAlloc = struct { kv_offset: u64, kv_bytes: u64, global_offset: u64, global_row: u64 };
         var seen: [config.max_layers]?KvAlloc = @splat(null);
         const conv_values = 3 * (2 * @as(u64, c.local.kv * c.local.dim) + 2 * @as(u64, c.hidden));
-        for (p.visits[0..p.n_visits], 0..) |visit, i| {
+        for (0..out.n) |i| {
+            const main_visit = i < p.n_visits;
+            const visit = if (main_visit) p.visits[i] else p.referenceVisit(@intCast(i), c.loop.?);
             const layer = p.layers[visit.layer];
             const rows: u32 = @intCast(@min(rows_per_pass, context));
             const global = paged and layer.kind == .global;
             // The recurrence rounds each site then widens its complete state to FP32 before the FMAs.
             const conv = try std.math.mul(u64, conv_values, 4);
-            if (last_loop) {
+            // Reference coda slots stay isolated from pass-3 coda KV even under last_loop_kv.
+            if (last_loop and main_visit) {
                 if (seen[visit.layer]) |prev| {
                     out.slots[i] = .{
                         .kv_offset = prev.kv_offset,
@@ -155,7 +170,7 @@ pub const CacheLayout = struct {
                 .global_offset = global_offset,
                 .global_row = if (global) row else 0,
             };
-            if (last_loop) seen[visit.layer] = alloc;
+            if (last_loop and main_visit) seen[visit.layer] = alloc;
             out.slots[i] = .{
                 .kv_offset = alloc.kv_offset,
                 .kv_bytes = alloc.kv_bytes,
@@ -165,6 +180,7 @@ pub const CacheLayout = struct {
                 .global_row = alloc.global_row,
             };
             if (global) global_offset += row;
+            if (layer.kind == .global) out.global_bytes_per_token += row;
             out.bytes = try std.math.add(u64, out.bytes, kv);
         }
         var conv_offset = out.bytes;
@@ -340,4 +356,14 @@ test "last_loop halves global KV per token while keeping 48 pass-local conv stat
     try std.testing.expectEqual(last.at(11).global_offset, last.at(23).global_offset);
     try std.testing.expect(per.at(11).global_offset != per.at(23).global_offset);
     try std.testing.expect(last.at(11).conv_offset != last.at(23).conv_offset);
+
+    const guided = try CacheLayout.makeWithModeGuided(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, false, true);
+    const guided_last = try CacheLayout.makeWithModeGuided(&c.text, &p, 1_048_576, .fp8, modelopt_prompt_rows, true, true, true);
+    try std.testing.expectEqual(@as(u32, 54), guided.n);
+    try std.testing.expectEqual(@as(u32, 54), guided_last.n);
+    try std.testing.expectEqual(@as(u64, 9 * 2 * 8 * CacheFormat.fp8.rowBytes(128)), guided.global_bytes_per_token);
+    try std.testing.expectEqual(@as(u64, 5 * 2 * 8 * CacheFormat.fp8.rowBytes(128)), guided_last.global_bytes_per_token);
+    // Reference coda layer 23 (slot 53) stays isolated from pass-3 layer 23 (slot 47) even under last_loop.
+    try std.testing.expect(guided_last.at(53).global_offset != guided_last.at(47).global_offset);
+    try std.testing.expect(guided_last.at(53).conv_offset != guided_last.at(47).conv_offset);
 }

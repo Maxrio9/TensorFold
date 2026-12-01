@@ -93,6 +93,8 @@ pub const flags = [_]Flag{
     .{ .name = "--slide-graph", .path = true, .native = true },
     .{ .name = "--drafter", .native = true },
     .{ .name = "--last-loop-kv", .kind = .store_true, .native = cuda_build },
+    .{ .name = "--loopcd-logits", .native = cuda_build },
+    .{ .name = "--loopcd-skip-thinking", .kind = .store_true, .native = cuda_build },
     .{ .name = "--host-embed", .kind = .store_true, .native = cuda_build },
     .{ .name = "--no-host-embed", .kind = .store_true, .native = cuda_build },
     .{ .name = "--drafter-bits", .choices = &.{ "0", "4" }, .native = true },
@@ -343,6 +345,13 @@ fn apply(a: Allocator, out: *Args, name: []const u8, value: ?[]const u8, u: *Usa
         if (!(out.decode_share.? >= 0 and out.decode_share.? < 1)) return fail(u, a, "argument --decode-share: expected a share from 0 to under 1: '{s}'", .{v});
     } else if (is(name, "--last-loop-kv")) {
         out.last_loop_kv = true;
+    } else if (is(name, "--loopcd-logits")) {
+        const weight: f32 = @floatCast(try float(u, a, name, v));
+        if (!std.math.isFinite(weight) or weight < 0)
+            return fail(u, a, "argument --loopcd-logits: expected a finite nonnegative strength: '{s}'", .{v});
+        out.loopcd_logits = weight;
+    } else if (is(name, "--loopcd-skip-thinking")) {
+        out.loopcd_skip_thinking = true;
     } else if (is(name, "--host-embed")) {
         out.host_embed = true;
     } else if (is(name, "--no-host-embed")) {
@@ -404,6 +413,8 @@ pub fn request(a: Allocator, dir: []const u8, model_type: []const u8, args: Args
         .drafter_name = args.drafter_name orelse args.drafter,
         .drafter_bits = args.drafter_bits,
         .last_loop_kv = args.last_loop_kv,
+        .loopcd_logits = args.loopcd_logits,
+        .loopcd_skip_thinking = args.loopcd_skip_thinking,
         .host_embed = args.host_embed,
         .rope_yarn = args.rope_yarn,
         .record = args.record,

@@ -49,6 +49,17 @@ pub fn set(comptime F: type, o: api.Open, opts: *F.Options, problem: *[]const u8
         problem.* = if (o.last_loop_kv) "--last-loop-kv requires Inkling 2 Mini CUDA" else "--host-embed / --no-host-embed requires Inkling 2 Mini CUDA";
         return false;
     }
+    if (comptime @hasField(F.Options, "loopcd_logits")) {
+        if (!std.math.isFinite(o.loopcd_logits) or o.loopcd_logits < 0) {
+            problem.* = "--loopcd-logits must be finite and nonnegative";
+            return false;
+        }
+        opts.loopcd_logits = o.loopcd_logits;
+        opts.loopcd_skip_thinking = o.loopcd_skip_thinking;
+    } else if (o.loopcd_logits != 0 or o.loopcd_skip_thinking) {
+        problem.* = "LoopCD-Logits requires Inkling 2 Mini CUDA";
+        return false;
+    }
     if (comptime @hasField(F.Options, "drafter")) opts.drafter = o.drafter;
     if (comptime @hasField(F.Options, "drafter_bits")) opts.drafter_bits = o.drafter_bits;
     if (comptime @hasField(F.Options, "rope_yarn")) opts.rope_yarn = o.rope_yarn;

@@ -734,3 +734,109 @@ extern "C" __global__ void __launch_bounds__(256)
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) out[i] = ink2l::bf(ink2l::tobf(in[i]));
 }
+
+namespace ink2l {
+
+__device__ __forceinline__ void addTop(float& first, float& second, float next) {
+    second = fmaxf(second, fminf(first, next));
+    first = fmaxf(first, next);
+}
+
+__device__ __forceinline__ void warpTop(float& first, float& second) {
+    for (int step = 16; step > 0; step >>= 1) {
+        const float other_first = __shfl_xor_sync(0xffffffffu, first, step);
+        const float other_second = __shfl_xor_sync(0xffffffffu, second, step);
+        addTop(first, second, other_first);
+        second = fmaxf(second, other_second);
+    }
+}
+
+}  // namespace ink2l
+
+extern "C" __global__ __launch_bounds__(1024) void tf_ink2_loop_logit_params(const float* final, const float* reference,
+    const uint8_t* thinking, float2* params, int vocab, int first_control, float max_weight) {
+    const int row = blockIdx.x, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    if (thinking && thinking[row]) {
+        if (threadIdx.x == 0) params[row] = make_float2(0, 0);
+        return;
+    }
+    final += static_cast<size_t>(row) * vocab;
+    reference += static_cast<size_t>(row) * vocab;
+    const float neg_inf = __int_as_float(0xff800000);
+    __shared__ float tops[2][32];
+    __shared__ float sums[64];
+
+    const int ordinary = min(vocab, first_control);
+    float l_first = neg_inf, l_second = neg_inf;
+    float l_sum_all = 0.0f, l_sum_ord = 0.0f;
+    for (int i = threadIdx.x; i < vocab; i += blockDim.x) {
+        const float v = final[i];
+        if (v > l_first) {
+            const float scale = (l_first > neg_inf) ? expf(l_first - v) : 0.0f;
+            l_sum_all = l_sum_all * scale + 1.0f;
+            l_sum_ord = l_sum_ord * scale + (i < ordinary ? 1.0f : 0.0f);
+            l_second = fmaxf(l_second, l_first);
+            l_first = v;
+        } else {
+            l_second = fmaxf(l_second, v);
+            const float e = (v > neg_inf) ? expf(v - l_first) : 0.0f;
+            l_sum_all += e;
+            if (i < ordinary) l_sum_ord += e;
+        }
+    }
+
+    float first = l_first, second = l_second;
+    ink2l::warpTop(first, second);
+    if (lane == 0) {
+        tops[0][warp] = first;
+        tops[1][warp] = second;
+    }
+    __syncthreads();
+    first = lane < blockDim.x / 32 ? tops[0][lane] : neg_inf;
+    second = lane < blockDim.x / 32 ? tops[1][lane] : neg_inf;
+    ink2l::warpTop(first, second);
+
+    const float t_scale = (l_first > neg_inf) ? expf(l_first - first) : 0.0f;
+    float mass[2] = { l_sum_all * t_scale, l_sum_ord * t_scale };
+    ink2l::blockSums(mass, sums);
+    const float margin = (1.0f - expf(second - first)) / mass[0];
+    const float weight = max_weight * fmaxf(0.0f, 1.0f - margin);
+    float offset = 0.0f;
+    if (ordinary < vocab && weight != 0.0f) {
+        // Match the unguided ordinary-token mass to preserve each control token's probability.
+        float l_peak = neg_inf, l_gsum = 0.0f;
+        for (int i = threadIdx.x; i < ordinary; i += blockDim.x) {
+            const float fv = final[i];
+            const float gv = fmaf(weight, fv - reference[i], fv);
+            if (gv > l_peak) {
+                const float scale = (l_peak > neg_inf) ? expf(l_peak - gv) : 0.0f;
+                l_gsum = l_gsum * scale + 1.0f;
+                l_peak = gv;
+            } else {
+                if (gv > neg_inf) l_gsum += expf(gv - l_peak);
+            }
+        }
+        float peak = l_peak, unused = neg_inf;
+        ink2l::warpTop(peak, unused);
+        __syncthreads();
+        if (lane == 0) tops[0][warp] = peak;
+        __syncthreads();
+        peak = lane < blockDim.x / 32 ? tops[0][lane] : neg_inf;
+        ink2l::warpTop(peak, unused);
+        const float g_scale = (l_peak > neg_inf) ? expf(l_peak - peak) : 0.0f;
+        float guided[1] = { l_gsum * g_scale };
+        ink2l::blockSums(guided, sums);
+        offset = (first - peak) + (logf(mass[1]) - logf(guided[0]));
+    }
+    if (threadIdx.x == 0) params[row] = make_float2(weight, offset);
+}
+
+extern "C" __global__ void tf_ink2_loop_logit_apply(float* final, const float* reference,
+    const float2* params, int vocab, int guided_vocab) {
+    const int token = blockIdx.x * blockDim.x + threadIdx.x;
+    if (token >= guided_vocab) return;
+    const float2 p = params[blockIdx.y];
+    if (p.x == 0) return;
+    const size_t i = static_cast<size_t>(blockIdx.y) * vocab + token;
+    final[i] = fmaf(p.x, final[i] - reference[i], final[i]) + p.y;
+}

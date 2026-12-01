@@ -45,6 +45,8 @@ pub const Kernels = struct {
     gate_up_tiles: ?cuda.Function = null,
     project_qkv_fn: cuda.Function,
     round_bf16_fn: cuda.Function,
+    logit_params_fn: cuda.Function,
+    logit_apply_fn: cuda.Function,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -81,6 +83,8 @@ pub const Kernels = struct {
             .gate_up_tiles = if (tiled) try mod.function("tf_ink2_loop_gate_up_tiles") else null,
             .project_qkv_fn = try mod.function("tf_ink2_loop_project_qkv"),
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
+            .logit_params_fn = try mod.function("tf_ink2_loop_logit_params"),
+            .logit_apply_fn = try mod.function("tf_ink2_loop_logit_apply"),
         };
     }
 

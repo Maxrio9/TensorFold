@@ -36,9 +36,9 @@ const Slot = struct {
 };
 pub const max_slots = loop.max_slots;
 
-pub fn slotAllocs(layout: *const loop.CacheLayout, n_visits: u32) [4]usize {
+pub fn slotAllocs(layout: *const loop.CacheLayout) [4]usize {
     const conv = layout.bytes - layout.at(0).conv_offset;
-    return .{ @intCast(layout.bytes), @as(usize, n_visits) * 4 * @sizeOf(ops.RewindSite), conv, conv / 3 * window_rows };
+    return .{ @intCast(layout.bytes), @as(usize, layout.n) * 4 * @sizeOf(ops.RewindSite), conv, conv / 3 * window_rows };
 }
 
 pub const Model = struct {
@@ -57,6 +57,7 @@ pub const Model = struct {
     capture_taps: bool = false,
     trim_tail: usize = 0,
     trim_pos: usize = 0,
+    loopcd: @import("loop_logits.zig").Guidance = .{},
     lazy_head: ?@import("loop_lazy_head.zig").Head = null,
     fp8_head: bool = false, // TF_INKLING2_FP8_TARGET_HEAD: target logits from the lazy head's E4M3 codes (lossy)
     s: Scratch = undefined,
@@ -78,12 +79,12 @@ pub const Model = struct {
             errdefer slot.deinit();
             m.slots[m.n_slots] = slot;
             m.slot = m.n_slots;
-            for (0..m.w.p.n_visits) |v| for (0..4) |site| {
+            for (0..m.layout.n) |v| for (0..4) |site| {
                 const c = if (site < 2) kv else m.w.c.text.hidden;
                 const hist = m.histOf(@intCast(v), site) - slot.hist.ptr;
                 sites[v * 4 + site] = .{ .state = m.convOf(@intCast(v), site), .hist = @intCast(hist), .backup = @intCast(m.backupOf(@intCast(v), site)), .c = @intCast(c) };
             };
-            try m.upload(s, slot.sites.ptr, std.mem.sliceAsBytes(sites[0 .. m.w.p.n_visits * 4]));
+            try m.upload(s, slot.sites.ptr, std.mem.sliceAsBytes(sites[0 .. m.layout.n * 4]));
             try m.reset(s);
             try s.synchronize();
             m.n_slots += 1;
@@ -92,7 +93,7 @@ pub const Model = struct {
 
     /// Allocate one slot before publishing it to the serving backend.
     pub fn newSlot(m: *const Model) !Slot {
-        const sizes = slotAllocs(&m.layout, m.w.p.n_visits);
+        const sizes = slotAllocs(&m.layout);
         var cache = try cuda.DeviceBuffer.alloc(m.d, sizes[0]);
         errdefer cache.free();
         var sites = try cuda.DeviceBuffer.alloc(m.d, sizes[1]);
@@ -179,7 +180,11 @@ pub const Model = struct {
     }
 
     pub fn initWithPages(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool, rows: usize) !Model {
-        const layout = try loop.CacheLayout.makeWithMode(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop);
+        return initWithPagesGuided(gpa, d, s, w, context, format, count, last_loop, rows, 0, false);
+    }
+
+    pub fn initWithPagesGuided(gpa: std.mem.Allocator, d: *const cuda.Driver, s: cuda.Stream, w: *const weights_.Weights, context: usize, format: loop.CacheFormat, count: usize, last_loop: bool, rows: usize, logits_weight: f32, skip_thinking: bool) !Model {
+        const layout = try loop.CacheLayout.makeWithModeGuided(&w.c.text, &w.p, @intCast(context), format, rows, count > 0, last_loop, logits_weight != 0);
         var m: Model = .{
             .gpa = gpa,
             .d = d,
@@ -188,9 +193,19 @@ pub const Model = struct {
             .layout = layout,
         };
         errdefer m.deinitBuffers();
-        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, loop.CacheLayout.globalBytesPerToken(&w.p, format, last_loop));
+        if (count > 0) m.pages = try pages.Pages.init(gpa, d, count, layout.global_bytes_per_token);
         errdefer if (m.pages) |*p| p.deinit();
+        m.loopcd.weight = logits_weight;
         try m.initScratch(s);
+        if (logits_weight != 0) {
+            m.loopcd = .{
+                .weight = logits_weight,
+                .reference = m.s.logits + @as(u64, round_rows) * w.c.text.unpadded_vocab * 4,
+                .pair_hidden = try m.alloc(2 * round_rows * @as(usize, w.c.text.hidden) * 2),
+                .row_params = try m.alloc(round_rows * 2 * @sizeOf(f32)),
+                .skip_rows = if (skip_thinking) try m.alloc(round_rows) else 0,
+            };
+        }
         try m.addSlots(s, 1);
         return m;
     }
@@ -200,7 +215,7 @@ pub const Model = struct {
             .modelopt => null,
             .exl3 => |e| e.layer,
         };
-        m.s = try scratchAlloc(m, m.w.c.text, m.context, m.promptRows(), expert, m.pages != null);
+        m.s = try scratchAlloc(m, m.w.c.text, m.context, m.promptRows(), expert, m.pages != null, m.loopcd.weight != 0);
         if (expert) |l| if (try @import("loop_exl3_moe.zig").enabled())
             try @import("loop_exl3_moe.zig").prepare(m.d, s, l, &m.s.exl3_scratch.?);
     }
@@ -218,11 +233,11 @@ pub const Model = struct {
             }
         };
         var counter: Counter = .{};
-        _ = try scratchAlloc(&counter, c, context, rows, expert, paged);
+        _ = try scratchAlloc(&counter, c, context, rows, expert, paged, false);
         return counter.bytes;
     }
 
-    fn scratchAlloc(buffers: anytype, c: config.Text, context: usize, rows: usize, expert: ?cuda.exl3_experts.Layer, paged: bool) !Scratch {
+    fn scratchAlloc(buffers: anytype, c: config.Text, context: usize, rows: usize, expert: ?cuda.exl3_experts.Layer, paged: bool, guided: bool) !Scratch {
         const h: usize = c.hidden;
         const q: usize = @as(usize, c.global.q) * c.global.dim;
         const kv: usize = @as(usize, c.local.kv) * c.local.dim;
@@ -277,7 +292,7 @@ pub const Model = struct {
             .moe_scratch = expert_scratch,
             .exl3_scratch = if (expert) |e| try cuda.exl3_experts.scratch(expert_scratch, e, rows, c.topk) else null,
             .hidden = try buffers.alloc(rows * h * 2),
-            .logits = try buffers.alloc(round_rows * c.unpadded_vocab * 4),
+            .logits = try buffers.alloc((if (guided) @as(usize, 2) else 1) * round_rows * c.unpadded_vocab * 4),
         };
         for (0..ops.max_blocks) |i| scratch.blocks[i] = try buffers.alloc(rows * h * 2);
         return scratch;
@@ -304,7 +319,7 @@ pub const Model = struct {
     pub fn rewind(m: *const Model, k: *const Kernels, s: cuda.Stream, kept: usize) !void {
         const slot = &m.slots[m.slot];
         if (slot.recorded == 0 or kept > slot.recorded) return error.BadRewind;
-        try ops.rewind(&k.glue, s, slot.sites.ptr, m.w.p.n_visits * 4, m.w.c.text.hidden, slot.backup.ptr, slot.hist.ptr, 0, 0, kept);
+        try ops.rewind(&k.glue, s, slot.sites.ptr, m.layout.n * 4, m.w.c.text.hidden, slot.backup.ptr, slot.hist.ptr, 0, 0, kept);
     }
 
     pub fn arBlocks(m: *const Model, blocks: []const u64, partial: u64, query: u64, out: u64, nq: usize, partial_bf16: bool, rows: usize) loop_math.ArArgs {
@@ -351,14 +366,15 @@ pub const Model = struct {
         passes: u32,
         hidden: u32,
         format: loop.CacheFormat,
+        thinking: bool = false,
         buf: cuda.DeviceBuffer,
     };
 
-    /// Compact bytes for all valid K/V rows and every convolution state of all 48 visits.
+    /// Compact bytes for all valid K/V rows and every convolution state.
     pub fn snapshotBytes(m: *const Model, at: usize) u64 {
         var bytes = m.layout.bytes - m.layout.at(0).conv_offset;
-        for (0..m.w.p.n_visits) |v| {
-            const layer = m.w.p.at(m.w.p.visits[v].layer);
+        for (0..m.layout.n) |v| {
+            const layer = m.w.p.at(m.w.p.referenceVisit(@intCast(v), m.w.c.text.loop.?).layer);
             const global = layer.kind == .global;
             if (global and m.pages != null) continue;
             const count = if (global) at else @min(at, m.w.c.text.window - 1);
@@ -369,8 +385,8 @@ pub const Model = struct {
     }
 
     pub fn eachState(m: *const Model, at: usize, writer: anytype) !void {
-        for (0..m.w.p.n_visits) |v| {
-            const visit = m.w.p.visits[v];
+        for (0..m.layout.n) |v| {
+            const visit = m.w.p.referenceVisit(@intCast(v), m.w.c.text.loop.?);
             const layer = m.w.p.at(visit.layer);
             const global = layer.kind == .global;
             if (global and m.pages != null) continue;
@@ -433,12 +449,12 @@ pub const Model = struct {
     }
 
     pub fn stateAt(m: *const Model, at: u32, buf: cuda.DeviceBuffer) Saved {
-        return .{ .at = at, .visits = m.w.p.n_visits, .passes = m.w.c.text.loop.?.passes, .hidden = m.w.c.text.hidden, .format = m.layout.format, .buf = buf };
+        return .{ .at = at, .visits = m.layout.n, .passes = m.w.c.text.loop.?.passes, .hidden = m.w.c.text.hidden, .format = m.layout.format, .buf = buf };
     }
 
     pub fn restore(m: *const Model, s: cuda.Stream, saved: *const Saved) !void {
         const lp = m.w.c.text.loop.?;
-        if (saved.visits != m.w.p.n_visits or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.format != m.layout.format)
+        if (saved.visits != m.layout.n or saved.passes != lp.passes or saved.hidden != m.w.c.text.hidden or saved.format != m.layout.format)
             return error.StateOfAnotherModel;
         if (saved.at == 0 or saved.at > m.context or saved.buf.len < snapshotBytes(m, saved.at)) return error.BadLoopSnapshot;
         try m.copyState(s, saved, false);

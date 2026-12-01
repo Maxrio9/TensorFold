@@ -51,6 +51,12 @@ pub const Plan = struct {
         return k;
     }
 
+    /// Appended cache slots follow the physical coda order, independent of when the reference coda executes.
+    pub fn referenceVisit(p: *const Plan, slot: u32, core: config.Loop) Visit {
+        if (slot < p.n_visits) return p.visits[slot];
+        return .{ .layer = core.core_end + slot - p.n_visits, .pass = 0, .cache_slot = slot, .previous_core_start = null };
+    }
+
     pub fn visitCount(p: *const Plan, kind: Kind) u32 {
         var k: u32 = 0;
         for (p.visits[0..p.n_visits]) |v| k += @intFromBool(p.layers[v.layer].kind == kind);
