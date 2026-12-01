@@ -20,12 +20,33 @@ pub const ArArgs = extern struct {
     eps: f32,
 };
 
+/// loop_math.cu's GateTcArgs, field for field. Fused BF16 m16n8k16 prompt loop gates reading coef/inv_h.
+pub const GateTcArgs = extern struct {
+    bank0: u64 = 0,
+    bank1: u64 = 0,
+    msg_coef: u64 = 0,
+    h: [3]u64 = @splat(0),
+    inv_h: [3]u64 = @splat(0),
+    down_w: [3]u64 = @splat(0),
+    forget: [3]u64 = @splat(0),
+    gain: [3]u64 = @splat(0),
+    norm: [3]u64 = @splat(0),
+    out: [3]u64 = @splat(0),
+    slot: [3]i32 = @splat(0),
+    rows: i32 = 0,
+    h_dim: i32 = 0,
+    eps: f32 = 0,
+};
+
 pub const Kernels = struct {
     mod: cuda.Module,
     ar_fn: cuda.Function,
+    ar_inv: ?cuda.Function = null,
     ar_broadcast: ?cuda.Function = null,
     messages_fn: cuda.Function,
+    messages_coef: ?cuda.Function = null,
     message_roles: ?cuda.Function = null,
+    gate_tc: ?cuda.Function = null,
     gate_down_fn: cuda.Function,
     gate_prepare_fn: cuda.Function,
     gate_prepared_fn: cuda.Function,
@@ -54,13 +75,18 @@ pub const Kernels = struct {
         errdefer mod.unload();
         const sm = try d.currentCapability();
         const tiled = sm >= 120;
+        const loop_tc = sm >= 80 and try @import("sys").environment.read(bool, "TF_INKLING2_LOOP_TC", true);
+        const loop_tc_r1 = loop_tc and try @import("sys").environment.read(bool, "TF_INKLING2_LOOP_TC_R1", true);
         const fused = tiled and try @import("sys").environment.read(bool, "TF_INKLING2_GATE_DOWN_FUSED", false);
         return .{
             .mod = mod,
             .ar_fn = try mod.function("tf_ink2_loop_ar"),
+            .ar_inv = if (loop_tc) try mod.function("tf_ink2_loop_ar_inv") else null,
             .ar_broadcast = if (tiled) try mod.function("tf_ink2_loop_ar_broadcast") else null,
             .messages_fn = try mod.function("tf_ink2_loop_messages"),
+            .messages_coef = if (loop_tc) try mod.function("tf_ink2_loop_messages_coef") else null,
             .message_roles = if (tiled) try mod.function("tf_ink2_loop_messages_roles") else null,
+            .gate_tc = if (loop_tc) try mod.function(if (loop_tc_r1) "tf_ink2_loop_gate_tc_r1" else "tf_ink2_loop_gate_tc") else null,
             .gate_down_fn = try mod.function("tf_ink2_loop_gate_down"),
             .gate_prepare_fn = try mod.function("tf_ink2_loop_gate_prepare"),
             .gate_prepared_fn = try mod.function("tf_ink2_loop_gate_down_prepared"),
@@ -111,6 +137,16 @@ pub fn ar(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     try go(k.ar_fn, s, .{ .x = @intCast(a.rows) }, 512, &args);
 }
 
+/// AR plus each query's unit-norm inverse `inv_h` (FP32 [nq][rows]) for LOOP_TC gates.
+pub fn arInv(k: *const Kernels, s: cuda.Stream, a: ArArgs, inv_h: u64) !void {
+    if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq <= 0 or a.nq > max_queries or a.rows <= 0 or a.c <= 0)
+        return error.Inkling2LoopArShape;
+    var args: cuda.Args = .{};
+    args.add(a);
+    args.add(inv_h);
+    try go(k.ar_inv.?, s, .{ .x = @intCast(a.rows) }, 512, &args);
+}
+
 /// Three sliding-attention roles start with the same raw AR row.
 pub fn arRoles(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq != 1 or a.rows <= 0 or a.c <= 0)
@@ -153,6 +189,38 @@ pub fn messages(
     for ([_]i32{ int(rows), int(core_layers), int(c) }) |v| a.add(v);
     a.add(eps);
     try go(k.messages_fn, s, .{ .x = @intCast(rows), .y = 4 }, 256, &a);
+}
+
+/// LOOP_TC message step: computes float4{c0, c1, inv_m, 0} per (role, row) without writing FP32 message planes.
+pub fn messagesCoef(
+    k: *const Kernels,
+    s: cuda.Stream,
+    bank0_bf16: u64,
+    bank1_bf16: u64,
+    queries_qm_f32: u64,
+    queries_kv_f32: u64,
+    coef_out: u64,
+    rows: usize,
+    c: usize,
+    eps: f32,
+) !void {
+    if (rows == 0 or c == 0) return error.Inkling2LoopMessageShape;
+    var a: cuda.Args = .{};
+    for ([_]u64{ bank0_bf16, bank1_bf16, queries_qm_f32, queries_kv_f32, coef_out }) |v| a.add(v);
+    a.add(int(rows));
+    a.add(int(c));
+    a.add(eps);
+    try go(k.messages_coef.?, s, .{ .x = @intCast(rows) }, 256, &a);
+}
+
+/// Fused prompt loop gates (down + forget/gain + RMSNorm) via BF16 m16n8k16 tensor cores, rebuilding messages from bank0/bank1.
+pub fn gateTcRoles(k: *const Kernels, s: cuda.Stream, a: GateTcArgs, n_roles: usize) !void {
+    if (n_roles == 0 or n_roles > 3 or a.rows <= 0 or a.h_dim <= 0 or @mod(a.h_dim, 64) != 0)
+        return error.Inkling2LoopGateShape;
+    var args: cuda.Args = .{};
+    args.add(a);
+    const row_tiles: u32 = @intCast((@as(usize, @intCast(a.rows)) + 15) / 16);
+    try go(k.gate_tc.?, s, .{ .x = @intCast(n_roles), .y = row_tiles }, 256, &args);
 }
 
 /// Controller: BF16 D/F/G, FP32 F/G dots/tanh/four-step output; zeta [rows][64] BF16 scratch; out may alias state.
@@ -366,6 +434,7 @@ pub fn roundBf16(k: *const Kernels, s: cuda.Stream, in_f32: u64, out_f32: u64, n
 
 test "loop math argument ABI and message role offsets" {
     try std.testing.expectEqual(@as(usize, 112), @sizeOf(ArArgs));
+    try std.testing.expectEqual(@as(usize, 216), @sizeOf(GateTcArgs));
     const c = 2304;
     const j = 7;
     const row = 3;

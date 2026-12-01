@@ -632,3 +632,14 @@ verify widths; no code or design from it is included, because the engine's verif
 coupling. The knapcio MIT license text is in `LICENSES/knapcio-Inkling-2-Mini-1x-DGX-Spark-MIT.txt`; the ExLlamaV3
 MIT attribution (Copyright (c) 2025 Turboderp) is the one given under "CUDA" above; MiaAI-Lab's Apache-2.0 work is
 covered by `LICENSE` and the MiaAI-Lab entry in `NOTICE`.
+
+## Inkling 2 Mini decode-hill EXL3 upstream ports (`LOOP_TC`)
+
+EXL3 prompt optimizations on branch `inkling2-mini-decode-hill` additionally port ideas and kernels from
+MiaAI-Lab (`https://github.com/MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold`, Copyright 2026 MiaAI-Lab, Apache
+License, Version 2.0):
+
+| Feature / port | Source | License |
+|---|---|---|
+| Prompt loop-gate coefficient/inverse compression & BF16 Tensor Core fusion (`LOOP_TC`, `LOOP_TC_R1` in `loop_math.cu`) | MiaAI-Lab patches 0035, 0037, 0048 | Apache-2.0 |
+

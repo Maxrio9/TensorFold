@@ -195,6 +195,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const single_decode = shape.decode and m.w.c.exl3 and shape.count == 1 and rows <= window_rows;
     const fused_prep = (batched or single_decode) and k.attn.decode_conv_prep;
     const gate_roles = if (shape.decode and m.w.c.exl3 and rows <= 128 and h == 2304) k.loop.decode_gates else null;
+    const loop_tc = !shape.decode and h % 64 == 0 and k.loop.gate_tc != null and k.loop.messages_coef != null and k.loop.ar_inv != null;
     const selected = m.slot;
     defer m.slot = selected;
     const conv_at = m.layout.at(0).conv_offset;
@@ -238,7 +239,11 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const messages = visit.hasMessages();
         if (messages) {
             const core_j = visit.layer - lp.core_start;
-            try loop_math.messages(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps);
+            if (loop_tc) {
+                try loop_math.messagesCoef(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, h, c.eps);
+            } else {
+                try loop_math.messages(&k.loop, s, m.s.bank0, m.s.bank1, m.w.cross_qm + 2 * core_j * h * 4, m.w.cross_kv + 2 * core_j * h * 4, m.s.messages, rows, 1, h, c.eps);
+            }
         }
         const nq: usize = if (layer.kind == .global) 3 else 1;
         const query = m.w.attn_queries[visit.layer];
@@ -246,7 +251,29 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const raw_stride = rows * h * 4;
         const norm_stride = rows * h * 2;
         if (messages) {
-            if (gate_roles) |f| {
+            if (loop_tc) {
+                try loop_math.arInv(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows), m.s.gate_inputs);
+                var tc: loop_math.GateTcArgs = .{
+                    .bank0 = m.s.bank0,
+                    .bank1 = m.s.bank1,
+                    .msg_coef = m.s.messages,
+                    .rows = @intCast(rows),
+                    .h_dim = @intCast(h),
+                    .eps = c.eps,
+                };
+                for (lw.controllers[0..3], 0..) |ctl, role| {
+                    const hq = if (nq == 1) 0 else role;
+                    tc.h[role] = m.s.raw + hq * raw_stride;
+                    tc.inv_h[role] = m.s.gate_inputs + hq * rows * 4;
+                    tc.down_w[role] = ctl.down;
+                    tc.forget[role] = ctl.forget;
+                    tc.gain[role] = ctl.gain;
+                    tc.norm[role] = lw.attn.norms[role];
+                    tc.out[role] = m.s.normalized + role * norm_stride;
+                    tc.slot[role] = @intCast(role);
+                }
+                try loop_math.gateTcRoles(&k.loop, s, tc, 3);
+            } else if (gate_roles) |f| {
                 try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, nq, true, rows));
                 var args: [3]loop_math.DecodeGateRole = undefined;
                 for (&args, lw.controllers[0..3], 0..) |*arg, ctl, role| {
@@ -430,8 +457,30 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         const mlp_query = m.w.mlp_queries[visit.layer];
         const mlp_blocks = m.s.blocks[0..n_blocks];
         if (messages) {
-            try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
-            try gateNorm(m, k, s, lw.controllers[3], m.s.raw, m.s.messages + 3 * raw_stride, lw.mlp_norm, m.s.normalized, rows);
+            if (loop_tc) {
+                try loop_math.arInv(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows), m.s.gate_inputs);
+                const ctl = lw.controllers[3];
+                var tc: loop_math.GateTcArgs = .{
+                    .bank0 = m.s.bank0,
+                    .bank1 = m.s.bank1,
+                    .msg_coef = m.s.messages,
+                    .rows = @intCast(rows),
+                    .h_dim = @intCast(h),
+                    .eps = c.eps,
+                };
+                tc.h[0] = m.s.raw;
+                tc.inv_h[0] = m.s.gate_inputs;
+                tc.down_w[0] = ctl.down;
+                tc.forget[0] = ctl.forget;
+                tc.gain[0] = ctl.gain;
+                tc.norm[0] = lw.mlp_norm;
+                tc.out[0] = m.s.normalized;
+                tc.slot[0] = 3;
+                try loop_math.gateTcRoles(&k.loop, s, tc, 1);
+            } else {
+                try loop_math.ar(&k.loop, s, m.arBlocks(mlp_blocks, m.s.t, mlp_query, m.s.raw, 1, false, rows));
+                try gateNorm(m, k, s, lw.controllers[3], m.s.raw, m.s.messages + 3 * raw_stride, lw.mlp_norm, m.s.normalized, rows);
+            }
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         }

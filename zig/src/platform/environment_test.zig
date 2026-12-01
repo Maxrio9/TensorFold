@@ -94,6 +94,8 @@ const valid = [_]Case{
     .{ .name = "TF_INKLING2_DECODE_BATCH", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_DECODE_KV_CONV_PREP", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_DECODE_GATES", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_LOOP_TC", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_LOOP_TC_R1", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_EXPERT_SENTINEL", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_FP8_TARGET_HEAD", .raw = "1", .n = 1 },
     .{ .name = "TF_INKLING2_VERIFY_CAP", .raw = "1", .n = 1 },
