@@ -57,6 +57,7 @@ struct ArArgs {
 // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
 template <int Copies = 1>
 __device__ void ar(const ArArgs& a) {  // by reference: indexing a by-value copy put it in local memory
+    constexpr int kArCache = 5;
     __shared__ float sh[32 * (1 + kMaxQueries)];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
@@ -67,6 +68,68 @@ __device__ void ar(const ArArgs& a) {  // by reference: indexing a by-value copy
         return a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * a.C + c])
                               : static_cast<const float*>(a.partial)[row * a.C + c];
     };
+    if (a.C <= kArCache * 512) {
+        for (int j = 0; j < n; ++j) {
+            float xv[kArCache];
+            float ss[1] = {0.0f};
+#pragma unroll
+            for (int k = 0; k < kArCache; ++k) {
+                const int c = threadIdx.x + k * 512;
+                const float x = c < a.C ? entry(j, c) : 0.0f;
+                xv[k] = x;
+                if (c < a.C) ss[0] = __fmaf_rn(x, x, ss[0]);
+            }
+            blockSums<1>(ss, sh);
+            const float rj = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], static_cast<float>(a.C)), a.eps));
+            if (threadIdx.x == 0) rr[j] = rj;
+            float dots[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+            for (int k = 0; k < kArCache; ++k) {
+                const int c = threadIdx.x + k * 512;
+                if (c < a.C) {
+                    const float normalized = __fmul_rn(xv[k], rj);
+#pragma unroll
+                    for (int q = 0; q < kMaxQueries; ++q)
+                        if (q < a.nq) dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
+                }
+            }
+            blockSums<kMaxQueries>(dots, sh);
+            if (threadIdx.x == 0)
+#pragma unroll
+                for (int q = 0; q < kMaxQueries; ++q)
+                    if (q < a.nq) wts[q][j] = __fmul_rn(dots[q], queryScale(a.C));
+        }
+        __syncthreads();
+        if (threadIdx.x < a.nq) {
+            float* l = wts[threadIdx.x];
+            float m = -INFINITY, d = 0.0f;
+            for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+            for (int j = 0; j < n; ++j) d = __fadd_rn(d, expf(l[j] - m));
+            for (int j = 0; j < n; ++j) l[j] = __fdiv_rn(expf(l[j] - m), d);
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kArCache; ++k) {
+            const int c = threadIdx.x + k * 512;
+            if (c >= a.C) break;
+            float h[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+            for (int j = 0; j < n; ++j) {
+                const float z = __fmul_rn(entry(j, c), rr[j]);
+#pragma unroll
+                for (int q = 0; q < kMaxQueries; ++q)
+                    if (q < a.nq) h[q] = __fmaf_rn(wts[q][j], z, h[q]);
+            }
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q) {
+                if (q >= a.nq) break;
+                float* out = a.out + (static_cast<size_t>(q) * a.rows + row) * a.C;
+#pragma unroll
+                for (int copy = 0; copy < Copies; ++copy)
+                    out[static_cast<size_t>(copy) * a.rows * a.C + c] = h[q];
+            }
+        }
+        return;
+    }
     for (int j = 0; j < n; ++j) {
         float ss[1] = {0.0f};
         for (int c = threadIdx.x; c < a.C; c += blockDim.x) {
@@ -141,6 +204,64 @@ __device__ void messages(const uint16_t* __restrict__ bank0, const uint16_t* __r
     const uint16_t* banks[2] = {bank0 + row * c, bank1 + row * c};
     const float* role_queries = role == 0 || role == 3 ? qm : qkv;
     const int odd = role == 3 || role == 2;
+    constexpr int kMsgCache = 9;
+    if (c <= kMsgCache * 256) {
+        float x0[kMsgCache], x1[kMsgCache];
+        float ss[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < kMsgCache; ++k) {
+            const int i = threadIdx.x + k * 256;
+            if (i < c) {
+                const float b0 = bf(banks[0][i]), b1 = bf(banks[1][i]);
+                x0[k] = b0;
+                x1[k] = b1;
+                ss[0] = __fmaf_rn(b0, b0, ss[0]);
+                ss[1] = __fmaf_rn(b1, b1, ss[1]);
+            }
+        }
+        blockSums<2>(ss, sh);
+        if (threadIdx.x == 0) {
+            inv[0] = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], static_cast<float>(c)), eps));
+            inv[1] = rsqrtf(__fadd_rn(__fdiv_rn(ss[1], static_cast<float>(c)), eps));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kMsgCache; ++k) {
+            const int i = threadIdx.x + k * 256;
+            if (i < c) {
+                x0[k] = __fmul_rn(x0[k], inv[0]);
+                x1[k] = __fmul_rn(x1[k], inv[1]);
+            }
+        }
+        for (int j = 0; j < core_layers; ++j) {
+            const float* query = role_queries + static_cast<size_t>(2 * j + odd) * c;
+            float dots[2] = {0.0f, 0.0f};
+#pragma unroll
+            for (int k = 0; k < kMsgCache; ++k) {
+                const int i = threadIdx.x + k * 256;
+                if (i < c) {
+                    const float q = query[i];
+                    dots[0] = __fmaf_rn(q, x0[k], dots[0]);
+                    dots[1] = __fmaf_rn(q, x1[k], dots[1]);
+                }
+            }
+            blockSums<2>(dots, sh);
+            if (threadIdx.x == 0)
+                softmax2(__fmul_rn(dots[0], queryScale(c)), __fmul_rn(dots[1], queryScale(c)), w);
+            __syncthreads();
+            // Plane-major [core][role][rows][c]: the gates read each role's rows as one contiguous plane.
+            float* dst = out + ((static_cast<size_t>(j) * 4 + role) * rows + row) * static_cast<size_t>(c);
+#pragma unroll
+            for (int k = 0; k < kMsgCache; ++k) {
+                const int i = threadIdx.x + k * 256;
+                if (i < c) {
+                    const float m0 = __fmul_rn(w[0], x0[k]), m1 = __fmul_rn(w[1], x1[k]);
+                    dst[i] = __fadd_rn(m0, m1);
+                }
+            }
+        }
+        return;
+    }
     float ss[2] = {0.0f, 0.0f};
     for (int i = threadIdx.x; i < c; i += blockDim.x) {
         const float x0 = bf(banks[0][i]), x1 = bf(banks[1][i]);
@@ -257,12 +378,44 @@ __device__ __forceinline__ float2 gateNorms(const float* h, const float* m, int 
 
 __device__ void gatePrepare(const float* __restrict__ h, const float* __restrict__ m,
                             uint16_t* __restrict__ prepared, int c, float eps) {
+    constexpr int kPrepCache = 9;
     __shared__ float sh[2 * 32];
     const size_t row = blockIdx.x;
     const float* hr = h + row * c;
     const float* mr = m + row * c;
-    const float2 inv = gateNorms(hr, mr, c, eps, sh);
     uint16_t* dst = prepared + row * (2 * c);
+    if (c <= kPrepCache * 256) {
+        __shared__ float2 inv;
+        float hv[kPrepCache], mv[kPrepCache];
+        float ss[2] = {0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < kPrepCache; ++k) {
+            const int i = threadIdx.x + k * 256;
+            if (i < c) {
+                const float xh = hr[i], xm = mr[i];
+                hv[k] = xh;
+                mv[k] = xm;
+                ss[0] = __fmaf_rn(xh, xh, ss[0]);
+                ss[1] = __fmaf_rn(xm, xm, ss[1]);
+            }
+        }
+        blockSums<2>(ss, sh);
+        if (threadIdx.x == 0) {
+            inv.x = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], static_cast<float>(c)), eps));
+            inv.y = rsqrtf(__fadd_rn(__fdiv_rn(ss[1], static_cast<float>(c)), eps));
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < kPrepCache; ++k) {
+            const int i = threadIdx.x + k * 256;
+            if (i < c) {
+                dst[i] = tobf(__fmul_rn(hv[k], inv.x));
+                dst[c + i] = tobf(__fmul_rn(mv[k], inv.y));
+            }
+        }
+        return;
+    }
+    const float2 inv = gateNorms(hr, mr, c, eps, sh);
     for (int i = threadIdx.x; i < c; i += blockDim.x) {
         dst[i] = tobf(__fmul_rn(hr[i], inv.x));
         dst[c + i] = tobf(__fmul_rn(mr[i], inv.y));

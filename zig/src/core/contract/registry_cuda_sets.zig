@@ -63,6 +63,9 @@ pub const cuda_sets = [_]CudaSet{
     } ++ @import("inkling2_cuda_records.zig").cuda_132 ++ @import("experts_bf16_records.zig").cuda_132) },
     .{ .release = .{ .major = 13, .minor = 3 }, .usage = &(@import("inkling2_cuda_records.zig").cuda_133 ++ @import("experts_bf16_records.zig").cuda_133) },
     .{ .release = .{ .major = 13, .minor = 4 }, .usage = &([_]Override{
+        .{ .name = "inkling2_loop_math tf_ink2_loop_ar", .usage = .{ .{ .regs = 32, .static = 656, .bound = 512 }, .{ .regs = 39, .static = 656, .bound = 512 }, .{ .regs = 39, .static = 656, .bound = 512 }, .{ .regs = 40, .static = 656, .bound = 512 }, .{ .regs = 40, .static = 656, .bound = 512 } } },
+        .{ .name = "inkling2_loop_math tf_ink2_loop_messages", .usage = .{ .{ .regs = 48, .static = 272, .bound = 256 }, .{ .regs = 48, .static = 272, .bound = 256 }, .{ .regs = 48, .static = 272, .bound = 256 }, .{ .regs = 58, .static = 272, .bound = 256 }, .{ .regs = 58, .static = 272, .bound = 256 } } },
+        .{ .name = "inkling2_loop_math tf_ink2_loop_gate_prepare", .usage = .{ .{ .regs = 46, .static = 272, .bound = 256 }, .{ .regs = 46, .static = 272, .bound = 256 }, .{ .regs = 46, .static = 272, .bound = 256 }, .{ .regs = 40, .static = 272, .bound = 256 }, .{ .regs = 40, .static = 272, .bound = 256 } } },
         .{ .name = "inkling2_loop_math tf_ink2_loop_gate_down_prepared", .usage = .{ .{ .regs = 22, .static = 256, .bound = 256 }, .{ .regs = 22, .static = 256, .bound = 256 }, .{ .regs = 22, .static = 256, .bound = 256 }, .{ .regs = 26, .static = 256, .bound = 256 }, .{ .regs = 26, .static = 256, .bound = 256 } } },
     } ++ @import("inkling2_attn_records.zig").cuda_134 ++ @import("inkling2_ops_records.zig").cuda_134 ++ @import("inkling2_dspark_records.zig").nvcc_134 ++ @import("inkling2_dflash2_records.zig").nvcc_134) },
 };

@@ -187,8 +187,9 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix(const MixArgs a) {
     }
 }
 
-// Wide calls (prompt chunks, wide verifies): the block-by-block mix, which hides its loads behind other rows.
+// Wide calls (prompt chunks, wide verifies): register-cached when C <= 2560 (2 global passes vs 6-8), bit-identical.
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs a) {
+    constexpr int kRowCache = 5;
     __shared__ float sh[32 * (1 + kMaxQueries)];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
@@ -199,6 +200,84 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_mix_rows(const MixArgs
         return a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * C + c])
                               : static_cast<const float*>(a.partial)[row * C + c];
     };
+    if (C <= kRowCache * 512) {
+        if (a.query) {
+            const float inv_sqrt_c = rsqrtf(static_cast<float>(C));
+            for (int j = 0; j < n; ++j) {
+                float xv[kRowCache];
+                float ss[1] = {0.0f};
+#pragma unroll
+                for (int k = 0; k < kRowCache; ++k) {
+                    const int c = threadIdx.x + k * 512;
+                    const float x = c < C ? entry(j, c) : 0.0f;
+                    xv[k] = x;
+                    if (c < C) ss[0] += x * x;
+                }
+                blockSums<1>(ss, sh);
+                const float rj = rsqrtf(ss[0] / C + 1e-6f);
+                if (threadIdx.x == 0) rr[j] = rj;
+                float dots[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+                for (int k = 0; k < kRowCache; ++k) {
+                    const int c = threadIdx.x + k * 512;
+                    if (c < C) {
+                        const float normalized = xv[k] * rj;
+                        for (int q = 0; q < a.nq; ++q)
+                            dots[q] += a.query[static_cast<size_t>(q) * C + c] * normalized;
+                    }
+                }
+                blockSums<kMaxQueries>(dots, sh);
+                if (threadIdx.x == 0)
+                    for (int q = 0; q < a.nq; ++q) wts[q][j] = dots[q] * inv_sqrt_c;
+            }
+            __syncthreads();
+            if (threadIdx.x < a.nq) {
+                float* l = wts[threadIdx.x];
+                float m = -INFINITY, t = 0.0f;
+                for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+                for (int j = 0; j < n; ++j) t += expf(l[j] - m);
+                for (int j = 0; j < n; ++j) l[j] = expf(l[j] - m) / t;
+            }
+            __syncthreads();
+        }
+        float s[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+        float hc[kMaxQueries][kRowCache];
+#pragma unroll
+        for (int k = 0; k < kRowCache; ++k) {
+            const int c = threadIdx.x + k * 512;
+            float h[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+            if (c < C) {
+                if (a.query) {
+                    for (int j = 0; j < n; ++j) {
+                        const float z = entry(j, c) * rr[j];
+#pragma unroll
+                        for (int q = 0; q < kMaxQueries; ++q)
+                            if (q < a.nq) h[q] += wts[q][j] * z;
+                    }
+                } else {
+                    h[0] = entry(a.n_blocks, c);
+                }
+            }
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q) {
+                if (c < C && q < a.nq) s[q] += h[q] * h[q];
+                hc[q][k] = h[q];
+            }
+        }
+        blockSums<kMaxQueries>(s, sh);
+#pragma unroll
+        for (int q = 0; q < kMaxQueries; ++q) {
+            if (q >= a.nq) break;
+            const float r = rsqrtf(s[q] / C + a.eps);
+            uint16_t* o = a.out + (static_cast<size_t>(q) * a.rows + row) * C;
+#pragma unroll
+            for (int k = 0; k < kRowCache; ++k) {
+                const int c = threadIdx.x + k * 512;
+                if (c < C) o[c] = tobf(bf(a.norm[q][c]) * (hc[q][k] * r));
+            }
+        }
+        return;
+    }
     if (a.query) {
         for (int j = 0; j < n; ++j) {
             float ss[1] = {0.0f};
@@ -395,22 +474,42 @@ __device__ __forceinline__ void ink2Conv(const ConvArgs& a) {
     const int t0 = sg.x + r0, t1 = sg.x + min(sg.y, r0 + 32), end = sg.x + sg.y;
     float h0 = r0 == 0 ? state[c] : input(t0 - 3), h1 = r0 == 0 ? state[C + c] : input(t0 - 2);
     float h2 = r0 == 0 ? state[2 * C + c] : input(t0 - 1);
+    float w0 = 0.0f, w1 = 0.0f, w2 = 0.0f, w3 = 0.0f;
+    if (a.dyn) {
+        w0 = bf(__ldg(&a.w[c]));
+        w1 = bf(__ldg(&a.w[C + c]));
+        w2 = bf(__ldg(&a.w[2 * C + c]));
+        w3 = bf(__ldg(&a.w[3 * C + c]));
+    } else {
+        const uint16_t* wp = a.w + static_cast<size_t>(c) * kConvTaps;
+        if ((reinterpret_cast<uintptr_t>(a.w) & 7u) == 0u) {
+            const uint2 wv = __ldg(reinterpret_cast<const uint2*>(wp));
+            w0 = bf(static_cast<uint16_t>(wv.x & 0xffffu));
+            w1 = bf(static_cast<uint16_t>(wv.x >> 16));
+            w2 = bf(static_cast<uint16_t>(wv.y & 0xffffu));
+            w3 = bf(static_cast<uint16_t>(wv.y >> 16));
+        } else {
+            w0 = bf(__ldg(&wp[0]));
+            w1 = bf(__ldg(&wp[1]));
+            w2 = bf(__ldg(&wp[2]));
+            w3 = bf(__ldg(&wp[3]));
+        }
+    }
     for (int t = t0; t < t1; ++t) {
         const size_t at = static_cast<size_t>(t) * C + c;
         const float x = input(t);
         float y;
         if (a.hist) a.hist[at] = x;
         if (a.dyn) {
-            const float* d = a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps;
-            y = (bf(a.w[c]) + d[0]) * x + (bf(a.w[C + c]) + d[1]) * h2;
-            y += (bf(a.w[2 * C + c]) + d[2]) * h1;
-            y += (bf(a.w[3 * C + c]) + d[3]) * h0;
+            const float4 dv = __ldg(reinterpret_cast<const float4*>(a.dyn + (static_cast<size_t>(t) * a.heads + hd) * kConvTaps));
+            y = (w0 + dv.x) * x + (w1 + dv.y) * h2;
+            y += (w2 + dv.z) * h1;
+            y += (w3 + dv.w) * h0;
             y = (y + x) / 3.0f;
         } else {
-            const uint16_t* w = a.w + static_cast<size_t>(c) * kConvTaps;
-            y = bf(w[0]) * h0 + bf(w[1]) * h1;
-            y += bf(w[2]) * h2;
-            y += bf(w[3]) * x;
+            y = w0 * h0 + w1 * h1;
+            y += w2 * h2;
+            y += w3 * x;
             y = (y + x) / 2.2360679774997896f;
         }
         if (a.mode == 0) a.out[at] = tobf(y);

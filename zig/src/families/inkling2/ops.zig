@@ -66,6 +66,7 @@ pub const Kernels = struct {
     rowdot_tiles_bf16: ?cuda.Function,
     rowdot_cap: ?cuda.Function,
     rowdot_tiles_cap: ?cuda.Function,
+    rowdot_tiles_cap16: ?cuda.Function,
     rowdot_vec: ?cuda.Function,
     stable_decode_arithmetic: bool,
     prompt_tail: cuda.Function,
@@ -107,6 +108,7 @@ pub const Kernels = struct {
                 null,
             .rowdot_cap = rows_mod.function("tf_ink2_rowdot_cap") catch null,
             .rowdot_tiles_cap = rows_mod.function("tf_ink2_rowdot_tiles_cap") catch null,
+            .rowdot_tiles_cap16 = if (rowdot_mma) rows_mod.function("tf_ink2_rowdot_tiles_cap16") catch null else null,
             .rowdot_vec = rows_mod.function("tf_ink2_rowdot_vec") catch null,
             .prompt_tail = try rows_mod.function("tf_ink2_prompt_tail"),
             .embed = try mod.function("tf_ink2_embed"),
@@ -190,6 +192,16 @@ pub fn unembedCap(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, r
         }
         const tiled_from: usize = if (decode) 2 else 32;
         if (rows >= tiled_from and (x | w) % 16 == 0 and c % 16 == 0) {
+            if (rows <= 16 and c % 64 == 0) {
+                if (k.rowdot_tiles_cap16) |f| {
+                    var a: cuda.Args = .{};
+                    for ([_]u64{ x, w, out }) |v| a.add(v);
+                    for ([_]i32{ int(rows), int(j), int(c), 0 }) |v| a.add(v);
+                    a.add(cap);
+                    try go(f, s, .{ .x = 1, .y = @intCast((j + 63) / 64) }, 128, &a);
+                    return true;
+                }
+            }
             if (k.rowdot_tiles_cap) |f| {
                 var a: cuda.Args = .{};
                 for ([_]u64{ x, w, out }) |v| a.add(v);
