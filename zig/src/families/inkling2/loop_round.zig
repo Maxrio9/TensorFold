@@ -7,6 +7,7 @@ const logits = @import("loop_logits.zig");
 const attention = @import("kernels.zig");
 const modelopt = @import("modelopt.zig");
 const exl3_experts = @import("loop_exl3_experts.zig");
+const loop_bf16x = @import("loop_bf16x.zig");
 const loop_math = @import("loop_math_cuda.zig");
 const engine = @import("loop_engine.zig");
 const Model = engine.Model;
@@ -528,20 +529,26 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         try m.copy(s, m.loopcd.pair_hidden, hidden, heads * h * 2);
         const ref_logits = m.s.logits + @as(u64, heads) * c.unpadded_vocab * 4;
         const n_head_rows = 2 * heads;
-        const capped = try ops.unembedCap(&k.glue, s, m.loopcd.pair_hidden, m.w.unembed, m.s.logits, n_head_rows, c.unpadded_vocab, h, shape.decode, c.logit_cap);
+        const capped = if (m.w.unembed_x) |w_x| blk: {
+            try loop_bf16x.headChunked(&k.glue.headx, s, w_x, m.loopcd.pair_hidden, h, n_head_rows, m.s.logits, c.logit_cap, .capped, 0);
+            break :blk true;
+        } else try ops.unembedCap(&k.glue, s, m.loopcd.pair_hidden, m.w.unembed, m.s.logits, n_head_rows, c.unpadded_vocab, h, shape.decode, c.logit_cap);
         if (!capped) {
             try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, n_head_rows * c.unpadded_vocab);
             try ops.softcap(&k.glue, s, m.s.logits, n_head_rows * c.unpadded_vocab, c.logit_cap);
         }
         return m.loopcd.applyRef(k, s, m.s.logits, ref_logits, heads, c.unpadded_vocab);
     }
-    if (shape.lazy_k != 0) return m.lazy_head.?.forward(s, hidden, m.w.unembed, heads, m.s.logits, shape.lazy_k);
+    if (shape.lazy_k != 0) return m.lazy_head.?.forwardWithX(s, hidden, m.w.unembed, m.w.unembed_x, heads, m.s.logits, shape.lazy_k);
     const fp8 = if (m.fp8_head) if (m.lazy_head) |*head| head.row_map == 0 and head.weight.n == c.unpadded_vocab and head.weight.k == h else false else false;
     var capped = false;
     if (fp8) {
         // Opt-in and lossy: half the head's bytes. The codes keep the vocabulary order (no hot-vocabulary map).
         const head = &m.lazy_head.?;
         try head.lane.matmulOut(s, hidden, h, heads, head.weight, m.s.logits, .f32, 0);
+    } else if (m.w.unembed_x) |w_x| {
+        try loop_bf16x.headChunked(&k.glue.headx, s, w_x, hidden, h, heads, m.s.logits, c.logit_cap, .capped, 0);
+        capped = true;
     } else capped = try ops.unembedCap(&k.glue, s, hidden, m.w.unembed, m.s.logits, heads, c.unpadded_vocab, h, shape.decode, c.logit_cap);
     if (!capped) {
         try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);

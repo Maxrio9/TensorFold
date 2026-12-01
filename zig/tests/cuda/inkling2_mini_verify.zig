@@ -537,7 +537,7 @@ pub fn releaseFidelity(gpu: check.Gpu, mode: FidelityMode, model: []const u8, dr
             });
             if (o.model.lazy_head) |*head| {
                 // The greedy head only defines candidate scores. Compare its winner against the dense distribution.
-                try head.forward(o.stream, o.model.s.hidden, o.weights.unembed, width, live.ptr, 1);
+                try head.forwardWithX(o.stream, o.model.s.hidden, o.weights.unembed, o.weights.unembed_x, width, live.ptr, 1);
                 try o.stream.synchronize();
                 try live.download(0, std.mem.sliceAsBytes(other));
                 for (0..width) |j| {

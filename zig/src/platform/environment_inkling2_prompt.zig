@@ -9,4 +9,5 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_PROMPT_FP8_WIDEN", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_120 and sm_121; use native paired BF16 widening in Mini FP8 prompt attention)" },
     .{ .name = "TF_INKLING2_LOOP_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; fuse Mini prompt loop gates with BF16 tensor cores)" },
     .{ .name = "TF_INKLING2_LOOP_TC_R1", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; uncap LOOP_TC gate CTA registers at one CTA per SM)" },
+    .{ .name = "TF_INKLING2_HEAD_BF16X", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; store Mini EXL3 target head in lossless 12-bit bf16x)" },
 };

@@ -7,6 +7,7 @@ const plan_ = @import("plan.zig");
 const modelopt = @import("modelopt.zig");
 const pack = @import("pack_weights.zig");
 const embed_name = "model.llm.embed.weight";
+pub const unembed_name = "model.llm.unembed.weight";
 
 pub const Controller = struct {
     down: u64,
@@ -55,6 +56,7 @@ pub const Weights = struct {
     embed_norm: u64 = 0,
     norm: u64 = 0,
     unembed: u64 = 0,
+    unembed_x: ?@import("loop_bf16x.zig").Bf16x = null,
     output_query: u64 = 0,
     attn_queries: []u64 = &.{},
     mlp_queries: []u64 = &.{},
@@ -63,6 +65,15 @@ pub const Weights = struct {
     layers: []Layer = &.{},
     buffers: std.ArrayList(cuda.DeviceBuffer) = .empty,
     bytes: usize = 0,
+
+    pub fn uploadAt(w: *const Weights, ptr: u64, bytes: []const u8) !void {
+        for (w.buffers.items) |buf| {
+            if (ptr >= buf.ptr and ptr + bytes.len <= buf.ptr + buf.len) {
+                return buf.upload(ptr - buf.ptr, bytes);
+            }
+        }
+        return error.InvalidDeviceAddress;
+    }
 
     pub fn deinit(w: *Weights) void {
         if (w.host_embed) |*embed| embed.free();

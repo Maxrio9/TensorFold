@@ -14,6 +14,7 @@ const draft_runtime = @import("loop_drafter.zig");
 const dflash_weights = @import("dflash2_weights.zig");
 const vision = @import("mini_vision.zig");
 const lazy_head = @import("loop_lazy_head.zig");
+const bf16x = @import("loop_bf16x.zig");
 const pages = @import("loop_pages.zig");
 
 pub const model_type = "inkling2_loop";
@@ -284,6 +285,25 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, ctx: *const cuda.Context, dir: [
     errdefer if (lazy) |*head| head.deinit();
     var dw = if (drafter) |src| try src.load(gpa, io, ctx.d, &c, &ck, stream, w.unembed, if (lazy) |head| head.weight else null) else null;
     errdefer if (dw) |*d| d.deinit();
+    try stream.synchronize();
+    const stable_arith = try @import("sys").environment.read(bool, "TF_INKLING2_DECODE_STABLE_ARITHMETIC", false);
+    const drafter_bf16_head = dw != null and (dw.? != .dflash2 or dw.?.dflash2.base == null);
+    if (c.exl3 and sm >= 80 and c.text.hidden % (32 * bf16x.tc) == 0 and c.text.logit_cap > 0 and bf16x.on() and !stable_arith and !drafter_bf16_head) {
+        const unembed_t = try ck.expect(weights.unembed_name, .bf16, &.{ c.text.vocab, c.text.hidden });
+        const n_elem = @as(usize, c.text.unpadded_vocab) * c.text.hidden;
+        const src_u16 = try gpa.alloc(u16, n_elem);
+        defer gpa.free(src_u16);
+        @memcpy(std.mem.sliceAsBytes(src_u16), unembed_t.bytes[0 .. n_elem * 2]);
+        const coded = try bf16x.pack(gpa, src_u16, c.text.unpadded_vocab, c.text.hidden);
+        defer gpa.free(coded.bytes);
+        if (coded.info.bytes <= @as(usize, c.text.vocab) * c.text.hidden * 2) {
+            try w.uploadAt(w.unembed, coded.bytes);
+            var info = coded.info;
+            info.ptr = w.unembed;
+            w.unembed_x = info;
+            std.log.info("inkling2 bf16x head: {d} bytes ({d}/{d} raw tiles)", .{ info.bytes, info.raw, info.tiles });
+        }
+    }
     ck.release();
     const mapped_bytes = if (w.host_embed) |embed| embed.bytes.len else 0;
     const shared_host_bytes = if (unified) mapped_bytes else 0;

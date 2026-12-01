@@ -86,6 +86,7 @@ pub const Kernels = struct {
     put_words: cuda.Function,
     rewind: cuda.Function,
     race1: cuda.Function,
+    headx: @import("loop_bf16x.zig").Fns,
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
@@ -127,6 +128,7 @@ pub const Kernels = struct {
             .put_words = try mod.function("tf_ink2_put_words"),
             .rewind = try mod.function("tf_ink2_conv_rewind"),
             .race1 = try mod.function("tf_ink2_race1"),
+            .headx = try @import("loop_bf16x.zig").load(mod),
         };
     }
 
@@ -217,7 +219,6 @@ pub fn unembedCap(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, r
 }
 
 fn rowdotWithTiles(k: *const Kernels, s: cuda.Stream, x: u64, w: u64, out: u64, rows: usize, j: usize, c: usize, out_bf16: bool, sigmoid: bool, tiled_from: usize) !void {
-
     var a: cuda.Args = .{};
     for ([_]u64{ x, w, out }) |v| a.add(v);
     if (rows >= tiled_from and (x | w) % 16 == 0 and c % (if (k.rowdot_mma) @as(usize, 16) else 128) == 0) {

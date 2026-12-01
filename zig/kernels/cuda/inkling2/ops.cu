@@ -553,6 +553,7 @@ extern "C" __global__ void tf_ink2_softcap(float* __restrict__ x, long long n, f
     const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i < n) x[i] = logitCap(x[i], cap);
 }
+#include "bf16x.cuh"
 #include "decode_head.cuh"
 
 namespace ink2o {
@@ -694,4 +695,29 @@ struct Ink2Words {
 extern "C" __global__ void tf_ink2_put_words(unsigned* __restrict__ dst, int n, const Ink2Words words) {
     const int i = threadIdx.x;
     if (i < n) dst[i] = words.w[i];
+}
+
+// Target head on pico's lossless 12-bit bf16x weights (TF_INKLING2_HEAD_BF16X, inkling2/bf16x.cuh).
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_headx_1_2_4(
+    const uint16_t* __restrict__ x, int ldx, int M, const uint8_t* __restrict__ w, long long T, int KT, int N8, int N,
+    float* __restrict__ out, float cap, int mode, __nv_bfloat16* __restrict__ out16) {
+    ink2x::head<1, 2, 4>(x, ldx, M, w, T, KT, N8, N, out, cap, mode, out16);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_headx_2_2_4(
+    const uint16_t* __restrict__ x, int ldx, int M, const uint8_t* __restrict__ w, long long T, int KT, int N8, int N,
+    float* __restrict__ out, float cap, int mode, __nv_bfloat16* __restrict__ out16) {
+    ink2x::head<2, 2, 4>(x, ldx, M, w, T, KT, N8, N, out, cap, mode, out16);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_headx_3_2_4(
+    const uint16_t* __restrict__ x, int ldx, int M, const uint8_t* __restrict__ w, long long T, int KT, int N8, int N,
+    float* __restrict__ out, float cap, int mode, __nv_bfloat16* __restrict__ out16) {
+    ink2x::head<3, 2, 4>(x, ldx, M, w, T, KT, N8, N, out, cap, mode, out16);
+}
+
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_headx_4_2_4(
+    const uint16_t* __restrict__ x, int ldx, int M, const uint8_t* __restrict__ w, long long T, int KT, int N8, int N,
+    float* __restrict__ out, float cap, int mode, __nv_bfloat16* __restrict__ out16) {
+    ink2x::head<4, 2, 4>(x, ldx, M, w, T, KT, N8, N, out, cap, mode, out16);
 }

@@ -3,6 +3,7 @@
 // Copyright 2026 MiaAI-Lab
 const std = @import("std");
 const cuda = @import("cuda");
+const bf16x = @import("loop_bf16x.zig");
 
 pub const max_rows = 128;
 const candidates = 256;
@@ -161,7 +162,7 @@ pub const Head = struct {
     mod: cuda.Module,
     lane: cuda.qmmf.Lane,
     weight: cuda.qmmf.Weight,
-    funcs: [6]cuda.Function,
+    funcs: [7]cuda.Function,
     device: Device,
     cap: f32,
     row_map: u64,
@@ -218,6 +219,7 @@ pub const Head = struct {
                 try mod.function("tf_ink2_lazy_exact"),
                 try mod.function("tf_ink2_lazy_floor_topk"),
                 try mod.function("tf_ink2_lazy_floor_merge"),
+                try mod.function("tf_ink2_lazy_exact_x"),
             },
         };
     }
@@ -230,6 +232,10 @@ pub const Head = struct {
 
     /// Every retained logit has the dense head's exact value. K=1 uses the FP32 greedy cutoff.
     pub fn forward(head: *const Head, s: cuda.Stream, x: u64, weights: u64, rows: usize, logits: u64, top_k: u8) !void {
+        return head.forwardWithX(s, x, weights, null, rows, logits, top_k);
+    }
+
+    pub fn forwardWithX(head: *const Head, s: cuda.Stream, x: u64, weights: u64, unembed_x: ?bf16x.Bf16x, rows: usize, logits: u64, top_k: u8) !void {
         if (rows == 0 or rows > max_rows or top_k == 0 or top_k > max_top_k) return error.Inkling2FP8HeadShape;
         const d = head.device;
         const n = int(head.weight.n);
@@ -271,10 +277,21 @@ pub const Head = struct {
         a.add(head.row_map);
         try go(head.funcs[2], s, 96, rows, &a);
         a = .{};
-        for ([_]u64{ x, weights, logits, d.counts, d.picks }) |p| a.add(p);
-        for ([_]i32{ int(limit), n, k }) |value| a.add(value);
-        a.add(head.cap);
-        try go(head.funcs[3], s, @max(32, 256 / rows), rows, &a);
+        if (unembed_x) |w_x| {
+            a.add(x);
+            a.add(w_x.ptr);
+            a.add(@as(i64, @intCast(w_x.tiles)));
+            a.add(int(w_x.k / 32));
+            for ([_]u64{ logits, d.counts, d.picks }) |p| a.add(p);
+            for ([_]i32{ int(limit), n, k }) |value| a.add(value);
+            a.add(head.cap);
+            try go(head.funcs[6], s, @max(32, 256 / rows), rows, &a);
+        } else {
+            for ([_]u64{ x, weights, logits, d.counts, d.picks }) |p| a.add(p);
+            for ([_]i32{ int(limit), n, k }) |value| a.add(value);
+            a.add(head.cap);
+            try go(head.funcs[3], s, @max(32, 256 / rows), rows, &a);
+        }
     }
 };
 

@@ -642,4 +642,5 @@ License, Version 2.0):
 | Feature / port | Source | License |
 |---|---|---|
 | Prompt loop-gate coefficient/inverse compression & BF16 Tensor Core fusion (`LOOP_TC`, `LOOP_TC_R1` in `loop_math.cu`) | MiaAI-Lab patches 0035, 0037, 0048 | Apache-2.0 |
+| Lossless 12-bit `bf16x` target head compression (`TF_INKLING2_HEAD_BF16X` in `bf16x.cuh`, `loop_bf16x.zig`) | MiaAI-Lab patch 0042 (Apache-2.0); `bf16x` format and tile reader (`raw_off`, `mad_imm`, `dec`, `ldg`) follow pico by Andy Shu (`engine/kernels/gemv16.cu`, [LICENSES/pico-MIT.txt](LICENSES/pico-MIT.txt)) | Apache-2.0 / MIT |
 

@@ -300,3 +300,31 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_exact(
         if (lane == 0) out[v] = logitCap(bfr(dot), cap);
     }
 }
+
+// Same shortlist exact dot and BF16-rounded softcap over pico's coded bf16x head (ink2x::lane16 bijection).
+extern "C" __global__ void __launch_bounds__(256) tf_ink2_lazy_exact_x(
+    const uint16_t* __restrict__ x, const uint8_t* __restrict__ weights, long long T, int KT, float* __restrict__ logits,
+    const int* __restrict__ counts, const int* __restrict__ picks, int limit, int vocab, int k, float cap) {
+    const int row = blockIdx.y, lane = threadIdx.x & 31, n = counts[row];
+    const int* ids = picks + static_cast<size_t>(row) * limit;
+    const bool full = n <= 0 || n > limit;
+    const uint16_t* xr = x + static_cast<size_t>(row) * k;
+    float* out = logits + static_cast<size_t>(row) * vocab;
+    const int t = (lane & 7) >> 1;
+    const int j = ((lane >> 4) << 2) | ((lane & 8) >> 2) | (lane & 1);
+    const unsigned shift = static_cast<unsigned>((j & 1) * 16);
+    for (int i = blockIdx.x * 8 + (threadIdx.x >> 5); i < (full ? vocab : n); i += gridDim.x * 8) {
+        const int v = full ? i : ids[i];
+        const size_t row_tile = static_cast<size_t>(v >> 3) * KT;
+        const int l = ((v & 7) << 2) | t;
+        float dot = 0.0f;
+        for (int p = 0; p < KT; ++p) {
+            const uint4 packed = ink2x::lane16(weights, static_cast<size_t>(T), row_tile + p, l);
+            const uint32_t word = (j & 2) ? ((j & 4) ? packed.w : packed.y) : ((j & 4) ? packed.z : packed.x);
+            const uint16_t wv = static_cast<uint16_t>((word >> shift) & 0xFFFFu);
+            dot += bf(xr[p * 32 + lane]) * bf(wv);
+        }
+        dot = warpSum(dot);
+        if (lane == 0) out[v] = logitCap(bfr(dot), cap);
+    }
+}
