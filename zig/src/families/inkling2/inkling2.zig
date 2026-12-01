@@ -15,6 +15,7 @@ pub const loop_model = @import("loop_model.zig");
 pub const loop_pages = @import("loop_pages.zig");
 pub const lazy_head = @import("loop_lazy_head.zig");
 pub const loop_bf16x = @import("loop_bf16x.zig");
+pub const loop_bv = @import("loop_bv.zig");
 pub const loop_math_cuda = @import("loop_math_cuda.zig");
 pub const native = @import("cuda_native.zig");
 pub const capacity = @import("cuda_capacity.zig");
@@ -37,6 +38,7 @@ test {
     _ = loop_model;
     _ = lazy_head;
     _ = loop_bf16x;
+    _ = loop_bv;
     _ = loop_exl3_experts;
     _ = loop_logits;
     _ = @import("pack_weights.zig");

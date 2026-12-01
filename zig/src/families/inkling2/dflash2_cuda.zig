@@ -22,7 +22,7 @@ fn radixCheck() bool {
     return @import("sys").environment.read(bool, "TF_INKLING2_DFLASH2_RADIX_CHECK", false) catch false;
 }
 
-pub const Proposal = struct { slot: usize, pending: u32, n: usize, rule: ?u64 };
+pub const Proposal = struct { slot: usize, pending: u32, n: usize, rule: ?u64, bv_rule: ?Rule = null, bv_export: bool = false, bv_keyed: bool = false };
 
 const PtrBatch = extern struct { k: [max_batch]u64, v: [max_batch]u64 };
 const Inputs = extern struct {
@@ -138,7 +138,7 @@ pub fn scratchBytes(rows_per_pass: usize, bf16_head: bool) usize {
 // A single proposal reuses the start of the batch staging area.
 const SingleInputs = extern struct { walk: [block]u32, position: i32 };
 const Single = struct { slot: usize, rule: ?u64 };
-const Key = struct { batch: usize, n: usize, sampled: u8, single: ?Single = null };
+const Key = struct { batch: usize, n: usize, sampled: u8, bv_export: bool = false, single: ?Single = null };
 const GraphCache = cuda.graph_cache.Cache(Key);
 
 pub const Drafter = struct {
@@ -156,6 +156,7 @@ pub const Drafter = struct {
     stage_rules: cuda.Function,
     memory: cuda.DeviceBuffer,
     readback: ?cuda.HostBuffer,
+    bv_readback: ?cuda.HostBuffer = null,
     scratch: Scratch,
     ring_size: usize,
     sessions: [engine.max_slots]Session = undefined,
@@ -225,6 +226,7 @@ pub const Drafter = struct {
     pub fn deinit(d: *Drafter) void {
         if (d.single_graphs) |*g| g.deinit();
         if (d.graphs) |*g| g.deinit();
+        if (d.bv_readback) |*readback| readback.free();
         if (d.readback) |*readback| readback.free();
         for (d.sessions[0..d.count]) |*session| session.memory.free();
         if (radixCheck()) {
@@ -287,6 +289,8 @@ pub const Drafter = struct {
         }
         session.end += rows;
         session.held_len = 0;
+        session.bv_valid = false;
+        session.bv_keyed = false;
     }
 
     fn launch(f: cuda.Function, s: cuda.Stream, x: usize, y: usize, z: usize, threads: u32, args: anytype) !void {
@@ -359,6 +363,7 @@ pub const Drafter = struct {
         args.add(@as(i32, @intCast(vocab)));
         args.add(@as(f32, w_.cap));
         if (!serial) args.add(@as(i32, @intCast(key.n)));
+        args.add(if (key.bv_export) a.logits else @as(u64, 0));
         try cuda.launch.launch(d.select[@intFromBool(!serial)], .{
             .grid = .{ .x = @intCast(key.batch) },
             .block = .{ .x = 512 },
@@ -467,7 +472,7 @@ pub const Drafter = struct {
         const a = d.scratch;
         const key = if (proposals.len == 1) try d.singleInputs(s, proposals[0]) else blk: {
             var inputs: Inputs = std.mem.zeroes(Inputs);
-            const key = try d.batchInputs(proposals, &inputs);
+            const key = try d.batchInputs(s, proposals, &inputs);
             try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
             break :blk key;
         };
@@ -478,22 +483,43 @@ pub const Drafter = struct {
         if (d.readback == null) d.readback = try cuda.HostBuffer.alloc(d.memory.d, @sizeOf(@FieldType(Inputs, "walk")));
         const readback = d.readback.?;
         const result = readback.slice([block]u32)[0..proposals.len];
+        const bv_words = proposals.len * key.n * 2 * w_.top_k;
+        if (key.bv_export and d.bv_readback == null) {
+            d.bv_readback = try cuda.HostBuffer.alloc(d.memory.d, max_batch * depth * 2 * w_.top_k * 4);
+        }
         {
             errdefer {
                 cuda.copy_source.retainPinned(d.memory.d, readback, s);
                 d.readback = null;
+                if (key.bv_export) if (d.bv_readback) |bv_rb| {
+                    cuda.copy_source.retainPinned(d.memory.d, bv_rb, s);
+                    d.bv_readback = null;
+                };
             }
             try d.memory.downloadAsync(a.walk - d.memory.ptr, std.mem.sliceAsBytes(result), s.handle);
+            if (key.bv_export) {
+                try d.memory.downloadAsync(a.logits - d.memory.ptr, d.bv_readback.?.bytes[0 .. bv_words * 4], s.handle);
+            }
             try s.synchronize();
         }
+        const bv_slice = if (key.bv_export) d.bv_readback.?.slice([2 * w_.top_k]u32) else null;
         const end = key.n + 1;
         for (result) |*row| for (row[1..end]) |t| {
             if (t >= m.w.c.text.unpadded_vocab) return error.DraftNonfinite;
         };
-        for (proposals, result) |r, *row| {
+        for (proposals, result, 0..) |r, *row, idx| {
             const session = &d.sessions[r.slot];
             @memcpy(session.held[0..key.n], row[1..end]);
             session.held_len = key.n;
+            if (r.bv_export and bv_slice != null) {
+                @memcpy(session.bv_rows[0..key.n], bv_slice.?[idx * key.n ..][0..key.n]);
+                session.bv_valid = true;
+                session.bv_keyed = r.bv_keyed;
+                session.bv_end = session.end;
+            } else {
+                session.bv_valid = false;
+                session.bv_keyed = false;
+            }
         }
     }
 
@@ -505,15 +531,18 @@ pub const Drafter = struct {
         var input: SingleInputs = .{ .walk = @splat(w_.mask), .position = @intCast(end) };
         input.walk[0] = r.pending;
         try cuda.copy_source.enqueue(d.memory.d, d.scratch.inputs, std.mem.asBytes(&input), s);
-        const rule = if ((r.rule orelse 0) != 0) r.rule else null;
-        return .{ .batch = 1, .n = r.n, .sampled = @intFromBool(rule != null), .single = .{ .slot = r.slot, .rule = rule } };
+        if (r.bv_rule) |bv_rule| try cuda.copy_source.enqueue(d.memory.d, d.scratch.rules, std.mem.asBytes(&bv_rule), s);
+        const rule = if (r.bv_rule != null) d.scratch.rules else if ((r.rule orelse 0) != 0) r.rule else null;
+        return .{ .batch = 1, .n = r.n, .sampled = @intFromBool(rule != null), .bv_export = r.bv_export, .single = .{ .slot = r.slot, .rule = rule } };
     }
 
-    fn batchInputs(d: *const Drafter, proposals: []const Proposal, inputs: *Inputs) !Key {
+    fn batchInputs(d: *const Drafter, s: cuda.Stream, proposals: []const Proposal, inputs: *Inputs) !Key {
         if (proposals.len > max_batch) return error.BadDraftBatch;
         const n = proposals[0].n;
         if (n == 0 or n > depth) return error.BadDraftDepth;
         var key: Key = .{ .batch = proposals.len, .n = n, .sampled = 0 };
+        var bv_rules: [max_batch]Rule = @splat(std.mem.zeroes(Rule));
+        var any_bv = false;
         var used: std.StaticBitSet(engine.max_slots) = .empty;
         for (proposals, 0..) |r, lane| {
             if (r.slot >= d.count or used.isSet(r.slot) or r.n != n) return error.BadDraftBatch;
@@ -527,12 +556,21 @@ pub const Drafter = struct {
                 kv.k[lane] = session.k[i];
                 kv.v[lane] = session.v[i];
             }
-            const rule = r.rule orelse 0;
-            if (rule != 0) {
-                inputs.rule[lane] = rule;
+            if (r.bv_rule) |bv_rule| {
+                bv_rules[lane] = bv_rule;
+                any_bv = true;
+                inputs.rule[lane] = 0;
                 key.sampled |= @as(u8, 1) << @intCast(lane);
+            } else {
+                const rule = r.rule orelse 0;
+                if (rule != 0) {
+                    inputs.rule[lane] = rule;
+                    key.sampled |= @as(u8, 1) << @intCast(lane);
+                }
             }
+            if (r.bv_export) key.bv_export = true;
         }
+        if (any_bv) try cuda.copy_source.enqueue(d.memory.d, d.scratch.rules, std.mem.sliceAsBytes(bv_rules[0..proposals.len]), s);
         return key;
     }
 };

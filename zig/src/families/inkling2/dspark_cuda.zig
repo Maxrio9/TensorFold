@@ -94,6 +94,11 @@ pub const Session = struct {
     pending: usize = 0,
     held: [depth]u32 = undefined,
     held_len: usize = 0,
+    bv_valid: bool = false,
+    bv_keyed: bool = false,
+    bv_end: usize = 0,
+    bv_holds: u64 = 0,
+    bv_rows: [depth][2 * 16]u32 = undefined,
 
     pub const newest_bytes = h * 2;
     pub const tap_bytes = 2 * engine.window_rows * tap_stride;
@@ -159,6 +164,9 @@ pub const Session = struct {
         session.end = 0;
         session.pending = 0;
         session.held_len = 0;
+        session.bv_valid = false;
+        session.bv_keyed = false;
+        session.bv_end = 0;
     }
 };
 

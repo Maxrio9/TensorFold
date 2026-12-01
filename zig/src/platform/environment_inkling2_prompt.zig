@@ -10,4 +10,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_LOOP_TC", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; fuse Mini prompt loop gates with BF16 tensor cores)" },
     .{ .name = "TF_INKLING2_LOOP_TC_R1", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; uncap LOOP_TC gate CTA registers at one CTA per SM)" },
     .{ .name = "TF_INKLING2_HEAD_BF16X", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1 on sm_80+; store Mini EXL3 target head in lossless 12-bit bf16x)" },
+    .{ .name = "TF_INKLING2_DFLASH2_BV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; exact Block Verification for sampled DFlash2 drafts)" },
+    .{ .name = "TF_INKLING2_DFLASH2_BV_FULL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; full-vocabulary Block Verification when top_k is off)" },
+    .{ .name = "TF_INKLING2_DFLASH2_BV_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; log Block Verification vs keyed-race acceptance stats)" },
 };

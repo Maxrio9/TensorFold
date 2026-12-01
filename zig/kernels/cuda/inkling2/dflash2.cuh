@@ -112,7 +112,7 @@ __device__ __forceinline__ void ink2DfSelect(
     const Book* __restrict__ predecessor, const Book* __restrict__ successor,
     const float* __restrict__ prev_scales, const float* __restrict__ next_scales,
     unsigned* __restrict__ walk, long long* __restrict__ ids, uint16_t* __restrict__ logits,
-    int step, int vocab, float cap) {
+    unsigned* __restrict__ bv_out, int step, int vocab, float cap) {
     using namespace ink2d;
     using namespace ink2df;
     __shared__ float scores[kTop];
@@ -141,7 +141,13 @@ __device__ __forceinline__ void ink2DfSelect(
     if (lane == 0) {
         scores[candidate] = score;
         ids[candidate] = id;
-        logits[candidate] = tobf(score);
+        const uint16_t bf_score = tobf(score);
+        logits[candidate] = bf_score;
+        if (bv_out) {
+            unsigned* row = bv_out + static_cast<size_t>(step) * (2 * kTop);
+            row[candidate] = id < static_cast<unsigned>(vocab) ? id : 0xFFFFFFFFu;
+            row[kTop + candidate] = __float_as_uint(bf(bf_score));
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -156,8 +162,8 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select(
     const unsigned* __restrict__ top, const uint16_t* __restrict__ projected,
     const uint16_t* __restrict__ predecessor, const uint16_t* __restrict__ successor,
     unsigned* __restrict__ walk, long long* __restrict__ ids, uint16_t* __restrict__ logits,
-    int step, int vocab, float cap) {
-    ink2DfSelect(top, projected, predecessor, successor, nullptr, nullptr, walk, ids, logits, step, vocab, cap);
+    int step, int vocab, float cap, unsigned* __restrict__ bv_out) {
+    ink2DfSelect(top, projected, predecessor, successor, nullptr, nullptr, walk, ids, logits, bv_out, step, vocab, cap);
 }
 
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select8(
@@ -165,32 +171,34 @@ extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select8(
     const uint8_t* __restrict__ predecessor, const uint8_t* __restrict__ successor,
     const float* __restrict__ prev_scales, const float* __restrict__ next_scales,
     unsigned* __restrict__ walk, long long* __restrict__ ids, uint16_t* __restrict__ logits,
-    int step, int vocab, float cap) {
-    ink2DfSelect(top, projected, predecessor, successor, prev_scales, next_scales, walk, ids, logits, step, vocab, cap);
+    int step, int vocab, float cap, unsigned* __restrict__ bv_out) {
+    ink2DfSelect(top, projected, predecessor, successor, prev_scales, next_scales, walk, ids, logits, bv_out, step, vocab, cap);
 }
 
 template <typename Book>
 __device__ __forceinline__ void ink2DfSelectBatch(
     const unsigned* top, const uint16_t* projected, const Book* predecessor, const Book* successor,
     const float* prev_scales, const float* next_scales, unsigned* walk, long long* ids, uint16_t* logits,
-    int step, int vocab, float cap, int n) {
+    unsigned* bv_out, int step, int vocab, float cap, int n) {
     using namespace ink2df;
     const int b = blockIdx.x;
+    unsigned* bv_row = bv_out ? bv_out + static_cast<size_t>(b) * n * (2 * kTop) : nullptr;
     ink2DfSelect(top + b * n * kLogprobWords, projected + b * n * kRank, predecessor, successor,
-                 prev_scales, next_scales, walk + b * kBlock, ids + b * kTop, logits + b * kTop, step, vocab, cap);
+                 prev_scales, next_scales, walk + b * kBlock, ids + b * kTop, logits + b * kTop, bv_row, step, vocab, cap);
 }
 
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select_batch(
     const unsigned* top, const uint16_t* projected, const uint16_t* predecessor, const uint16_t* successor,
-    unsigned* walk, long long* ids, uint16_t* logits, int step, int vocab, float cap, int n) {
-    ink2DfSelectBatch(top, projected, predecessor, successor, nullptr, nullptr, walk, ids, logits, step, vocab, cap, n);
+    unsigned* walk, long long* ids, uint16_t* logits, int step, int vocab, float cap, int n,
+    unsigned* __restrict__ bv_out) {
+    ink2DfSelectBatch(top, projected, predecessor, successor, nullptr, nullptr, walk, ids, logits, bv_out, step, vocab, cap, n);
 }
 
 extern "C" __global__ void __launch_bounds__(512) tf_ink2_df_select8_batch(
     const unsigned* top, const uint16_t* projected, const uint8_t* predecessor, const uint8_t* successor,
     const float* prev_scales, const float* next_scales, unsigned* walk, long long* ids, uint16_t* logits,
-    int step, int vocab, float cap, int n) {
-    ink2DfSelectBatch(top, projected, predecessor, successor, prev_scales, next_scales, walk, ids, logits, step, vocab, cap, n);
+    int step, int vocab, float cap, int n, unsigned* __restrict__ bv_out) {
+    ink2DfSelectBatch(top, projected, predecessor, successor, prev_scales, next_scales, walk, ids, logits, bv_out, step, vocab, cap, n);
 }
 
 extern "C" __global__ void tf_ink2_df_map_top(unsigned* top, const unsigned* map, int rows, unsigned columns) {

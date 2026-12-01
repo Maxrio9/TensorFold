@@ -6,6 +6,7 @@ const lanes = @import("lanes");
 const engine = @import("loop_engine.zig");
 const ops = @import("ops.zig");
 const loop_logits = @import("loop_logits.zig");
+const bv = @import("loop_bv.zig");
 const dspark = @import("dspark_cuda.zig");
 const draft_runtime = @import("loop_drafter.zig");
 const graph = @import("loop_graphs.zig");
@@ -46,7 +47,30 @@ const Lane = struct {
     thinking_before_verify: bool = false,
     lease: kv.Lease = .{},
     cache: prefix.State = .{},
+    bv_rounds: u64 = 0,
 };
+
+const BvStats = struct {
+    windows: u64 = 0,
+    drafts: u64 = 0,
+    kept: u64 = 0,
+    sim_kept: u64 = 0,
+    e_block: f64 = 0,
+    e_chain: f64 = 0,
+    rows: u64 = 0,
+    m_keyed: f64 = 0,
+    m_best: f64 = 0,
+};
+
+const BvTail = extern struct {
+    rules: [engine.round_rows]cuda.sample.Rule,
+    law_rows: [engine.round_rows]u32,
+    full_rows: [engine.round_rows]u32,
+    full_cand: [engine.round_rows][bv.top]u32,
+    full_seed: [engine.round_rows]u64,
+};
+const bv_law_off: usize = std.mem.alignForward(usize, @sizeOf(BvTail), 256);
+const bv_bf16_off: usize = std.mem.alignForward(usize, bv_law_off + engine.round_rows * bv.law_words * 4, 256);
 
 /// The bytes a slot's lane buffers ask for: a vocabulary row of last logits and a sampling rule.
 pub fn laneAllocs(vocab: u32) [2]usize {
@@ -92,6 +116,8 @@ pub const Backend = struct {
     propose_ms: f64 = 0,
     priced_width: usize = 0,
     shared_block_streams: u32 = 0,
+    bv_readback: ?cuda.HostBuffer = null,
+    bv_stat: BvStats = .{},
 
     const be = lanes.backend;
 
@@ -215,6 +241,7 @@ pub const Backend = struct {
         for (&b.image_rows) |*slot| if (slot.*) |*rows| rows.free();
         if (b.graphs) |*g| g.deinit();
         if (b.drafter) |*d| d.deinit();
+        if (b.bv_readback) |*rb| rb.free();
         b.meta.free();
         b.logits16.free();
         b.tokens.free();
@@ -539,6 +566,113 @@ pub const Backend = struct {
         return h;
     }
 
+    const BvWindow = struct {
+        session: *dspark.Session,
+        full: bool,
+        keyed: bool,
+    };
+
+    fn bvNonce(w: be.Window, l: *const Lane) u64 {
+        return (w.positions[0] << 16) ^ l.bv_rounds;
+    }
+
+    fn bvRawBytes(b: *const Backend) usize {
+        return 3 * b.m.promptRows() * b.m.w.c.text.hidden * 4;
+    }
+
+    fn bvMatch(b: *Backend, w: be.Window, l: *const Lane, chain: round.Chain, total_rows: usize) ?BvWindow {
+        if (!(bv.on() or bv.stats()) or b.k.draws.law_rows_at_fn == null) return null;
+        if (b.drafter == null or b.drafter.? != .dflash2) return null;
+        if (!l.sampled or w.masks.len != 0 or w.parents != null) return null;
+        const g = chain.tokens.len - 1;
+        if (g == 0 or g > bv.max_drafts or w.held != g or w.tokens.len != 0) return null;
+        const v: usize = b.m.w.c.text.unpadded_vocab;
+        if (total_rows > engine.round_rows or b.bvRawBytes() < bv_bf16_off + total_rows * v * 2) return null;
+        const session = b.drafter.?.session(chain.slot);
+        if (!session.bv_valid or session.bv_end != l.base or g > session.held_len) return null;
+        if (!std.mem.eql(u32, chain.tokens[1..], session.held[0..g])) return null;
+        if (bv.eligible(l.rule_val)) return .{ .session = session, .full = false, .keyed = session.bv_keyed };
+        if (bv.on() and bv.fullOn() and bv.fullEligible(l.rule_val) and b.k.draws.law_full_at_fn != null and !session.bv_keyed) {
+            return .{ .session = session, .full = true, .keyed = false };
+        }
+        return null;
+    }
+
+    fn blockVerify(
+        b: *Backend,
+        w: be.Window,
+        l: *Lane,
+        info: BvWindow,
+        words: []const u32,
+        drafts: []const u32,
+        picks: []u32,
+    ) bool {
+        const n = picks.len;
+        const g = drafts.len;
+        std.debug.assert(n == g + 1);
+        var pp: [window_rows][bv.law_k]f64 = undefined;
+        var qp: [window_rows][bv.top]f64 = undefined;
+        var fid: [window_rows][bv.top + 1]u32 = undefined;
+        var p: [window_rows]bv.Law = undefined;
+        var q: [window_rows]bv.Law = undefined;
+        for (0..n) |i| {
+            const row = words[i * bv.law_words ..][0..bv.law_words];
+            if (row[0] & bv.full_flag != 0) {
+                p[i] = bv.fullLaw(row, &fid[i], pp[i][0 .. bv.top + 1]) orelse return false;
+                continue;
+            }
+            const kept = row[0];
+            if (kept == 0 or kept > bv.law_k) return false;
+            bv.softmax(@ptrCast(row[2 + bv.law_k ..][0..kept]), pp[i][0..kept]);
+            p[i] = .{ .ids = row[2..][0..kept], .probs = pp[i][0..kept] };
+        }
+        for (0..g) |i| {
+            const row = &info.session.bv_rows[i];
+            bv.draftSoftmax(row[bv.top..], l.rule_val.inv_t, &qp[i]);
+            q[i] = .{ .ids = row[0..bv.top], .probs = &qp[i] };
+        }
+        var scratch: [bv.law_k]f64 = undefined;
+        var emitted: [window_rows]u32 = undefined;
+        const st = &b.bv_stat;
+        if (bv.stats()) {
+            const e = bv.expected(p[0..n], q[0..g], drafts);
+            st.e_block += e.block;
+            st.e_chain += e.chain;
+            for (0..g) |i| {
+                const mt = bv.rowMatch(p[i], q[i]);
+                st.m_keyed += mt.keyed;
+                st.m_best += mt.best;
+            }
+            st.rows += g;
+            st.windows += 1;
+            st.drafts += g;
+        }
+        if (info.keyed) {
+            st.kept += bv.committed(drafts, picks, &emitted) - 1;
+            var sim: [window_rows]u32 = undefined;
+            @memcpy(sim[0..n], picks);
+            var r: bv.Keyed = .{ .seed = l.rule_val.seed ^ 0x5157_4154_5354_4154, .nonce = bvNonce(w, l) };
+            l.bv_rounds += 1;
+            _ = bv.verify(bv.Keyed, &r, p[0..n], q[0..g], drafts, sim[0..n], &scratch);
+            st.sim_kept += bv.committed(drafts, sim[0..n], &emitted) - 1;
+        } else {
+            var r: bv.Keyed = .{ .seed = l.rule_val.seed, .nonce = bvNonce(w, l) };
+            l.bv_rounds += 1;
+            _ = bv.verify(bv.Keyed, &r, p[0..n], q[0..g], drafts, picks, &scratch);
+            if (bv.stats()) {
+                const k = bv.committed(drafts, picks, &emitted) - 1;
+                st.kept += k;
+                st.sim_kept += k;
+            }
+        }
+        if (bv.stats() and st.windows % 500 == 0) {
+            const nw: f64 = @floatFromInt(st.windows);
+            const nr: f64 = @floatFromInt(@max(st.rows, 1));
+            std.log.info("dflash2 bv stats ({s}): windows={d} drafts/w={d:.3} kept/w={d:.3} bv_sim_kept/w={d:.3} E_bv/w={d:.3} E_chain/w={d:.3} row_match keyed={d:.4} best={d:.4}", .{ if (info.keyed) "keyed" else "bv", st.windows, @as(f64, @floatFromInt(st.drafts)) / nw, @as(f64, @floatFromInt(st.kept)) / nw, @as(f64, @floatFromInt(st.sim_kept)) / nw, st.e_block / nw, st.e_chain / nw, st.m_keyed / nr, st.m_best / nr });
+        }
+        return true;
+    }
+
     fn verify(ptr: *anyopaque, windows: []const be.Window, out: []be.Verified) anyerror!void {
         const b = self(ptr);
         if (windows.len == 0 or windows.len > engine.max_slots or out.len != windows.len) return error.BadWindows;
@@ -572,20 +706,32 @@ pub const Backend = struct {
         const v: usize = b.m.w.c.text.unpadded_vocab;
         var rules_buf: [engine.round_rows]cuda.sample.Rule = undefined;
         var metas_buf: [engine.round_rows]i32 = undefined;
+        var bv_wins: [engine.max_slots]?BvWindow = @splat(null);
+        var any_bv = false;
+        var need_gpu_draw = false;
         var run_start: usize = 0;
         var run_len: usize = 0;
         var row0: usize = 0;
-        for (windows, chains[0..windows.len]) |w, chain| {
+        for (windows, chains[0..windows.len], bv_wins[0..windows.len]) |w, chain, *bv_win| {
             const l = &b.lanes_[chain.slot].?;
             const n = chain.tokens.len;
+            bv_win.* = b.bvMatch(w, l, chain, rows);
+            if (bv_win.* != null) any_bv = true;
             if (w.stream.drafts and b.drafter != null) {
                 const d = &b.drafter.?;
                 const from = b.m.taps.?.buffer + row0 * dspark.tap_stride;
                 const session = d.session(chain.slot);
                 try b.m.copy(b.s, session.taps + session.pending * dspark.tap_stride, from, n * dspark.tap_stride);
             }
+            const active_bv = bv_win.* != null and !bv_win.*.?.keyed;
             const src = b.m.s.logits + row0 * v * 4;
-            if (w.masks.len == 0 and l.sampled) {
+            if (active_bv) {
+                if (run_len > 0) {
+                    try b.drawSampledBatch(b.m.s.logits + run_start * v * 4, rules_buf[0..run_len], metas_buf[0..run_len], token_ring + run_start, rows);
+                    need_gpu_draw = true;
+                    run_len = 0;
+                }
+            } else if (w.masks.len == 0 and l.sampled) {
                 if (run_len == 0) run_start = row0;
                 for (0..n) |i| {
                     rules_buf[run_len + i] = l.rule_val;
@@ -595,24 +741,92 @@ pub const Backend = struct {
             } else {
                 if (run_len > 0) {
                     try b.drawSampledBatch(b.m.s.logits + run_start * v * 4, rules_buf[0..run_len], metas_buf[0..run_len], token_ring + run_start, rows);
+                    need_gpu_draw = true;
                     run_len = 0;
                 }
                 if (w.masks.len == 0)
                     try b.drawRows(l, src, n, w.positions[0], token_ring + row0)
                 else
                     try b.drawMasked(w.stream, src, w.positions, token_ring + row0, w.masks);
+                need_gpu_draw = true;
             }
             row0 += n;
         }
-        if (run_len > 0)
+        if (run_len > 0) {
             try b.drawSampledBatch(b.m.s.logits + run_start * v * 4, rules_buf[0..run_len], metas_buf[0..run_len], token_ring + run_start, rows);
+            need_gpu_draw = true;
+        }
+        if (any_bv) {
+            var tail: BvTail = undefined;
+            var n_law: usize = 0;
+            var n_full: usize = 0;
+            const bv_bf16 = b.m.s.raw + bv_bf16_off;
+            row0 = 0;
+            for (windows, chains[0..windows.len], bv_wins[0..windows.len]) |w, chain, bv_win| {
+                const l = &b.lanes_[chain.slot].?;
+                const n = chain.tokens.len;
+                if (bv_win) |info| {
+                    try ops.tobf(&b.k.glue, b.s, b.m.s.logits + row0 * v * 4, n, v, v, bv_bf16 + row0 * v * 2, v, 0, v);
+                    const nonce = if (info.full) bvNonce(w, l) else 0;
+                    for (0..n) |r| {
+                        const dst = row0 + r;
+                        tail.rules[dst] = l.rule_val;
+                        if (info.full) {
+                            const k = n_full + r;
+                            tail.full_rows[k] = @intCast(dst);
+                            tail.full_seed[k] = bv.fallbackSeed(l.rule_val.seed, nonce, r);
+                            if (r + 1 < n) {
+                                @memcpy(&tail.full_cand[k], info.session.bv_rows[r][0..bv.top]);
+                            } else {
+                                tail.full_cand[k] = @splat(bv.none);
+                            }
+                        } else {
+                            tail.law_rows[n_law + r] = @intCast(dst);
+                        }
+                    }
+                    if (info.full) n_full += n else n_law += n;
+                }
+                row0 += n;
+            }
+            const upload_len: usize = if (n_full != 0) @sizeOf(BvTail) else @offsetOf(BvTail, "full_rows");
+            try b.upload(b.m.s.raw, std.mem.asBytes(&tail)[0..upload_len]);
+            if (n_law != 0) try b.k.draws.lawRowsAt(b.s, bv_bf16, v, b.m.s.raw + @offsetOf(BvTail, "rules"), b.m.s.raw + @offsetOf(BvTail, "law_rows"), b.m.s.raw + bv_law_off, n_law);
+            if (n_full != 0) try b.k.draws.lawFullAt(b.s, bv_bf16, v, b.m.s.raw + @offsetOf(BvTail, "rules"), b.m.s.raw + @offsetOf(BvTail, "full_rows"), b.m.s.raw + @offsetOf(BvTail, "full_cand"), b.m.s.raw + @offsetOf(BvTail, "full_seed"), b.m.s.raw + bv_law_off, n_full);
+            if (b.bv_readback == null) b.bv_readback = try cuda.HostBuffer.alloc(b.d, engine.round_rows * bv.law_words * 4);
+            const rb = b.bv_readback.?;
+            {
+                errdefer {
+                    cuda.copy_source.retainPinned(b.d, rb, b.s);
+                    b.bv_readback = null;
+                }
+                try b.d.check(b.d.api.cuMemcpyDtoHAsync_v2(rb.bytes.ptr, b.m.s.raw + bv_law_off, rows * bv.law_words * 4, b.s.handle), "cuMemcpyDtoHAsync");
+                try b.s.synchronize();
+            }
+        } else {
+            try b.s.synchronize();
+        }
         var got: [engine.round_rows]u32 = undefined;
-        try b.s.synchronize();
-        try b.tokens.download(token_ring * 4, std.mem.sliceAsBytes(got[0..rows]));
+        if (need_gpu_draw) try b.tokens.download(token_ring * 4, std.mem.sliceAsBytes(got[0..rows]));
+        const law_words = if (any_bv) b.bv_readback.?.slice(u32)[0 .. rows * bv.law_words] else null;
         row0 = 0;
-        for (chains[0..windows.len], out) |chain, o| {
+        for (windows, chains[0..windows.len], out, bv_wins[0..windows.len]) |w, chain, o, bv_win| {
             const l = &b.lanes_[chain.slot].?;
             const n = chain.tokens.len;
+            if (bv_win) |info| {
+                const ok = b.blockVerify(w, l, info, law_words.?[row0 * bv.law_words ..][0 .. n * bv.law_words], chain.tokens[1..], got[row0..][0..n]);
+                if (!ok and !info.keyed) {
+                    var fb_rules: [window_rows]cuda.sample.Rule = undefined;
+                    var fb_metas: [window_rows]i32 = undefined;
+                    for (0..n) |r| {
+                        fb_rules[r] = l.rule_val;
+                        fb_metas[r] = @intCast(w.positions[r] - 1);
+                    }
+                    try b.drawSampledBatch(b.m.s.logits + row0 * v * 4, fb_rules[0..n], fb_metas[0..n], token_ring + row0, 0);
+                    try b.s.synchronize();
+                    try b.tokens.download(@intCast((token_ring + row0) * 4), std.mem.sliceAsBytes(got[row0..][0..n]));
+                }
+                info.session.bv_valid = false;
+            }
             @memcpy(o.sampled[0..n], got[row0..][0..n]);
             @memcpy(o.drafts[0 .. n - 1], chain.tokens[1..]);
             l.len = l.base + n;
@@ -662,6 +876,8 @@ pub const Backend = struct {
             if (session.end + session.pending != l.base) return error.DraftContextGap;
             session.pending += rows.len;
             session.held_len = 0;
+            session.bv_valid = false;
+            session.bv_keyed = false;
             if (r.depth != 0 or session.pending >= window_rows or !r.stream.shared_round) {
                 try d.absorb(b.m.slot, &b.k.glue, b.s, session.taps, session.end, session.pending, b.m.w.c.text.eps);
                 session.pending = 0;
@@ -672,7 +888,27 @@ pub const Backend = struct {
             if (r.depth == 0) return null;
             break :blk try b.feed(r.first orelse return error.NoFirstToken);
         };
-        return if (r.depth == 0) null else .{ .slot = b.m.slot, .pending = pending, .n = r.depth, .rule = if (l.sampled) l.rule else null };
+        if (r.depth == 0) return null;
+        var proposal: draft_runtime.Drafter.Proposal = .{ .slot = b.m.slot, .pending = pending, .n = r.depth, .rule = if (l.sampled) l.rule else null };
+        if (l.sampled and d.* == .dflash2 and (bv.on() or bv.stats()) and b.k.draws.law_rows_at_fn != null) {
+            if (bv.on() and (bv.eligible(l.rule_val) or (bv.fullOn() and bv.fullEligible(l.rule_val) and b.k.draws.law_full_at_fn != null))) {
+                session.bv_holds += 1;
+                proposal.bv_rule = .{
+                    .seed = bv.draftSeed(l.rule_val.seed, session.bv_holds),
+                    .inv_t = l.rule_val.inv_t,
+                    .top_p = 1.0,
+                    .near = 0.0,
+                    .min_log = -std.math.inf(f32),
+                    .top_k = bv.top,
+                };
+                proposal.bv_export = true;
+                proposal.bv_keyed = false;
+            } else if (bv.stats() and bv.eligible(l.rule_val)) {
+                proposal.bv_export = true;
+                proposal.bv_keyed = true;
+            }
+        }
+        return proposal;
     }
 
     pub fn stateLane(b: *Backend, owner: ?*anyopaque) !*Lane {
