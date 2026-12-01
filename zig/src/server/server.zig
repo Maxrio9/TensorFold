@@ -170,6 +170,16 @@ pub const Server = struct {
             const trail = try text.encode(a, "\n\n", false);
             srv.think_close = try std.mem.concat(a, u32, &.{ lead, &.{end}, trail });
             srv.think_close_end = end;
+        } else if (text.native_inkling2) inkling: {
+            // Inkling closes a thinking message and opens the reply text: end_message, message_model, content_text.
+            const end = text.tokenId("<|end_message|>") orelse break :inkling;
+            const model = text.tokenId("<|message_model|>") orelse break :inkling;
+            const reply = text.tokenId("<|content_text|>") orelse break :inkling;
+            // INKLING_THINK_CLOSE_NOTE: optional text written as the last thought before a budget close.
+            const note_text: []const u8 = platform.getenv("INKLING_THINK_CLOSE_NOTE") orelse "";
+            const note: []const u32 = if (note_text.len > 0) try text.encode(a, note_text, false) else &.{};
+            srv.think_close = try std.mem.concat(a, u32, &.{ note, &.{ end, model, reply } });
+            srv.think_close_end = end;
         }
         srv.info.thinking_applicable = srv.close_id != null;
         srv.info.thinking_switch = try @import("prompt.zig").thinkingSwitch(srv);
