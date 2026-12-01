@@ -4,6 +4,7 @@ const reply_text = @import("reply_text.zig");
 const native_reply = @import("native_reply.zig");
 const parser = @import("inkling2_reply.zig");
 const chat = @import("chat.zig");
+const log = @import("log.zig");
 const api = @import("engine_api");
 const Allocator = std.mem.Allocator;
 
@@ -114,9 +115,17 @@ fn held(strings: []const []const u8, raw: []const u8) ?usize {
     return start;
 }
 
+fn toolsDeclared(g: anytype) bool {
+    return if (comptime @hasField(@TypeOf(g.*), "tools_declared")) g.tools_declared else g.tools.len > 0;
+}
+
+fn strayOptions(g: anytype) parser.Options {
+    return .{ .stray = parser.strayOn() and !toolsDeclared(g) and g.tools.len == 0 };
+}
+
 /// The reply as its raw text shows it before byte `at`, where a stop starts: whole tokens, then part of one.
 fn cut(g: anytype, ids: []const u32, at: usize) Allocator.Error!?parser.Stream {
-    var s = try parser.Stream.init(g.a, g.srv.text);
+    var s = try parser.Stream.initWith(g.a, g.srv.text, strayOptions(g));
     var offset: usize = 0;
     for (ids, 0..) |id, k| {
         const bytes = (try g.srv.text.tokenBytes(g.a, id)) orelse return null;
@@ -176,7 +185,7 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) Allocator.Error!native
     }
     var whole: parser.Stream = undefined;
     const s: *parser.Stream = if (g.inkling2) |*p| p else blk: {
-        whole = try parser.Stream.init(g.a, g.srv.text);
+        whole = try parser.Stream.initWith(g.a, g.srv.text, strayOptions(g));
         break :blk &whole;
     };
     if (stopping and s.next == 0) s.track_raw = true;
@@ -210,12 +219,13 @@ pub fn read(g: anytype, ids: []const u32, finished: bool) Allocator.Error!native
     if (finished and result.bare and g.tools.len > 0) try bareCalls(g, &result);
     // calls in a reply the token cap ended keep finish_reason length: the reply may have gone on
     if (finished and result.calls != null and atLength(g)) result.cut_calls = true;
+    if (finished and result.stray > 0) log.line("inkling2: a reply on a request with no tools wrote {d} tool-call block(s); returned in content as a fenced block or a noted call (TF_INKLING2_STRAY_CALLS=0: as before)", .{result.stray});
     return result;
 }
 
 pub fn stream(g: anytype, sink: chat.Sink) chat.Failure!void {
     const ids = reply_text.stripTrailing(g.collected.items, g.srv.eos);
-    if (g.chat and g.inkling2 == null) g.inkling2 = try parser.Stream.init(g.a, g.srv.text);
+    if (g.chat and g.inkling2 == null) g.inkling2 = try parser.Stream.initWith(g.a, g.srv.text, strayOptions(g));
     const result = try read(g, ids, false);
     // The persistent token cursor grows monotonically; calls wait for its final close.
     const reason = g.streamed_reasoning.after(result.reasoning, true);

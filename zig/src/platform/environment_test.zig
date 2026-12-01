@@ -38,6 +38,10 @@ const Case = struct { name: []const u8, raw: []const u8, n: u64 };
 const valid = [_]Case{
     .{ .name = "TF_TOOL_CALL_GUARD", .raw = "0", .n = 0 },
     .{ .name = "TF_TOOL_CALL_GUARD", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_STRAY_CALLS", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_STRAY_CALLS", .raw = "1", .n = 1 },
+    .{ .name = "TF_INKLING2_IMPLICIT_CODE_TOOL", .raw = "0", .n = 0 },
+    .{ .name = "TF_INKLING2_IMPLICIT_CODE_TOOL", .raw = "1", .n = 1 },
     .{ .name = "TF_REASONING_FIELD", .raw = "reasoning_content", .n = 0 },
     .{ .name = "TF_REASONING_FIELD", .raw = "reasoning", .n = 1 },
     .{ .name = "TF_REASONING_FIELD", .raw = "both", .n = 2 },

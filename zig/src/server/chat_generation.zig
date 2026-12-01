@@ -59,6 +59,7 @@ pub const Generation = struct {
     call_end: bool = false, // Inkling 2's required call grammar: its end of message after a complete call ends the turn
     token_ids: bool, // "return_token_ids": the response's tensorfold block carries the reply's token ids
     tools: []const Value,
+    tools_declared: bool = false, // the request sent a non-empty tools list (tool_choice may still leave none active)
     calls: ?tool_stream.Streamer = null,
     recipient: ?recipient_reply.Reading = null, // a chat whose reply is messages to recipients (Muse Spark's)
     collected: std.ArrayList(u32) = .empty,
@@ -395,6 +396,9 @@ pub const Generation = struct {
         if (inkling) if (native) |n| if (n.rejected_calls > 0) {
             log.line("warning: dropped {d} malformed, unoffered or unfinished Inkling 2 tool calls", .{n.rejected_calls});
             try runtime.put(a, "rejected_tool_calls", try json.intValue(a, n.rejected_calls));
+        };
+        if (inkling) if (native) |n| if (n.stray > 0) {
+            try runtime.put(a, "rescued_stray_tool_calls", try json.intValue(a, n.stray));
         };
         // a bare Inkling 2 reply's envelopes kept as content, reported and counted as the shared route reports them
         if (inkling) if (native) |n| if (n.kept) |kept| {

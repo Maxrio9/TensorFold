@@ -4,9 +4,30 @@ const json = @import("json");
 const model_text = @import("model_text.zig");
 const native_reply = @import("native_reply.zig");
 const tool_specs = @import("tool_specs.zig");
+const stray_mod = @import("inkling2_stray.zig");
 const Allocator = std.mem.Allocator;
 const Value = json.Value;
 pub const Result = native_reply.Result;
+
+/// How a reply is read beyond the base Inkling 2 table (patch 0050).
+pub const Options = struct {
+    /// TF_INKLING2_STRAY_CALLS (default on in the server): on a request that declares no tools, a tool-call block
+    /// the model writes anyway (a header with no content tag after a prior block, or a named
+    /// `<|content_invoke_tool_json|>` call) becomes content a code-block client can run: a fenced ```python or
+    /// ```bash block for code, else the call as text under a one-line note. Off, or with tools declared, every
+    /// reply reads byte for byte as before.
+    stray: bool = false,
+};
+
+var stray_cached: std.atomic.Value(u8) = .init(0); // 0 unread, 1 off, 2 on
+/// TF_INKLING2_STRAY_CALLS: unset or 1 = on, 0 = off (read once).
+pub fn strayOn() bool {
+    const got = stray_cached.load(.monotonic);
+    if (got != 0) return got == 2;
+    const on = @import("sys").environment.read(bool, "TF_INKLING2_STRAY_CALLS", true) catch true;
+    stray_cached.store(if (on) 2 else 1, .monotonic);
+    return on;
+}
 
 const Kind = enum {
     message_model,
@@ -215,6 +236,8 @@ pub const Stream = struct {
     content: Channel = .{},
     reasoning: Channel = .{},
     tool_payload: Channel = .{},
+    header_text: Channel = .{},
+    named: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(Value) = .empty,
     state: State = .none,
     reasoning_tokens: usize = 0, // every id from a thinking block's header through its close
@@ -222,6 +245,10 @@ pub const Stream = struct {
     messages: usize = 0, // message headers seen; text before the first is a bare reply, as a grammar holds one
     foreign: bool = false, // the newest header is a user, system or tool turn
     rejected: usize = 0, // tool calls refused: malformed, unoffered, or left open by a new header
+    render_stray: bool = false, // Options.stray
+    tools_present: bool = false, // any offered tools seen in extend()
+    opened: bool = false, // a block with content came before: a later header with none is a stray action
+    stray: usize = 0, // rescued stray blocks count
     next: usize = 0,
     raw: std.ArrayList(u8) = .empty, // the reply's exact token bytes, controls spelled, kept for stop strings
     track_raw: bool = false,
@@ -229,12 +256,50 @@ pub const Stream = struct {
     decoded: RawText = .{}, // `raw` as the lossy decode reads it: stops are found there, then placed in `raw`
 
     pub fn init(a: Allocator, text: model_text.Text) Allocator.Error!Stream {
-        return .{ .a = a, .text = text, .resolved = try resolve(a, text) };
+        return initWith(a, text, .{});
+    }
+
+    pub fn initWith(a: Allocator, text: model_text.Text, options: Options) Allocator.Error!Stream {
+        return .{ .a = a, .text = text, .resolved = try resolve(a, text), .render_stray = options.stray };
+    }
+
+    fn strayActive(s: *const Stream) bool {
+        return s.render_stray and !s.tools_present;
+    }
+
+    fn strayHeader(s: *const Stream) bool {
+        return s.strayActive() and s.opened;
+    }
+
+    fn rescueHeader(s: *Stream, hdr: []const u8) Allocator.Error!void {
+        if (hdr.len == 0) return;
+        const before = try s.content.view(s.a, true);
+        if (try stray_mod.header(s.a, before, hdr)) |rendered| {
+            try s.content.add(s.a, rendered);
+            s.stray += 1;
+        }
+    }
+
+    fn rescueCall(s: *Stream, payload_text: []const u8) Allocator.Error!void {
+        const before = try s.content.view(s.a, true);
+        if (try stray_mod.call(s.a, before, s.named.items, payload_text)) |rendered| {
+            try s.content.add(s.a, rendered);
+            s.stray += 1;
+        }
     }
 
     pub fn result(s: *const Stream, finished: bool) Allocator.Error!Result {
+        var content = try s.content.view(s.a, finished);
+        var stray_count = s.stray;
+        if (finished and s.state == .none and !s.foreign and s.header > 0 and s.strayHeader()) {
+            const hdr = try s.header_text.view(s.a, true);
+            if (hdr.len > 0) if (try stray_mod.header(s.a, content, hdr)) |rendered| {
+                content = try std.mem.concat(s.a, u8, &.{ content, rendered });
+                stray_count += 1;
+            };
+        }
         return .{
-            .content = try s.content.view(s.a, finished),
+            .content = content,
             .reasoning = try s.reasoning.view(s.a, finished),
             .calls = if (s.calls.items.len == 0) null else s.calls.items,
             .reasoning_tokens = s.reasoning_tokens,
@@ -242,6 +307,7 @@ pub const Stream = struct {
             .rejected_calls = s.rejected + @intFromBool(s.state == .tool_json),
             .open_think = s.state == .thinking,
             .bare = s.bare(),
+            .stray = stray_count,
         };
     }
 
@@ -300,6 +366,7 @@ pub const Stream = struct {
     /// Consume only the new suffix; ids is a monotonically growing full prefix, and EOS stripping must never shrink it.
     pub fn extend(s: *Stream, ids: []const u32, tools: []const Value) Allocator.Error!Result {
         std.debug.assert(ids.len >= s.next);
+        if (tools.len > 0) s.tools_present = true;
         const from = s.next;
         while (s.next < ids.len) {
             const id = ids[s.next];
@@ -307,10 +374,12 @@ pub const Stream = struct {
             if (kind == .message_model or kind == .message_other) {
                 // every role header is a hard boundary: it closes an open block, and a call in it never finished
                 if (s.state == .tool_json) s.rejected += 1;
+                if (!s.foreign and (s.state != .none or (s.bare() and (s.content.text.items.len > 0 or s.content.tail.items.len > 0)))) s.opened = true;
                 s.state = .none;
                 s.messages += 1;
                 s.header = 1;
                 s.foreign = kind == .message_other;
+                s.header_text.clear();
                 s.next += 1;
                 continue;
             }
@@ -321,9 +390,25 @@ pub const Stream = struct {
                 continue;
             }
             if (kind == .end_message) {
-                if (s.state == .tool_json) try finishTool(s.a, try s.tool_payload.view(s.a, true), tools, &s.calls, &s.rejected);
+                if (s.state == .tool_json) {
+                    const payload_text = try s.tool_payload.view(s.a, true);
+                    if (s.strayActive()) {
+                        try s.rescueCall(payload_text);
+                    } else {
+                        try finishTool(s.a, payload_text, tools, &s.calls, &s.rejected);
+                    }
+                    s.opened = true;
+                } else if (s.state == .none and !s.foreign and s.header > 0) {
+                    if (s.strayHeader()) try s.rescueHeader(try s.header_text.view(s.a, true));
+                    s.opened = true;
+                } else if (s.state != .none and !s.foreign) {
+                    s.opened = true;
+                } else if (s.bare() and (s.content.text.items.len > 0 or s.content.tail.items.len > 0)) {
+                    s.opened = true;
+                }
                 s.state = .none;
                 s.header = 0;
+                s.header_text.clear();
                 s.next += 1;
                 continue;
             }
@@ -334,14 +419,28 @@ pub const Stream = struct {
                     .invoke_tool_json => .tool_json,
                     else => .none,
                 };
+                if (!s.foreign) s.opened = true;
                 if (s.state == .thinking) s.reasoning_tokens += s.header + 1;
-                if (s.state == .tool_json) s.tool_payload.clear();
+                if (s.state == .tool_json) {
+                    s.tool_payload.clear();
+                    s.named.clearRetainingCapacity();
+                    if (s.strayActive()) try s.named.appendSlice(s.a, try s.header_text.view(s.a, true));
+                }
                 s.header = 0;
+                s.header_text.clear();
                 s.next += 1;
                 continue;
             };
             const ch = s.channel() orelse {
-                // a header's name, a foreign turn's text, or text between blocks: never the reply's
+                // a header's name (buffered only when stray rescue may read it), a foreign turn's text, or text between blocks
+                if (s.state == .none and !s.foreign and s.header > 0 and s.strayActive() and s.payload(id)) {
+                    const start = s.next;
+                    s.next += 1;
+                    while (s.next < ids.len and s.payload(ids[s.next])) s.next += 1;
+                    s.header += s.next - start;
+                    try s.add(&s.header_text, ids[start..s.next]);
+                    continue;
+                }
                 if (s.state == .none and s.header > 0) s.header += 1;
                 s.next += 1;
                 continue;
@@ -364,7 +463,12 @@ pub const Stream = struct {
 
 /// Parse a whole reply through the same cursor used by streamed replies.
 pub fn parse(a: Allocator, text: model_text.Text, ids: []const u32, tools: []const Value) Allocator.Error!Result {
-    var stream = try Stream.init(a, text);
+    return parseWith(a, text, ids, tools, .{});
+}
+
+/// `parse` with `Options`.
+pub fn parseWith(a: Allocator, text: model_text.Text, ids: []const u32, tools: []const Value, options: Options) Allocator.Error!Result {
+    var stream = try Stream.initWith(a, text, options);
     _ = try stream.extend(ids, tools);
     return stream.done();
 }

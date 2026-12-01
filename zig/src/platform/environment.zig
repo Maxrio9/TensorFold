@@ -38,6 +38,8 @@ pub fn isReal(kind: Kind) bool {
 }
 pub const rules = [_]Rule{
     .{ .name = "TF_TOOL_CALL_GUARD", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0)" },
+    .{ .name = "TF_INKLING2_STRAY_CALLS", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 1; rescue Inkling 2 stray tool-call blocks on requests with no tools)" },
+    .{ .name = "TF_INKLING2_IMPLICIT_CODE_TOOL", .scope = .common, .kind = .flag, .forms = "0 or 1 (default 0; render one generic python tool into Inkling 2 no-tools prompts)" },
     .{ .name = "TF_REASONING_FIELD", .scope = .common, .kind = .word, .words = &.{ "reasoning_content", "reasoning", "both" }, .forms = "reasoning_content, reasoning or both (default reasoning_content)" },
     .{ .name = "TF_INKLING2_EXL3_GM_WIDE", .scope = .cuda, .kind = .toggle, .forms = "use wider Mini EXL3 MXFP8 expert tiles (default on sm_120 and sm_121)" },
     .{ .name = "TF_INKLING2_PREFILL_BALANCE", .scope = .cuda, .kind = .toggle, .forms = "balance Mini EXL3 prompt passes between cache marks" },

@@ -21,6 +21,7 @@ test {
     _ = @import("startup_receipt.zig");
     _ = @import("inkling2_chat_test.zig");
     _ = @import("inkling2_reply_test.zig");
+    _ = @import("inkling2_stray.zig");
     _ = @import("inkling2_boundary_test.zig");
     _ = @import("inkling2_ks51_test.zig");
     _ = @import("inkling2_required_test.zig");

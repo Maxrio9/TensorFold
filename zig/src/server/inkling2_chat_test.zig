@@ -121,6 +121,7 @@ pub const Seen = struct {
     names: []const u8,
     arguments: []const u8,
     rejected: i64 = 0, // the tensorfold block's rejected_tool_calls
+    rescued_stray: i64 = 0, // the tensorfold block's rescued_stray_tool_calls
     usage: Usage = .{},
     kept: []const u8 = "", // the tensorfold block's kept_tool_calls, as JSON
     finish: []const u8 = "",
@@ -185,6 +186,12 @@ fn rejectedOf(v: json.Value) i64 {
     return if (n == .int) std.fmt.parseInt(i64, n.int, 10) catch 0 else 0;
 }
 
+fn rescuedStrayOf(v: json.Value) i64 {
+    const tf = v.get("tensorfold") orelse return 0;
+    const n = tf.get("rescued_stray_tool_calls") orelse return 0;
+    return if (n == .int) std.fmt.parseInt(i64, n.int, 10) catch 0 else 0;
+}
+
 fn appendCall(a: std.mem.Allocator, call: json.Value, ids: *std.ArrayList(u8), names: *std.ArrayList(u8), arguments: *std.ArrayList(u8)) !void {
     if (call.get("id")) |v| if (v == .string) try ids.appendSlice(a, v.string);
     const f = call.get("function") orelse return;
@@ -227,6 +234,7 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     var names: std.ArrayList(u8) = .empty;
     var arguments: std.ArrayList(u8) = .empty;
     var rejected: i64 = 0;
+    var rescued_stray: i64 = 0;
     var usage: Usage = .{};
     var kept: []const u8 = "";
     var token_ids: []const u8 = "";
@@ -235,6 +243,7 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
         try t.expectEqual(@as(u16, 200), got.status);
         const v = (try json.parseText(a, got.body)).ok;
         rejected = rejectedOf(v);
+        rescued_stray = rescuedStrayOf(v);
         usageOf(v, &usage);
         try keptOf(a, v, &kept);
         try idsOf(a, v, &token_ids);
@@ -250,6 +259,7 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
     } else for (got.events.items) |e| {
         const v = (try json.parseText(a, e)).ok;
         rejected += rejectedOf(v);
+        rescued_stray += rescuedStrayOf(v);
         usageOf(v, &usage);
         try keptOf(a, v, &kept);
         try idsOf(a, v, &token_ids);
@@ -265,7 +275,7 @@ fn runMode(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []
         if (d.get("text")) |c| if (c == .string) try content.appendSlice(a, c.string);
         if (d.get("tool_calls")) |calls| if (calls == .array) for (calls.array) |call| try appendCall(a, call, &ids, &names, &arguments);
     }
-    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids };
+    return .{ .reasoning = reasoning.items, .content = content.items, .ids = ids.items, .names = names.items, .arguments = arguments.items, .rejected = rejected, .rescued_stray = rescued_stray, .finish = finish, .usage = usage, .kept = kept, .eos_len = script.eos_len, .grammars = grammars.compiled, .tool_grammars = tool_grammars.compiled, .token_ids = token_ids };
 }
 
 pub fn ask(a: std.mem.Allocator, kind: []const u8, reply: []const u32, extra: []const u8, stream: bool, stride: usize) !Seen {
@@ -548,4 +558,35 @@ test "Inkling 2 reply: KS50 7, a stop of ten two-byte characters ends the reply 
     try t.expectEqualStrings("A", got.content);
     try t.expectEqualStrings("stop", got.finish);
     try t.expectEqual(@as(i64, 23), got.usage.completion);
+}
+
+test "Inkling 2 reply: 0050 stray tool-call block on a no-tools request becomes runnable content, whole and streamed" {
+    if (!@import("inkling2_reply.zig").strayOn()) return error.SkipZigTest; // TF_INKLING2_STRAY_CALLS=0
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const bash_raw = "<|message_model|>bash<|content_invoke_tool_json|>{\"name\":\"bash\",\"args\":{\"command\":\"ls /tmp\"}}<|end_message|><|content_model_end_sampling|>";
+    const bash_got = try probeIds(a, "release", try encodeReply(a, bash_raw), "");
+    try t.expectEqualStrings("```bash\nls /tmp\n```\n", bash_got.content);
+    try t.expectEqualStrings("", bash_got.ids);
+    try t.expectEqualStrings("stop", bash_got.finish);
+    try t.expectEqual(@as(i64, 0), bash_got.rejected);
+    try t.expectEqual(@as(i64, 1), bash_got.rescued_stray);
+
+    const header_raw = "<|message_model|><|content_thinking|>Look first.<|end_message|><|message_model|><|content_text|>I'll look.<|end_message|><|message_model|>apis.a.b(x=1)<|end_message|><|content_model_end_sampling|>";
+    const header_got = try probeIds(a, "release", try encodeReply(a, header_raw), "");
+    try t.expectEqualStrings("I'll look.\n\n```python\nprint(apis.a.b(x=1))\n```\n", header_got.content);
+    try t.expectEqualStrings("Look first.", header_got.reasoning);
+    try t.expectEqualStrings("stop", header_got.finish);
+    try t.expectEqual(@as(i64, 1), header_got.rescued_stray);
+
+    // tools declared (even with tool_choice: "none"): never rescued as stray; reads exactly as before
+    const bash_ids = try encodeReply(a, bash_raw);
+    for ([_]bool{ false, true }) |stream| {
+        const declared = try ask(a, "release", bash_ids, lookup ++ ",\"tool_choice\":\"none\"", stream, 1);
+        try t.expectEqualStrings("", declared.content);
+        try t.expectEqual(@as(i64, 1), declared.rejected);
+        try t.expectEqual(@as(i64, 0), declared.rescued_stray);
+    }
 }

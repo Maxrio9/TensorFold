@@ -12,4 +12,5 @@ pub const Result = struct {
     bare: bool = false, // Inkling 2: no message header before the reply's end or its stop, as a grammar writes
     cut_calls: bool = false, // the calls were cut by the token cap: the reply keeps finish_reason length
     open_think: bool = false,
+    stray: usize = 0, // Inkling 2: stray tool-call blocks rescued into content on a request with no tools (patch 0050)
 };

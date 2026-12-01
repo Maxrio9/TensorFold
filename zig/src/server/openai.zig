@@ -116,6 +116,8 @@ pub fn plan(srv: *Server, cx: *Cx, is_chat: bool, raw: Value, format: ?[]const u
     if (is_chat) {
         input.messages = try messages.normalizeWith(cx, body.get("messages"), "system", srv.needs_user_after_tool, srv.media());
         input.tools = try tool_specs.active(cx, body.get("tools"), body.get("tool_choice"));
+        input.tools_declared = if (body.get("tools")) |v| v == .array and v.array.len > 0 else false;
+        if (srv.text.native_inkling2 and input.tools.len == 0) input.prompt_tools = try @import("inkling2_stray.zig").implicitTools(cx.a, body.get("tools"), body.get("tool_choice"));
     } else if (body.get("messages")) |m| if (m == .array and m.array.len > 0) {
         input.messages = try messages.normalizeWith(cx, m, "system", srv.needs_user_after_tool, srv.media());
     };

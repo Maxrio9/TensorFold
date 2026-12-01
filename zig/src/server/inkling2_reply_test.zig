@@ -459,3 +459,194 @@ test "Inkling 2 parse: a stop string costs streamed frames no whole-reply decode
     // each token decoded once by the parser and once for the finished reply's stop check: linear, not quadratic
     try std.testing.expect(fx.decoded_ids <= 2 * ids.len);
 }
+
+// Patch 0050: tool-call blocks on a request that offers no tools (inkling2_stray.zig).
+
+fn parsePieces(a: Allocator, pieces: []const Piece, tools: []const Value, options: reply.Options) !reply.Result {
+    var fake: Fake = .{ .pieces = pieces };
+    const ids = try a.alloc(u32, pieces.len);
+    for (pieces, ids) |piece, *id| id.* = piece.id;
+    return reply.parseWith(a, fake.text(), ids, tools, options);
+}
+
+test "Inkling 2 parse: 0050 stray blocks become runnable content, in order, with tools absent only" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const on: reply.Options = .{ .stray = true };
+    const Case = struct {
+        pieces: []const Piece,
+        want: []const u8,
+        want_off: []const u8,
+    };
+    const cases = [_]Case{
+        .{
+            // a sentence, then the action as a header with no content tag (the shape most first replies take)
+            .pieces = &.{
+                message_model,
+                content_thinking,
+                plain(500, "Look at the APIs first."),
+                end_message,
+                message_model,
+                content_text,
+                plain(501, "I'll start by exploring the APIs."),
+                end_message,
+                message_model,
+                plain(502, "apis.api_docs.show_api_descriptions("),
+                plain(503, "app_name='amazon')"),
+                end_message,
+            },
+            .want = "I'll start by exploring the APIs.\n\n```python\nprint(apis.api_docs.show_api_descriptions(app_name='amazon'))\n```\n",
+            .want_off = "I'll start by exploring the APIs.",
+        },
+        .{
+            // two header-only stray blocks
+            .pieces = &.{
+                message_model, content_text, plain(510, "Checking."), end_message,
+                message_model, plain(511, "apis.a(x=1)"), end_message,
+                message_model, plain(512, "print(apis.b())"), end_message,
+            },
+            .want = "Checking.\n\n```python\nprint(apis.a(x=1))\n```\n\n```python\nprint(apis.b())\n```\n",
+            .want_off = "Checking.",
+        },
+        .{
+            // a named call to a tool the request does not offer
+            .pieces = &.{
+                message_model, content_thinking, plain(520, "t"), end_message,
+                message_model, content_text, plain(521, "I'll check."), end_message,
+                message_model, plain(522, "bash"), content_tool_json, plain(523, "{\"name\":\"bash\",\"args\":{\"command\":\"ls /tmp\"}}"), end_message,
+            },
+            .want = "I'll check.\n\n```bash\nls /tmp\n```\n",
+            .want_off = "I'll check.",
+        },
+        .{
+            // a call with no code, then more text
+            .pieces = &.{
+                message_model, content_text, plain(530, "Saving."), end_message,
+                message_model, plain(531, "write"), content_tool_json, plain(532, "{\"name\":\"write\",\"args\":{\"file_path\":\"a\",\"content\":\"b\"}}"), end_message,
+                message_model, content_text, plain(533, "Done."), end_message,
+            },
+            .want = "Saving.\n\n(tool call `write` not run: this request declares no tools)\n{\"name\":\"write\",\"args\":{\"file_path\":\"a\",\"content\":\"b\"}}\nDone.",
+            .want_off = "Saving.Done.",
+        },
+        .{
+            // a header the reply ends inside (no end marker)
+            .pieces = &.{
+                message_model, content_text, plain(540, "Now."), end_message,
+                message_model, plain(541, "print(1)"),
+            },
+            .want = "Now.\n\n```python\nprint(1)\n```\n",
+            .want_off = "Now.",
+        },
+        .{
+            // a reply that starts with bare text, then a stray header
+            .pieces = &.{
+                plain(550, "Sure."), end_message,
+                message_model, plain(551, "x = apis.c()"), end_message,
+            },
+            .want = "Sure.\n\n```python\nx = apis.c()\n```\n",
+            .want_off = "Sure.",
+        },
+        .{
+            // header with an already-fenced block is rescued instead of dropped
+            .pieces = &.{
+                message_model, content_text, plain(560, "I'll explore."), end_message,
+                message_model, plain(561, "code\n```python\nprint(1)\n```"), end_message,
+            },
+            .want = "I'll explore.\n\n```python\nprint(1)\n```\n",
+            .want_off = "I'll explore.",
+        },
+    };
+    const tools = try offeredTools(a, &.{"lookup"});
+    for (cases) |c| {
+        const r = try parsePieces(a, c.pieces, &.{}, on);
+        try std.testing.expectEqualStrings(c.want, r.content);
+        try std.testing.expect(r.stray > 0);
+        try std.testing.expect(r.calls == null);
+        try std.testing.expect(!r.rejected);
+
+        // off: exact previous behavior
+        const old = try parse(a, c.pieces, &.{});
+        const off = try parsePieces(a, c.pieces, &.{}, .{});
+        try std.testing.expectEqualStrings(c.want_off, old.content);
+        try std.testing.expectEqualStrings(old.content, off.content);
+        try std.testing.expectEqual(@as(usize, 0), off.stray);
+
+        // with tools offered the option changes nothing
+        const with = try parsePieces(a, c.pieces, tools, on);
+        const plain_r = try parse(a, c.pieces, tools);
+        try std.testing.expectEqualStrings(plain_r.content, with.content);
+        try std.testing.expectEqualStrings(plain_r.reasoning, with.reasoning);
+        try std.testing.expectEqual(plain_r.calls == null, with.calls == null);
+        try std.testing.expectEqual(plain_r.rejected_calls, with.rejected_calls);
+        try std.testing.expectEqual(@as(usize, 0), with.stray);
+    }
+}
+
+test "Inkling 2 parse: 0050 replies with no stray code block read byte for byte as before" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const same = [_][]const Piece{
+        &.{ message_model, content_thinking, plain(600, "The user says hello. \n"), end_message, message_model, content_text, plain(601, "Hello! How can I help?"), end_message, end_sampling },
+        &.{ message_model, content_text, plain(602, "4"), end_message, end_sampling },
+        &.{ plain(603, "Hi there"), end_message },
+        &.{ message_model, plain(604, "Hi") },
+        &.{ message_model, plain(605, "print(1)"), end_message }, // a header-only FIRST block: no block came before it
+        &.{ message_model, content_text, plain(606, "Here:"), end_message, message_model, content_text, plain(607, "```python\nprint(1)\n```"), end_message },
+        &.{ message_model, content_text, plain(608, "Ok."), end_message, message_model, plain(609, "Let me look."), end_message }, // non-code header
+        &.{ message_model, content_thinking, plain(610, "a"), content_text, plain(611, "b"), end_message },
+        &.{ message_model, content_thinking, plain(612, "x"), end_message, message_model, plain(613, "get_weather"), content_tool_json, plain(614, "{\"name\":\"get_weather\",\"args\":{\"ci") },
+        &.{ message_model, plain(615, "hdr"), content_thinking, plain(616, "reason"), end_message, message_model, content_text, plain(617, "ans"), end_message },
+    };
+    for (same) |pieces| {
+        const old = try parse(a, pieces, &.{});
+        const on = try parsePieces(a, pieces, &.{}, .{ .stray = true });
+        try std.testing.expectEqualStrings(old.content, on.content);
+        try std.testing.expectEqualStrings(old.reasoning, on.reasoning);
+        try std.testing.expectEqual(old.calls == null, on.calls == null);
+        try std.testing.expectEqual(old.reasoning_tokens, on.reasoning_tokens);
+        try std.testing.expectEqual(old.rejected, on.rejected);
+        try std.testing.expectEqual(old.rejected_calls, on.rejected_calls);
+        try std.testing.expectEqual(@as(usize, 0), on.stray);
+    }
+}
+
+test "Inkling 2 parse: 0050 stream fed a token at a time with stray on is append-only and matches done" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const replies = [_][]const Piece{
+        &.{
+            message_model, content_thinking, plain(700, "Look."), end_message,
+            message_model, content_text, plain(701, "I'll start."), end_message,
+            message_model, plain(702, "apis.a("), plain(703, "x=1)"), end_message,
+        },
+        &.{
+            message_model, content_text, plain(710, "Now."), end_message,
+            message_model, plain(711, "print("), plain(712, "1)"),
+        },
+        &.{
+            message_model, content_text, plain(720, "Check."), end_message,
+            message_model, plain(721, "bash"), content_tool_json, plain(722, "{\"name\":\"bash\","), plain(723, "\"args\":{\"command\":\"ls /tmp\"}}"), end_message,
+        },
+    };
+    for (replies) |pieces| {
+        var fake: Fake = .{ .pieces = pieces };
+        var stream = try reply.Stream.initWith(a, fake.text(), .{ .stray = true });
+        const ids = try a.alloc(u32, pieces.len);
+        for (pieces, ids) |piece, *id| id.* = piece.id;
+        var prev: []const u8 = "";
+        for (1..ids.len + 1) |n| {
+            const got = try stream.extend(ids[0..n], &.{});
+            try std.testing.expect(std.mem.startsWith(u8, got.content, prev));
+            prev = try a.dupe(u8, got.content);
+        }
+        const done = try stream.done();
+        const whole = try parsePieces(a, pieces, &.{}, .{ .stray = true });
+        try std.testing.expectEqualStrings(whole.content, done.content);
+        try std.testing.expectEqualStrings(whole.reasoning, done.reasoning);
+        try std.testing.expectEqual(whole.stray, done.stray);
+        try std.testing.expect(std.mem.startsWith(u8, done.content, prev));
+    }
+}
