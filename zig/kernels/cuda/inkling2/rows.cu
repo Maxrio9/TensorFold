@@ -200,6 +200,7 @@ template <bool ApplyCap>
 __device__ __forceinline__ void rowDotVecMulti(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
                                                void* __restrict__ out, int rows, int J, int C, int out_bf16, int act, float cap) {
     __shared__ __align__(16) uint16_t xs[8][256];
+    __shared__ __align__(16) uint16_t ws[8][256];
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = static_cast<int>(blockIdx.x) * 8;
     const int nr = min(8, rows - r0);
@@ -210,32 +211,21 @@ __device__ __forceinline__ void rowDotVecMulti(const uint16_t* __restrict__ x, c
     for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
 
     for (int c0 = 0; c0 < C; c0 += 256) {
-        const uint4 wv = valid_j
-            ? __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(j) * C + c0 + lane * 8))
-            : make_uint4(0, 0, 0, 0);
         if (warp < nr)
             *reinterpret_cast<uint4*>(&xs[warp][lane * 8]) =
                 *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + warp) * C + c0 + lane * 8);
+        if (valid_j)
+            *reinterpret_cast<uint4*>(&ws[warp][lane * 8]) =
+                __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(j) * C + c0 + lane * 8));
         __syncthreads();
         if (valid_j) {
-            const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
-            float wf[8];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                wf[2 * k] = bf(static_cast<uint16_t>(wu[k] & 0xffffu));
-                wf[2 * k + 1] = bf(static_cast<uint16_t>(wu[k] >> 16));
-            }
-            const int cbase = lane * 8;
+            for (int m = 0; m < 8; ++m) {
+                const int col = m * 32 + lane;
+                const float wval = bf(ws[warp][col]);
 #pragma unroll
-            for (int r = 0; r < 8; ++r) {
-                if (r < nr) {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(&xs[r][cbase]);
-                    const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
-#pragma unroll
-                    for (int k = 0; k < 4; ++k) {
-                        acc[r] += bf(static_cast<uint16_t>(xu[k] & 0xffffu)) * wf[2 * k];
-                        acc[r] += bf(static_cast<uint16_t>(xu[k] >> 16)) * wf[2 * k + 1];
-                    }
+                for (int r = 0; r < 8; ++r) {
+                    if (r < nr) acc[r] += bf(xs[r][col]) * wval;
                 }
             }
         }
