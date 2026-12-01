@@ -32,7 +32,7 @@ pub const gm_134 = [_]registry.Override{
 pub const gm_pending = [_]registry.CudaRecord{
     gmLaunch(gm_f16, 256, 16896),
     gmLaunch(gm_mxfp8, 256, 16896),
-    gmLaunch(gm_packed, 256, 25344),
+    gmLaunch(gm_packed, 256, 25600),
     gmLaunch(gm_combine, 128, 0),
 };
 

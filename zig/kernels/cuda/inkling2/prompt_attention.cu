@@ -564,13 +564,13 @@ extern "C" __global__ void __maxnreg__(192)
 // Keep the v3 entry points for the all-off mode.
 #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 1200
 #define TF_INK2_SCORE_VARIANT(Name, Fused, Qk, Native)                                                            \
-    extern "C" __global__ void __maxnreg__(224)                                                                  \
+    extern "C" __global__ void __maxnreg__(255)                                                                  \
         tf_ink2_attn_prompt_fp8_##Name(TF_INK2_PROMPT_ARGS(uint8_t), const uint16_t* __restrict__ proj) {          \
         extern __shared__ __align__(16) uint16_t smem[];                                                         \
         ink2p::promptTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, part_o, part_ml, heads, kv_heads, \
                                                          ring, chunk, c0, chunks, scale, smem, proj);           \
     }                                                                                                           \
-    extern "C" __global__ void __maxnreg__(224)                                                                  \
+    extern "C" __global__ void __maxnreg__(255)                                                                  \
         tf_ink2_attn_slide_fp8_##Name(TF_INK2_SLIDE_ARGS(uint8_t), const uint16_t* __restrict__ proj) {            \
         extern __shared__ __align__(16) uint16_t smem[];                                                         \
         ink2p::slideTile<uint8_t, true, Fused, Qk, Native>(q, kc, vc, tab, segs, sink, gate, out, heads, kv_heads,  \

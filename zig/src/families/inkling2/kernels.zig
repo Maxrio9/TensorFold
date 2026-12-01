@@ -186,8 +186,9 @@ pub const Kernels = struct {
         if (k.attn_prompt_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
         if (k.attn_slide_pipeline) |f| try f.allowDynamicShared(pipeline_shared);
         if (pipeline) {
-            const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", false);
-            const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", false);
+            const ordered = try environment.read(bool, "TF_INKLING2_EXL3_GM_ORDERED", false);
+            const qk = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_QK", sm >= 120 and !ordered);
+            const widen = try environment.read(bool, "TF_INKLING2_PROMPT_FP8_WIDEN", sm >= 120);
             const fused = try environment.read(bool, "TF_INKLING2_PROMPT_REL_BIAS", sm >= 120);
             k.score = if (qk and widen) try PromptScore.load(pmod, slide_on, "qk_widen", false) else if (qk)
                 try PromptScore.load(pmod, slide_on, "qk", false)

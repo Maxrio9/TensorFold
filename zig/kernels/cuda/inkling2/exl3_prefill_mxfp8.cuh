@@ -6,7 +6,7 @@
 namespace ink2_mx {
 
 constexpr int BM = 128, BN = 128, THREADS = 256;
-constexpr int TILE_BYTES = 32 * sizeof(uint4) + 16 * sizeof(uint8_t);
+constexpr int TILE_BYTES = 32 * sizeof(uint4);
 constexpr int DEQUANT_WARPS = 4;
 
 struct ExpertWeights {
@@ -52,9 +52,8 @@ __device__ __forceinline__ void pack_tile(uint8_t* dst, const uint32_t* src, int
     const ink2_gm::DecodeMap map(width, lane);
     ink2_gm::decode(src, map, lo);
     ink2_gm::decode(src + stride, map, hi);
-    const uint32_t scale = ink2_gm::quantize_weight(lo, hi, lane & 3, a);
+    ink2_gm::quantize_mul1(lo, hi, lane & 3, a);
     reinterpret_cast<uint4*>(dst)[lane] = make_uint4(a[0], a[1], a[2], a[3]);
-    if (lane % 4 < 2) dst[32 * sizeof(uint4) + 2 * (lane / 4) + lane % 4] = uint8_t(scale);
 }
 
 __device__ void dequant_experts(const ExpertWeights& a) {
@@ -96,12 +95,13 @@ template <int MATS>
 struct Config {
     static constexpr int ROWS = MATS == 2 ? 64 : BM;
     static constexpr int MTL = MATS, WPM = 8 / MATS;
-    static constexpr int X = ROWS * 32, W = (BN / 16) * TILE_BYTES, MAT = X + W + ROWS;
+    static constexpr int X = ROWS * 32, W = (BN / 16) * TILE_BYTES, MAT = X + W;
+    static constexpr int SCALES = 2 * MATS * ROWS * 4;
     static constexpr int ER = 32, LDE = BN + 4, STAGE = MATS * MAT, STAGES = 3;
 };
 
 template <int MATS>
-__device__ __forceinline__ void load_stage(uint8_t* stage, const uint8_t* x0, const uint8_t* x1,
+__device__ __forceinline__ void load_stage(uint8_t* stage, uint8_t* scales, const uint8_t* x0, const uint8_t* x1,
                                           const uint8_t* weights, const int* members, int cnt, int rows,
                                           int k, int n, int step, int col, int expert, int experts) {
     using C = Config<MATS>;
@@ -112,8 +112,10 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, const uint8_t* x0, co
     uint8_t* dest = stage + mat_x * C::MAT;
     const uint8_t* src = pair < 0 ? x : x + size_t(pair) * k + step * 32 + chunk * 16;
     tf_common::cp16z(dest + row * 32 + 16 * (chunk ^ ink2_gm::swizzle(row)), src, pair >= 0);
-    if (chunk == 0)
-        dest[C::X + C::W + row] = pair < 0 ? 127 : x[size_t(rows) * k + size_t(pair) * (k / 32) + step];
+    if (chunk == 0 && (step & 3) == 0) {
+        const uint8_t* s_src = pair < 0 ? x : x + size_t(rows) * k + size_t(pair) * (k / 32) + step;
+        tf_common::cp4z(scales + ((((step >> 2) & 1) * MATS + mat_x) * C::ROWS + row) * 4, s_src, pair >= 0);
+    }
 
 #pragma unroll
     for (int mat = 0; mat < MATS; ++mat) {
@@ -127,10 +129,12 @@ __device__ __forceinline__ void load_stage(uint8_t* stage, const uint8_t* x0, co
 }
 
 template <int MATS>
-__device__ __forceinline__ void multiply(const uint8_t* stage, int warp, int lane, int n8,
+__device__ __forceinline__ void multiply(const uint8_t* stage, const uint8_t* scales, int step, int warp, int lane, int n8,
                                         float (&acc)[MATS][Config<MATS>::ROWS / 8][4]) {
     using C = Config<MATS>;
-    const uint8_t* x = stage + (warp / C::WPM) * C::MAT;
+    const int mx = warp / C::WPM;
+    const uint8_t* x = stage + mx * C::MAT;
+    const uint8_t* sf = scales + ((((step >> 2) & 1) * MATS + mx) * C::ROWS) * 4 + (step & 3);
     const uint8_t* w = x + C::X + (warp % C::WPM) * C::MTL * TILE_BYTES;
     uint32_t a[MATS][4], sfa[MATS];
 #pragma unroll
@@ -141,7 +145,7 @@ __device__ __forceinline__ void multiply(const uint8_t* stage, int warp, int lan
         a[m][1] = v.y;
         a[m][2] = v.z;
         a[m][3] = v.w;
-        sfa[m] = tile[32 * sizeof(uint4) + 2 * (lane / 4) + min(lane % 4, 1)];
+        sfa[m] = ink2_gm::kMul1Scale;
     }
     const int g = lane / 4, t = lane % 4;
 #pragma unroll
@@ -151,7 +155,7 @@ __device__ __forceinline__ void multiply(const uint8_t* stage, int warp, int lan
             const auto* p = reinterpret_cast<const uint32_t*>(x + row * 32);
             const int sw = ink2_gm::swizzle(row);
             const uint32_t b[2]{p[4 * sw + t], p[4 * (1 ^ sw) + t]};
-            const uint32_t sfb = x[C::X + C::W + row];
+            const uint32_t sfb = sf[row * 4];
 #pragma unroll
             for (int m = 0; m < MATS; ++m) ink2_gm::mma_mxfp8(acc[m][r], a[m], b, sfa[m], sfb);
         }
@@ -164,18 +168,19 @@ __device__ __forceinline__ void gemm(uint8_t* ring, const uint8_t* x0, const uin
                                     int expert, int experts, float (&acc)[MATS][Config<MATS>::ROWS / 8][4]) {
     using C = Config<MATS>;
     const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, steps = k / 32;
+    uint8_t* scales = ring + C::STAGES * C::STAGE;
     for (int s = 0; s < C::STAGES - 1; ++s)
-        load_stage<MATS>(ring + s * C::STAGE, x0, x1, weights, members, cnt, rows, k, n, s, col, expert, experts);
+        load_stage<MATS>(ring + s * C::STAGE, scales, x0, x1, weights, members, cnt, rows, k, n, s, col, expert, experts);
     tf_common::cp_wait<1>();
     __syncthreads();
     for (int s = 0; s < steps; ++s) {
         const int next = s + C::STAGES - 1;
         if (next < steps)
-            load_stage<MATS>(ring + next % C::STAGES * C::STAGE, x0, x1, weights, members, cnt,
+            load_stage<MATS>(ring + next % C::STAGES * C::STAGE, scales, x0, x1, weights, members, cnt,
                              rows, k, n, next, col, expert, experts);
         else
             tf_common::cp_commit();
-        multiply<MATS>(ring + s % C::STAGES * C::STAGE, warp, lane, (cnt + 7) / 8, acc);
+        multiply<MATS>(ring + s % C::STAGES * C::STAGE, scales, s, warp, lane, (cnt + 7) / 8, acc);
         tf_common::cp_wait<1>();
         __syncthreads();
     }

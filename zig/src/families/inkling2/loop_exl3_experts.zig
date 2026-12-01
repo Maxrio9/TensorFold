@@ -81,9 +81,9 @@ const MxExperts = struct {
     down: cuda.Function,
 
     const tile = 128;
-    const tile_bytes = 528;
-    const shared = 3 * (tile * 33 + 8 * tile_bytes);
-    const gate_shared = 3 * 2 * (tile / 2 * 33 + 8 * tile_bytes);
+    const tile_bytes = 512;
+    const shared = 3 * (tile * 32 + 8 * tile_bytes) + 2 * tile * 4;
+    const gate_shared = 3 * 2 * (tile / 2 * 32 + 8 * tile_bytes) + 4 * (tile / 2) * 4;
     const bytes = 2 * 128 * 2304 * 1152 / 512 * tile_bytes;
 
     fn load(image: cuda.Module, ordered: bool) !MxExperts {
