@@ -400,7 +400,8 @@ fn executePromptImpl(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                     };
                 }
                 // The head's logits buffer (round_rows x vocab FP32) is idle inside the layers: the split gate's values.
-                try loop_math.gateNormRoles(&k.loop, f, s, args, @intCast(rows), c.eps, m.s.logits);
+                const use_split = k.loop.gate_split or rows > 16;
+                try loop_math.gateNormRoles(&k.loop, f, s, args, @intCast(rows), c.eps, if (use_split) m.s.logits else 0);
             } else {
                 if (nq == 3) {
                     try loop_math.ar(&k.loop, s, m.arBlocks(blocks, partial, query, m.s.raw, 3, true, rows));
@@ -802,7 +803,8 @@ fn convResidual(m: *Model, k: *Kernels, s: cuda.Stream, parts: []const Part, vis
 fn gateNorm(m: *Model, k: *Kernels, s: cuda.Stream, ctl: @import("loop_weights.zig").Controller, state: u64, message: u64, norm: u64, out: u64, rows: usize) !void {
     const c = m.w.c.text;
     // Decode-width rows: the split up/norm launches with the idle logits buffer as scratch (rows x 2304 FP32).
-    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps, m.s.logits);
+    const use_split = k.loop.gate_split or rows > 16;
+    if (rows <= 128 and c.hidden == 2304) return loop_math.gateNorm(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, norm, out, rows, c.eps, if (use_split) m.s.logits else 0);
     try loop_math.gate(&k.loop, s, state, message, ctl.down, ctl.forget, ctl.gain, m.s.zeta, m.s.gate_inputs, state, rows, c.hidden, c.eps);
     try ops.mix(&k.glue, s, m.mixArgs(&.{}, state, 0, .{ norm, norm, norm }, out, 1, false, rows));
 }

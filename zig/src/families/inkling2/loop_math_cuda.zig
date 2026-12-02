@@ -68,12 +68,24 @@ pub const Kernels = struct {
     round_bf16_fn: cuda.Function,
     logit_params_fn: cuda.Function,
     logit_apply_fn: cuda.Function,
+    gate_split: bool = true,
+
+    fn deviceSms(d: *const cuda.Driver) usize {
+        var dev: cuda.abi.Device = 0;
+        var sms: c_int = 0;
+        if (d.api.cuCtxGetDevice(&dev) != cuda.abi.success) return 0;
+        if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != cuda.abi.success or sms <= 0) return 0;
+        return @intCast(sms);
+    }
 
     pub fn load(d: *const cuda.Driver) !Kernels {
         if (!cuda.kernels.available) return error.BuiltWithoutKernels;
         var mod = try cuda.Module.load(d, cuda.kernels.inkling2_loop_math);
         errdefer mod.unload();
         const sm = try d.currentCapability();
+        const sms = deviceSms(d);
+        const auto_split = !(sm == 120 and sms >= 120);
+        const gate_split = try @import("sys").environment.read(bool, "TF_INKLING2_GATE_SPLIT", auto_split);
         const tiled = sm >= 120;
         const loop_tc = sm >= 80 and try @import("sys").environment.read(bool, "TF_INKLING2_LOOP_TC", true);
         const loop_tc_r1 = loop_tc and try @import("sys").environment.read(bool, "TF_INKLING2_LOOP_TC_R1", true);
@@ -111,6 +123,7 @@ pub const Kernels = struct {
             .round_bf16_fn = try mod.function("tf_ink2_loop_round_bf16"),
             .logit_params_fn = try mod.function("tf_ink2_loop_logit_params"),
             .logit_apply_fn = try mod.function("tf_ink2_loop_logit_apply"),
+            .gate_split = gate_split,
         };
     }
 

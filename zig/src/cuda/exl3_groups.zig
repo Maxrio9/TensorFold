@@ -55,6 +55,10 @@ const LinearArgsC = extern struct { xh: u64, t: u64, stride_k: i64, stride_nb: i
 const GroupArgsC = extern struct { l: [3]LinearArgsC, ends: [3]i32 };
 const RotGroupC = extern struct { x: u64, suh: [3]u64, xh: [3]u64, x_dtype: i32, m: i32, k: i32 };
 
+pub fn segWcMinRows(sms: usize, total_nb: usize) usize {
+    return if (sms > total_nb) 17 else 4;
+}
+
 pub const segment_rows = 64;
 pub const Segments = struct {
     rot: Function,
@@ -80,7 +84,7 @@ pub const Segments = struct {
         };
     }
 
-    pub fn run(seg: Segments, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize, sc: GroupScratch, pdl: bool) !void {
+    pub fn run(seg: Segments, s: Stream, ws: [4]Weight, xs: [4]u64, ys: [4]u64, rows: usize, sc: GroupScratch, pdl: bool, sms: usize) !void {
         var rot: RotTable = undefined;
         var linears: LinearTable = undefined;
         var ends: [4]i32 = undefined;
@@ -124,7 +128,7 @@ pub const Segments = struct {
             .pdl = pdl,
         }, s, &ra);
         const wk = planOf(ws[0]).wk;
-        if (rows >= 4 and wk == 4) {
+        if (rows >= segWcMinRows(sms, total_nb) and wk == 4) {
             const wi: usize = if (rows <= 16) 0 else if (rows <= 32) 1 else 2;
             const sh: u32 = if (rows <= 16) 8192 else if (rows <= 32) 16384 else 32768;
             if (seg.wc[wi]) |f| {

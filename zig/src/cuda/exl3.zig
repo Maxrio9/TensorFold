@@ -79,7 +79,15 @@ pub const Pick = union(enum) { wc: usize, mpg: usize, linear: usize };
 
 /// matmul's choice for m rows of `w` (null: no kernel for its width); a family's fixed plan keeps the linear.
 pub fn pick(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize) ?Pick {
-    const p = planOf(w);
+    return pickForDecodeWithMin(w, m, midm, use_wc, min_rows, 0, 0);
+}
+
+pub fn pickForDecode(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize, sms: usize) ?Pick {
+    return pickForDecodeWithMin(w, m, midm, use_wc, min_rows, sms, 0);
+}
+
+pub fn pickForDecodeWithMin(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize, sms: usize, min_tiles_override: usize) ?Pick {
+    const p = if (m <= 16) planOfForDecodeWithMin(w, sms, min_tiles_override) else planOf(w);
     const idx = variantIndex(w.halves, w.codebook, p.wk) orelse return null;
     if (!midm or w.sk != 0) return .{ .linear = idx };
     if (use_wc) if (wcPick(w, m, p.sk, p.wk, min_rows)) |wi| return .{ .wc = wi };
@@ -88,8 +96,11 @@ pub fn pick(w: Weight, m: usize, midm: bool, use_wc: bool, min_rows: usize) ?Pic
     return .{ .linear = idx };
 }
 
+/// A projection's launch parameters: split-K splits and warps per block.
+pub const LaunchPlan = struct { sk: u32, wk: u32 };
+
 /// What one shape launches, from the shape alone so a row's bits never depend on the row count (linear.py plan).
-pub fn plan(k: usize, n: usize, blocks: usize, min_tiles: usize) struct { sk: u32, wk: u32 } {
+pub fn plan(k: usize, n: usize, blocks: usize, min_tiles: usize) LaunchPlan {
     const kt = k / 16;
     const nb = n / 128;
     var sk: usize = 1;
@@ -151,10 +162,43 @@ pub const Weight = struct {
 };
 
 /// A weight's launch: the family's fixed (sk, wk) when given, else plan()'s; either is the shape's alone.
-pub fn planOf(w: Weight) struct { sk: u32, wk: u32 } {
+pub fn planOf(w: Weight) LaunchPlan {
     if (w.sk != 0) return .{ .sk = w.sk, .wk = w.wk };
     const p = plan(w.k, w.n, 192, 8);
     return .{ .sk = p.sk, .wk = p.wk };
+}
+
+pub fn planParamsForSms(sms: usize, min_tiles_override: usize) struct { blocks: usize, min_tiles: usize } {
+    if (sms <= 64) {
+        return .{ .blocks = 192, .min_tiles = if (min_tiles_override != 0) min_tiles_override else 8 };
+    }
+    const blocks: usize = @max(@as(usize, 192), sms * 2);
+    const auto_min: usize = if (sms >= 144) 3 else 4;
+    return .{ .blocks = blocks, .min_tiles = if (min_tiles_override != 0) min_tiles_override else auto_min };
+}
+
+/// Narrow-decode (m <= 16) SM-aware split-K plan bounded so zBytes(m <= 16) never exceeds reserveBytes(128).z.
+pub fn planOfForDecode(w: Weight, sms: usize) LaunchPlan {
+    return planOfForDecodeWithMin(w, sms, 0);
+}
+
+pub fn planOfForDecodeWithMin(w: Weight, sms: usize, min_tiles_override: usize) LaunchPlan {
+    const base = planOf(w);
+    if (w.sk != 0 or base.sk <= 1 or sms == 0) return base;
+    if (sms <= 64 and min_tiles_override == 0) return base;
+    const cfg = planParamsForSms(sms, min_tiles_override);
+    const p = plan(w.k, w.n, cfg.blocks, cfg.min_tiles);
+    if (p.wk != base.wk) return base;
+    const max_sk: u32 = base.sk * 8; // guarantees p.sk * 16 <= base.sk * 128 (zero extra z scratch)
+    return .{ .sk = @min(p.sk, max_sk), .wk = p.wk };
+}
+
+fn multiprocessorCount(d: *const Driver) usize {
+    var dev: abi.Device = 0;
+    var sms: c_int = 0;
+    if (d.api.cuCtxGetDevice(&dev) != abi.success) return 0;
+    if (d.api.cuDeviceGetAttribute(&sms, .multiprocessor_count, dev) != abi.success or sms <= 0) return 0;
+    return @intCast(sms);
 }
 
 /// Whether the current context's device takes programmatic dependent launches (compute capability 9.0 or newer).
@@ -183,6 +227,12 @@ pub const Linear = struct {
     midm: bool = true,
     /// The least rows the mid-M kernels and linear_wc take (the kernel contract: 1, proving their bits at every count).
     min_rows: usize = 17,
+    /// Active device multiprocessor count, for narrow-decode split-K scaling without changing planner allocations.
+    sms: usize = 0,
+    /// Optional TF_EXL3_MIN_TILES override (0 = auto from SM count), read once at load.
+    min_tiles: u32 = 0,
+    /// Deterministic decode mode keeps the baseline split-K plan across all row counts.
+    stable_decode: bool = false,
 
     pub fn load(d: *const Driver) !Linear {
         if (!kernels.available) return error.BuiltWithoutKernels;
@@ -204,6 +254,9 @@ pub const Linear = struct {
         if ((d.currentCapability() catch 0) >= 120) l.segments = try groups.Segments.resolve(l.mod);
         l.pdl = dependentLaunches(d); // sm_90 and newer; the kernels' waits compile to nothing below
         if (platform.c.getenv("TF_EXL3_PDL")) |v| l.pdl = !std.mem.eql(u8, std.mem.span(v), "0");
+        l.sms = multiprocessorCount(d);
+        l.min_tiles = try platform.environment.read(u32, "TF_EXL3_MIN_TILES", 0);
+        l.stable_decode = try platform.environment.read(bool, "TF_INKLING2_DECODE_STABLE_ARITHMETIC", false);
         return l;
     }
 
@@ -211,15 +264,39 @@ pub const Linear = struct {
         l.mod.unload();
     }
 
+    pub fn decodeSms(l: *const Linear, m: usize) usize {
+        return if (m <= 16 and !l.stable_decode) l.sms else 0;
+    }
+
+    pub fn decodeMinTiles(l: *const Linear, m: usize) usize {
+        return if (m <= 16 and !l.stable_decode) l.min_tiles else 0;
+    }
+
     /// Shared bytes one call needs: WK * min(m, 8) * 128 floats of warp sums, at most 32 KB.
     pub fn sharedBytes(w: Weight, m: usize) u32 {
-        const p = planOf(w);
+        return sharedBytesForDecodeWithMin(w, m, 0, 0);
+    }
+
+    pub fn sharedBytesForDecode(w: Weight, m: usize, sms: usize) u32 {
+        return sharedBytesForDecodeWithMin(w, m, sms, 0);
+    }
+
+    pub fn sharedBytesForDecodeWithMin(w: Weight, m: usize, sms: usize, min_tiles_override: usize) u32 {
+        const p = if (m <= 16) planOfForDecodeWithMin(w, sms, min_tiles_override) else planOf(w);
         return @intCast(p.wk * @min(m, 8) * 128 * 4);
     }
 
     /// Split partials one call needs (fp32 [sk, m, n]) when the plan splits K, else 0.
     pub fn zBytes(w: Weight, m: usize) usize {
-        const p = planOf(w);
+        return zBytesForDecodeWithMin(w, m, 0, 0);
+    }
+
+    pub fn zBytesForDecode(w: Weight, m: usize, sms: usize) usize {
+        return zBytesForDecodeWithMin(w, m, sms, 0);
+    }
+
+    pub fn zBytesForDecodeWithMin(w: Weight, m: usize, sms: usize, min_tiles_override: usize) usize {
+        const p = if (m <= 16) planOfForDecodeWithMin(w, sms, min_tiles_override) else planOf(w);
         return if (p.sk > 1) @as(usize, p.sk) * m * w.n * 4 else 0;
     }
 
@@ -230,12 +307,16 @@ pub const Linear = struct {
 
     /// y [m, n] = x [m, k] through the weight; `xh` is fp16 [m, k] scratch, `z` the split partials, `counters` zeroed.
     pub fn matmul(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, xh: u64, z: u64, counters: u64) !void {
+        return l.matmulWithSms(s, w, x, x_dtype, m, y, y_dtype, xh, z, counters, l.decodeSms(m), l.decodeMinTiles(m));
+    }
+
+    pub fn matmulWithSms(l: *const Linear, s: Stream, w: Weight, x: u64, x_dtype: DType, m: usize, y: u64, y_dtype: DType, xh: u64, z: u64, counters: u64, eff_sms: usize, eff_min: usize) !void {
         // Shapes the loader admits (linear.py's k % 128 and n % 128, 1..128 rows) are returned errors here too.
         if (m < 1 or m > 128) return error.Exl3Shape;
         if (w.k % 128 != 0 or w.n % 128 != 0) return error.Exl3Shape;
-        const p = planOf(w);
+        const p = if (m <= 16) planOfForDecodeWithMin(w, eff_sms, eff_min) else planOf(w);
         if ((w.k / 16) % (p.sk * p.wk) != 0) return error.Exl3Shape;
-        const how = pick(w, m, l.midm, l.use_wc, l.min_rows) orelse return error.UnsupportedExl3Width;
+        const how = pickForDecodeWithMin(w, m, l.midm, l.use_wc, l.min_rows, eff_sms, eff_min) orelse return error.UnsupportedExl3Width;
         if (p.sk > 1 and z == 0) return error.Exl3Scratch;
 
         var r: launch_.Args = .{};
@@ -283,13 +364,13 @@ pub const Linear = struct {
                 try launch_.launch(l.mpg[mi], .{
                     .grid = .{ .x = @intCast(w.n / 128 * ((m + rg - 1) / rg)), .y = p.sk, .z = 1 },
                     .block = .{ .x = @intCast(p.wk * 32), .y = 1, .z = 1 },
-                    .shared = sharedBytes(w, m),
+                    .shared = sharedBytesForDecodeWithMin(w, m, eff_sms, eff_min),
                 }, s, &args);
             },
             .linear => |idx| try launch_.launch(l.fns[idx], .{
                 .grid = .{ .x = @intCast(w.n / 128 * p.sk), .y = 1, .z = 1 },
                 .block = .{ .x = @intCast(p.wk * 32), .y = 1, .z = 1 },
-                .shared = sharedBytes(w, m),
+                .shared = sharedBytesForDecodeWithMin(w, m, eff_sms, eff_min),
                 .pdl = l.pdl, // prefetches its weights, then waits for the rotation
             }, s, &args),
         }
@@ -377,7 +458,7 @@ pub const Dense = struct {
         const seg = de.lin.segments orelse return false;
         if (de.implementation != .reference or rows == 0 or rows > groups.segment_rows or !groups.segmentable(ws)) return false;
         const sc = try de.allocateGroup(s, groupBytesAt(&ws, rows, rows));
-        try seg.run(s, ws, xs, ys, rows, sc, de.lin.pdl);
+        try seg.run(s, ws, xs, ys, rows, sc, de.lin.pdl, de.lin.decodeSms(rows));
         return true;
     }
 
@@ -460,8 +541,11 @@ pub const Dense = struct {
     }
 
     fn blocks(de: *Dense, s: Stream, w: Weight, x: u64, x_dtype: DType, rows: usize, y: u64, y_dtype: DType) !void {
-        const p = planOf(w);
-        const z: u64 = if (p.sk > 1) try de.scratch(&de.z, Linear.zBytes(w, 128)) else 0;
+        const eff_sms = de.lin.decodeSms(rows);
+        const eff_min = de.lin.decodeMinTiles(rows);
+        const p = planOfForDecodeWithMin(w, eff_sms, eff_min);
+        const z_need = if (eff_sms != 0) Linear.zBytesForDecodeWithMin(w, rows, eff_sms, eff_min) else Linear.zBytes(w, 128);
+        const z: u64 = if (p.sk > 1) try de.scratch(&de.z, z_need) else 0;
         const counters = try de.grownCounters(s, Linear.counterBytes(w));
         const xe: u64 = if (x_dtype == .f32) 4 else 2;
         const ye: u64 = if (y_dtype == .f32) 4 else 2;
@@ -469,7 +553,7 @@ pub const Dense = struct {
         while (r < rows) : (r += 128) {
             const m = @min(rows - r, 128);
             const xh = try de.scratch(&de.xh, m * w.k * 2);
-            try de.lin.matmul(s, w, x + @as(u64, r) * w.k * xe, x_dtype, m, y + @as(u64, r) * w.n * ye, y_dtype, xh, z, counters);
+            try de.lin.matmulWithSms(s, w, x + @as(u64, r) * w.k * xe, x_dtype, m, y + @as(u64, r) * w.n * ye, y_dtype, xh, z, counters, eff_sms, eff_min);
         }
     }
 };

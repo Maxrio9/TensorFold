@@ -14,4 +14,7 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_DFLASH2_BV_FULL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; full-vocabulary Block Verification when top_k is off)" },
     .{ .name = "TF_INKLING2_DFLASH2_BV_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; log Block Verification vs keyed-race acceptance stats)" },
     .{ .name = "TF_INKLING2_PROFILE_ROUND", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; log per-stage CUDA event breakdown on warmup width=8)" },
+    .{ .name = "TF_EXL3_MIN_TILES", .scope = .cuda, .kind = .u32, .only = &.{ 0, 2, 3, 4, 6, 8 }, .forms = "0, 2, 3, 4, 6, or 8 (default 0 auto from SM count; min K tiles per warp in EXL3 decode split-K)" },
+    .{ .name = "TF_INKLING2_GATE_SPLIT", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default auto: 0 on sm_120 >= 120 SMs, 1 on Spark/others; split decode gate up/norm)" },
+    .{ .name = "TF_INKLING2_MOE_GATE_SK", .scope = .cuda, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .forms = "0, 1, 2, or 4 (default 0 auto; Mini decode MoE gate/up split-K)" },
 };

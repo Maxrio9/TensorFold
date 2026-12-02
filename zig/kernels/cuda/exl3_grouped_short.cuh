@@ -96,12 +96,12 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
         x = (mat ? a.x1 : a.x0) + (size_t)row * a.k + kt0 * 16 + 2 * t;
     }
     float acc[SHORT_NT][4] = {};
-    constexpr int COLS = SHORT_NT * 16;
     // Pad the member stride so the ordered K reduction can read by column.
     constexpr int HALF_NT = SHORT_NT / 2, HALF_COLS = HALF_NT * 16;
     __shared__ __align__(16) union {
         uint32_t stages[SHORT_WARPS][SHORT_NT * tile_words<8>()];
         float red[SHORT_WARPS][HALF_COLS][SHORT_ROWS + 1];
+        float red_fast[SHORT_WARPS][2][SHORT_NT * 16];
     } sh;
     if constexpr (Vector) {
         uint32_t* stage = sh.stages[warp];
@@ -137,6 +137,31 @@ __device__ __forceinline__ void grouped_short(const GroupedArgs a, int item, int
 #undef TF_EXL3_SHORT
             default: __trap();
         }
+    }
+
+    if (count <= 2) {
+        __syncthreads();
+        if (t == 0) {
+#pragma unroll
+            for (int j = 0; j < SHORT_NT; ++j) {
+                const int c = j * 16 + g;
+                sh.red_fast[warp][0][c] = acc[j][0];
+                sh.red_fast[warp][0][c + 8] = acc[j][2];
+                if (count == 2) {
+                    sh.red_fast[warp][1][c] = acc[j][1];
+                    sh.red_fast[warp][1][c + 8] = acc[j][3];
+                }
+            }
+        }
+        __syncthreads();
+        const int col = threadIdx.x;
+        for (int m = 0; m < count; ++m) {
+            const float sum = sh.red_fast[0][m][col] + sh.red_fast[1][m][col]
+                            + sh.red_fast[2][m][col] + sh.red_fast[3][m][col];
+            const int row = a.members[first + m];
+            a.z[(((size_t)mat * a.sk + split) * a.p + row) * a.n + nt0 * 16 + col] = sum;
+        }
+        return;
     }
 
 #pragma unroll

@@ -122,3 +122,49 @@ test "pinnedColumns launches the parent's plan where columns plans its own shape
     try std.testing.expectError(error.Exl3Shape, whole.pinnedColumns(64, 128));
     try std.testing.expectError(error.Exl3Shape, whole.pinnedColumns(12160, 256));
 }
+
+test "SM-aware narrow-decode split-K preserves Spark defaults, scales high-SM occupancy, and adds zero VRAM" {
+    const groups = @import("exl3_groups.zig");
+    const shapes = [_]Weight{
+        weight(2304, 4096, 12), // global q
+        weight(2304, 512, 12), // global k/v
+        weight(4096, 2304, 12), // global o
+        weight(2304, 3072, 12), // local q
+        weight(2304, 1024, 12), // local k/v
+        weight(3072, 2304, 12), // local o
+    };
+    const global_o = shapes[2];
+    const local_o = shapes[5];
+
+    // Spark (48 SMs) and offline planner (sms=0) stay untouched at (192, 8).
+    for ([_]usize{ 0, 48 }) |sms| {
+        try expectEqual(@as(u32, 8), exl3.planOfForDecode(global_o, sms).sk);
+        try expectEqual(@as(u32, 4), exl3.planOfForDecode(local_o, sms).sk);
+    }
+
+    // RTX PRO 4500 (82 SMs) and 4090 (128 SMs) scale global_o -> 16 and local_o -> 8.
+    for ([_]usize{ 82, 128 }) |sms| {
+        try expectEqual(@as(u32, 16), exl3.planOfForDecode(global_o, sms).sk);
+        try expectEqual(@as(u32, 8), exl3.planOfForDecode(local_o, sms).sk);
+    }
+
+    // RTX 5090 (170 SMs) and RTX PRO 6000 (188 SMs) scale both o_proj shapes -> 16 splits (288 CTAs).
+    for ([_]usize{ 170, 188 }) |sms| {
+        try expectEqual(@as(u32, 16), exl3.planOfForDecode(global_o, sms).sk);
+        try expectEqual(@as(u32, 16), exl3.planOfForDecode(local_o, sms).sk);
+    }
+
+    // Zero-VRAM-growth invariant across every Mini projection shape and GPU tier.
+    for (shapes) |w| {
+        const cap = exl3.Dense.reserveBytes(w).z;
+        for ([_]usize{ 0, 48, 82, 128, 170, 188 }) |sms| {
+            try std.testing.expect(exl3.Linear.zBytesForDecode(w, 16, sms) <= cap);
+        }
+    }
+
+    // seg_wc_1 (56 CTAs on Mini) keeps rows>=4 on Spark (48 SMs) and skips <=16 rows when SMs > 56.
+    try expectEqual(@as(usize, 4), groups.segWcMinRows(0, 56));
+    try expectEqual(@as(usize, 4), groups.segWcMinRows(48, 56));
+    try expectEqual(@as(usize, 17), groups.segWcMinRows(82, 56));
+    try expectEqual(@as(usize, 17), groups.segWcMinRows(188, 56));
+}

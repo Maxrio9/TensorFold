@@ -1,5 +1,6 @@
 //! The EXL3 routed experts (exl3/experts.cu's device code): the group, the grouped GEMMs, the epilogues.
 const std = @import("std");
+const platform = @import("sys");
 const driver = @import("driver.zig");
 const module = @import("module.zig");
 const launch_ = @import("launch.zig");
@@ -189,6 +190,7 @@ pub const Experts = struct {
     plan_rotate: Function = undefined,
     plan_finish: Function = undefined,
     plan_finish_after: Function = undefined, // the same, the clamp on silu's output (experts.Layer.after: Ling)
+    gate_sk_override: u32 = 0,
 
     pub const VectorLoads = struct {
         rot: Function,
@@ -234,6 +236,7 @@ pub const Experts = struct {
         e.capped = try e.mod.function("tf_exl3_gateup_capped");
         e.down_combine = try e.mod.function("tf_exl3_down_combine");
         e.down_combine_rows = e.mod.function("tf_ink2_exl3_down_combine_rows") catch null;
+        e.gate_sk_override = try platform.environment.read(u32, "TF_INKLING2_MOE_GATE_SK", 0);
         return e;
     }
 
@@ -298,7 +301,8 @@ pub const Experts = struct {
         const maxm_a: i32 = if (items) i32d(tile) else i32d(rows);
         const use_vector = items and it.?.vector and resident == null and rows <= 128 and l.act_mode == 3 and
             l.codebook == .mul1 and (tile == 8 or tile == 16 or tile == 32);
-        const gate_sk: u32 = if (use_vector and tile >= 16 and d % (16 * 4 * 2) == 0) 2 else g_sk;
+        const gate_sk_ov: u32 = if (use_vector and tile == 8) e.gate_sk_override else 0;
+        const gate_sk: u32 = if (gate_sk_ov != 0 and gate_sk_ov <= g_sk and d % (16 * @as(usize, gate_sk_ov) * 4) == 0) gate_sk_ov else if (use_vector and tile >= 16 and d % (16 * 4 * 2) == 0) 2 else g_sk;
         const vector = if (use_vector) e.x3ld else null;
         const k8 = items and it.?.k8;
         const proj = if (items and it.?.f16acc and tile == 32 and l.act_mode == 3 and e.f16acc != null) e.f16acc.? else if (vector) |v| (if (k8 and tile == 8) (v.projection_k8[0] orelse v.projection[0]) else if (k8 and tile == 16) (v.projection_k8[1] orelse v.projection[1]) else if (k8 and tile == 32) (v.projection_k8[2] orelse v.projection[2]) else v.projection[if (tile == 8) 0 else if (tile == 16) 1 else 2]) else if (resident) |r| r.down.function else switch (tile) {
