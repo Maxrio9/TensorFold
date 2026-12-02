@@ -85,6 +85,15 @@ pub fn plan(k: usize, n: usize, gateup: bool) !u32 {
 }
 
 /// One call's buffers (exl3/experts.py Scratch), laid out in scratch()'s order, each 256-byte aligned.
+pub const Prof = struct {
+    route_ms: f64 = 0,
+    rot_ms: f64 = 0,
+    gu_ms: f64 = 0,
+    act_ms: f64 = 0,
+    dn_ms: f64 = 0,
+    comb_ms: f64 = 0,
+};
+
 pub const Scratch = struct {
     xg: u64, // fp16 [P, D], the rotated gate inputs
     xu: u64, // fp16 [P, D], the rotated up inputs
@@ -244,6 +253,14 @@ pub const Experts = struct {
 
     /// run() on an item plan (`it`): the grouped kernels in standard mode, the slot rows in `ey` (0: scratch y).
     pub fn runWith(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items) !void {
+        return e.runWithImpl(s, l, x, x_stride, x_dtype, pick, wts, rows, out, sc, ey, it, false, null);
+    }
+
+    pub fn runWithProf(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items, ev: *[7]stream_.Event) !void {
+        return e.runWithImpl(s, l, x, x_stride, x_dtype, pick, wts, rows, out, sc, ey, it, true, ev);
+    }
+
+    fn runWithImpl(e: *const Experts, s: Stream, l: Layer, x: u64, x_stride: usize, x_dtype: DType, pick: u64, wts: u64, rows: usize, out: u64, sc: Scratch, ey: u64, it: ?Items, comptime prof: bool, ev: ?*[7]stream_.Event) !void {
         const d = l.dims;
         const w = l.width;
         const slots = sc.slots;
@@ -299,6 +316,7 @@ pub const Experts = struct {
         const std_a: i32 = if (items) 1 else 0;
         const skip_a: i32 = if (items) i32d(l.experts) else -1;
 
+        if (prof) try ev.?[0].record(s);
         if (live_combine) {
             try it.?.router.routeLive(s, pick, p, plan_experts, tile, it.?.plan);
         } else if (items) {
@@ -316,6 +334,7 @@ pub const Experts = struct {
             try launch_.launch(e.group, .{ .grid = .{ .x = 1, .y = 1, .z = 1 }, .block = .{ .x = 1024, .y = 1, .z = 1 }, .shared = @intCast(rows * slots * 4) }, s, &a);
         }
 
+        if (prof) try ev.?[1].record(s);
         var r: launch_.Args = .{};
         r.add(x);
         r.add(i32d(x_stride));
@@ -334,6 +353,7 @@ pub const Experts = struct {
             .pdl = vector != null,
         }, s, &r);
 
+        if (prof) try ev.?[2].record(s);
         var g: launch_.Args = .{};
         g.add(sc.xg);
         g.add(sc.xu);
@@ -363,6 +383,7 @@ pub const Experts = struct {
             .pdl = vector != null,
         }, s, &g);
 
+        if (prof) try ev.?[3].record(s);
         var ep: launch_.Args = .{};
         ep.add(sc.z);
         ep.add(pick);
@@ -383,6 +404,7 @@ pub const Experts = struct {
             .pdl = vector != null,
         }, s, &ep);
 
+        if (prof) try ev.?[4].record(s);
         var dn: launch_.Args = .{};
         dn.add(sc.xd);
         dn.add(sc.xd);
@@ -412,6 +434,7 @@ pub const Experts = struct {
             .pdl = vector != null,
         }, s, &dn);
 
+        if (prof) try ev.?[5].record(s);
         var cb: launch_.Args = .{};
         cb.add(sc.z);
         cb.add(pick);
@@ -429,6 +452,7 @@ pub const Experts = struct {
             .grid = .{ .x = @intCast(rows), .y = @intCast(d / 128) },
             .block = .{ .x = @intCast(32 * slots) },
         }, s, &cb);
+        if (prof) try ev.?[6].record(s);
     }
 };
 

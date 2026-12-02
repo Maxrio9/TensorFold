@@ -13,4 +13,5 @@ pub const rules = [_]Rule{
     .{ .name = "TF_INKLING2_DFLASH2_BV", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; exact Block Verification for sampled DFlash2 drafts)" },
     .{ .name = "TF_INKLING2_DFLASH2_BV_FULL", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 1; full-vocabulary Block Verification when top_k is off)" },
     .{ .name = "TF_INKLING2_DFLASH2_BV_STATS", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; log Block Verification vs keyed-race acceptance stats)" },
+    .{ .name = "TF_INKLING2_PROFILE_ROUND", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0; log per-stage CUDA event breakdown on warmup width=8)" },
 };

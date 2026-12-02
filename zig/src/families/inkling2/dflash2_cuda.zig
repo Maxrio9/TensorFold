@@ -370,6 +370,16 @@ pub const Drafter = struct {
         }, s, &args);
     }
 
+    pub const DraftProf = struct {
+        layers_ms: f64 = 0,
+        head_ms: f64 = 0,
+        topk_map_ms: f64 = 0,
+        project_ms: f64 = 0,
+        select_ms: f64 = 0,
+        download_ms: f64 = 0,
+        total_ms: f64 = 0,
+    };
+
     const Block = struct {
         d: *Drafter,
         m: *const engine.Model,
@@ -378,6 +388,10 @@ pub const Drafter = struct {
 
         fn run(ptr: *anyopaque, s: cuda.Stream) anyerror!void {
             const b: *Block = @ptrCast(@alignCast(ptr));
+            return runImpl(b, s, false, null);
+        }
+
+        fn runImpl(b: *Block, s: cuda.Stream, comptime prof_on: bool, ev: ?*[7]cuda.Event) anyerror!void {
             const d = b.d;
             const a = d.scratch;
             const k = &b.k.glue;
@@ -386,6 +400,7 @@ pub const Drafter = struct {
             const serial = session != null;
             const batch = b.key.batch;
             const rows = batch * block;
+            if (prof_on) try ev.?[0].record(s);
             try ops.embed(k, s, a.walk, rows, b.m.w.embed, b.m.w.embed_norm, a.residual, h, target.eps);
             for (d.w.layer, 0..) |l, i| {
                 try d.convInput(k, s, l.input_norm, l.attention_conv, batch, serial);
@@ -403,6 +418,7 @@ pub const Drafter = struct {
             const tails = batch * n;
             const x = if (serial or batch == 1) a.normed + h * 2 else a.conv;
             if (!serial and batch > 1) try launch(d.tail, s, n, batch, 1, 256, .{ a.normed, x, @as(i32, h) });
+            if (prof_on) try ev.?[1].record(s);
             const v = target.unpadded_vocab;
             const hot = if (d.w.base != null) (if (d.w.hot != 0) d.w.hot else if (b.m.lazy_head) |head| head.hot else 0) else 0;
             const map = if (d.w.hot != 0) d.w.hot_map else if (b.m.lazy_head) |head| head.row_map else 0;
@@ -419,6 +435,7 @@ pub const Drafter = struct {
                 try d.dense.rows(s, x, h, b.m.w.unembed, a.logits_f32, v, tails, v, h);
                 try ops.tobf(k, s, a.logits_f32, tails, v, v, a.logits, v, 0, v);
             }
+            if (prof_on) try ev.?[2].record(s);
             try b.k.draws.topkRowsMode(s, a.logits, columns, w_.top_k, a.top_parts, a.top, tails, @import("sys").environment.read(bool, "TF_INKLING2_DFLASH2_TOP16_RADIX", true) catch true);
             if (radixCheck()) {
                 if (b.k.draws.topk_radix16_fn == null) return error.DFlash2RadixCheckUnavailable;
@@ -429,7 +446,9 @@ pub const Drafter = struct {
             if (hot != 0) try launch(d.map_top, s, (tails * w_.top_k + 255) / 256, 1, 1, 256, .{
                 a.top, map, @as(i32, @intCast(tails)), @as(u32, @intCast(columns)),
             });
+            if (prof_on) try ev.?[3].record(s);
             try d.project(k, s, x, d.w.project, a.projected, tails, w_.rank, h);
+            if (prof_on) try ev.?[4].record(s);
             if (!serial and b.key.sampled != 0) {
                 try launch(d.stage_rules, s, 1, 1, 1, 32, .{
                     a.inputs + @offsetOf(Inputs, "rule"), a.rules, @as(i32, @intCast(batch)),
@@ -456,8 +475,42 @@ pub const Drafter = struct {
                     );
                 }
             }
+            if (prof_on) try ev.?[5].record(s);
         }
     };
+
+    pub fn profileProposal(d: *Drafter, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, proposals: []const Proposal) !DraftProf {
+        const a = d.scratch;
+        const key = if (proposals.len == 1) try d.singleInputs(s, proposals[0]) else blk: {
+            var inputs: Inputs = std.mem.zeroes(Inputs);
+            const key = try d.batchInputs(s, proposals, &inputs);
+            try cuda.copy_source.enqueue(d.memory.d, a.inputs, std.mem.asBytes(&inputs), s);
+            break :blk key;
+        };
+        var b: Block = .{ .d = d, .m = m, .k = k, .key = key };
+        var ev: [7]cuda.Event = undefined;
+        for (&ev, 0..) |*e, j| {
+            errdefer for (ev[0..j]) |*prev| prev.deinit();
+            e.* = try cuda.Event.init(d.memory.d, true);
+        }
+        defer for (&ev) |*e| e.deinit();
+        try Block.runImpl(&b, s, true, &ev);
+        if (d.readback == null) d.readback = try cuda.HostBuffer.alloc(d.memory.d, @sizeOf(@FieldType(Inputs, "walk")));
+        const readback = d.readback.?;
+        const result = readback.slice([block]u32)[0..proposals.len];
+        try d.memory.downloadAsync(a.walk - d.memory.ptr, std.mem.sliceAsBytes(result), s.handle);
+        try ev[6].record(s);
+        try s.synchronize();
+        return .{
+            .layers_ms = try cuda.Event.elapsedMs(ev[0], ev[1]),
+            .head_ms = try cuda.Event.elapsedMs(ev[1], ev[2]),
+            .topk_map_ms = try cuda.Event.elapsedMs(ev[2], ev[3]),
+            .project_ms = try cuda.Event.elapsedMs(ev[3], ev[4]),
+            .select_ms = try cuda.Event.elapsedMs(ev[4], ev[5]),
+            .download_ms = try cuda.Event.elapsedMs(ev[5], ev[6]),
+            .total_ms = try cuda.Event.elapsedMs(ev[0], ev[6]),
+        };
+    }
 
     pub fn propose(d: *Drafter, slot: usize, m: *const engine.Model, k: *const engine.Kernels, s: cuda.Stream, pending: u32, n: usize, rule: ?u64) !void {
         try d.proposeGroup(m, k, s, &.{.{ .slot = slot, .pending = pending, .n = n, .rule = rule }}, false);

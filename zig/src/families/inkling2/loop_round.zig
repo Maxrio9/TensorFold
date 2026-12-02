@@ -180,7 +180,111 @@ pub fn execute(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape) !void {
     return executePrompt(m, k, s, shape, null);
 }
 
+pub const RoundProf = struct {
+    embed_ms: f64 = 0,
+    attn_mix_ms: f64 = 0,
+    attn_qkv_ms: f64 = 0,
+    attn_kv_attend_ms: f64 = 0,
+    attn_o_conv_ms: f64 = 0,
+    mlp_mix_ms: f64 = 0,
+    router_ms: f64 = 0,
+    moe_ms: f64 = 0,
+    moe_route_ms: f64 = 0,
+    moe_rot_ms: f64 = 0,
+    moe_gu_ms: f64 = 0,
+    moe_act_ms: f64 = 0,
+    moe_dn_ms: f64 = 0,
+    moe_comb_ms: f64 = 0,
+    mlp_conv_ms: f64 = 0,
+    bank_copy_ms: f64 = 0,
+    final_head_ms: f64 = 0,
+    total_ms: f64 = 0,
+    visits: usize = 0,
+};
+
+const ProfState = struct {
+    ev_start: cuda.Event,
+    ev_embed: cuda.Event,
+    ev_end: cuda.Event,
+    visits: [][10]cuda.Event,
+    moe: [][7]cuda.Event,
+    ran: usize = 0,
+};
+
 pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, images: ?@import("mini_vision.zig").Rows) !void {
+    return executePromptImpl(m, k, s, shape, images, false, null);
+}
+
+pub fn profilePrompt(gpa: std.mem.Allocator, m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape) !RoundProf {
+    const n = m.layout.n;
+    const visits = try gpa.alloc([10]cuda.Event, n);
+    defer gpa.free(visits);
+    const moe = try gpa.alloc([7]cuda.Event, n);
+    defer gpa.free(moe);
+    var init_v: usize = 0;
+    var init_m: usize = 0;
+    var ev_start = try cuda.Event.init(m.d, true);
+    defer ev_start.deinit();
+    var ev_embed = try cuda.Event.init(m.d, true);
+    defer ev_embed.deinit();
+    var ev_end = try cuda.Event.init(m.d, true);
+    defer ev_end.deinit();
+    errdefer {
+        for (visits[0..init_v]) |*row| for (row) |*e| e.deinit();
+        for (moe[0..init_m]) |*row| for (row) |*e| e.deinit();
+    }
+    for (visits) |*row| {
+        for (row, 0..) |*e, j| {
+            errdefer for (row[0..j]) |*prev| prev.deinit();
+            e.* = try cuda.Event.init(m.d, true);
+        }
+        init_v += 1;
+    }
+    for (moe) |*row| {
+        for (row, 0..) |*e, j| {
+            errdefer for (row[0..j]) |*prev| prev.deinit();
+            e.* = try cuda.Event.init(m.d, true);
+        }
+        init_m += 1;
+    }
+    defer {
+        for (visits) |*row| for (row) |*e| e.deinit();
+        for (moe) |*row| for (row) |*e| e.deinit();
+    }
+    var st: ProfState = .{ .ev_start = ev_start, .ev_embed = ev_embed, .ev_end = ev_end, .visits = visits, .moe = moe };
+    try executePromptImpl(m, k, s, shape, null, true, &st);
+    try s.synchronize();
+    var out: RoundProf = .{ .visits = st.ran };
+    out.total_ms = try cuda.Event.elapsedMs(ev_start, ev_end);
+    out.embed_ms = try cuda.Event.elapsedMs(ev_start, ev_embed);
+    for (0..st.ran) |i| {
+        const ve = &visits[i];
+        out.attn_mix_ms += try cuda.Event.elapsedMs(ve[0], ve[1]);
+        out.attn_qkv_ms += try cuda.Event.elapsedMs(ve[1], ve[2]);
+        out.attn_kv_attend_ms += try cuda.Event.elapsedMs(ve[2], ve[3]);
+        out.attn_o_conv_ms += try cuda.Event.elapsedMs(ve[3], ve[4]);
+        out.mlp_mix_ms += try cuda.Event.elapsedMs(ve[4], ve[5]);
+        out.router_ms += try cuda.Event.elapsedMs(ve[5], ve[6]);
+        out.moe_ms += try cuda.Event.elapsedMs(ve[6], ve[7]);
+        out.mlp_conv_ms += try cuda.Event.elapsedMs(ve[7], ve[8]);
+        out.bank_copy_ms += try cuda.Event.elapsedMs(ve[8], ve[9]);
+        if (m.w.c.exl3) {
+            const me = &moe[i];
+            out.moe_route_ms += try cuda.Event.elapsedMs(me[0], me[1]);
+            out.moe_rot_ms += try cuda.Event.elapsedMs(me[1], me[2]);
+            out.moe_gu_ms += try cuda.Event.elapsedMs(me[2], me[3]);
+            out.moe_act_ms += try cuda.Event.elapsedMs(me[3], me[4]);
+            out.moe_dn_ms += try cuda.Event.elapsedMs(me[4], me[5]);
+            out.moe_comb_ms += try cuda.Event.elapsedMs(me[5], me[6]);
+        }
+    }
+    if (st.ran > 0) {
+        out.final_head_ms = try cuda.Event.elapsedMs(visits[st.ran - 1][9], ev_end);
+    }
+    return out;
+}
+
+fn executePromptImpl(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, images: ?@import("mini_vision.zig").Rows, comptime prof_on: bool, prof: ?*ProfState) !void {
     const c = m.w.c.text;
     const h: usize = c.hidden;
     const rows = shape.rows;
@@ -200,6 +304,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const selected = m.slot;
     defer m.slot = selected;
     const conv_at = m.layout.at(0).conv_offset;
+    if (prof_on) try prof.?.ev_start.record(s);
     for (parts) |part| {
         m.slot = part.slot;
         if (part.record) try m.copy(s, m.slots[part.slot].backup.ptr, m.slotBase() + conv_at, m.layout.bytes - conv_at);
@@ -207,6 +312,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
 
     try ops.embed(&k.glue, s, m.s.ids, rows, m.w.embed, m.w.embed_norm, m.s.partial_a, h, c.eps);
     if (images) |p| try p.splice(m.d, s, rows, h, m.s.partial_a);
+    if (prof_on) try prof.?.ev_embed.record(s);
     var partial = m.s.partial_a;
     var next = m.s.partial_b;
     var n_blocks: usize = 0;
@@ -219,6 +325,10 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
     const main_visits = m.w.p.n_visits;
     const reference_visits = m.layout.n - main_visits;
     for (0..m.layout.n) |visit_i| {
+        if (prof_on) {
+            prof.?.ran = visit_i + 1;
+            try prof.?.visits[visit_i][0].record(s);
+        }
         const reference = visit_i >= first_exit and visit_i < first_exit + reference_visits;
         const slot = if (reference) main_visits + visit_i - first_exit else visit_i - if (visit_i >= first_exit) reference_visits else 0;
         const visit = m.w.p.referenceVisit(@intCast(slot), lp);
@@ -320,12 +430,14 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             trimmed = true;
             break;
         }
+        if (prof_on) try prof.?.visits[visit_i][1].record(s);
         if (lw.attn.exl3) |a| {
             try k.projectAttention(s, a, .{ u_q, u_k, u_v }, .{ m.s.q_raw, m.s.k_raw, m.s.v_raw, m.s.gate }, rows, !shape.decode and shape.count == 1, shape.decode);
         } else {
             try loop_math.projectQkv(&k.loop, s, u_q, u_k, u_v, lw.attn.wq, lw.attn.wk, lw.attn.wv, m.s.q_raw, m.s.k_raw, m.s.v_raw, rows, h, q_width, kv_width);
             try ops.rowdot(&k.glue, s, u_q, lw.attn.gate, m.s.gate, rows, q_width, h, true, false);
         }
+        if (prof_on) try prof.?.visits[visit_i][2].record(s);
         try ops.rowdot(&k.glue, s, u_q, lw.attn.wr, m.s.rel_raw, rows, layer.heads.q * c.d_rel, h, true, false);
         try ops.rowdot(&k.glue, s, u_q, lw.attn.sink, m.s.sink, rows, layer.heads.q, h, true, false);
 
@@ -434,6 +546,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
                 try attention.relTable(&k.attn, s, r, m.s.rel_prepared, lw.attn.rel_proj, m.s.rel_table);
             try attention.attend(&k.attn, s, r, geometry, stride, part_capacity, m.s.q_prepared, cache, m.s.rel_table, m.s.part_o, m.s.part_ml, m.s.sink + head_off, m.s.gate + q_off, m.s.attn_heads + q_off);
         }
+        if (prof_on) try prof.?.visits[visit_i][3].record(s);
         if (lw.attn.exl3) |a|
             try k.project(s, a.o, m.s.attn_heads, rows, m.s.attn_out, shape.decode)
         else
@@ -454,6 +567,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             .rows = 0,
             .mode = 1,
         });
+        if (prof_on) try prof.?.visits[visit_i][4].record(s);
 
         const mlp_query = m.w.mlp_queries[visit.layer];
         const mlp_blocks = m.s.blocks[0..n_blocks];
@@ -485,12 +599,18 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         } else {
             try ops.mix(&k.glue, s, m.mixArgs(mlp_blocks, m.s.t, mlp_query, .{ lw.mlp_norm, lw.mlp_norm, lw.mlp_norm }, m.s.normalized, 1, false, rows));
         }
+        if (prof_on) try prof.?.visits[visit_i][5].record(s);
         try ops.rowdotDecode(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, true, shape.decode);
         try ops.topkWithWarp(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, shape.decode and m.w.c.exl3 and k.glue.warp_router);
+        if (prof_on) try prof.?.visits[visit_i][6].record(s);
         switch (lw.experts) {
             .modelopt => |e| try modelopt.run(&k.moe.modelopt, s, e, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch),
-            .exl3 => |e| try exl3_experts.runDecode(&k.moe.exl3, s, e.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, e.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, m.s.exl3_scratch.?, shape.decode),
+            .exl3 => |e| if (prof_on)
+                try exl3_experts.runDecodeProf(&k.moe.exl3, s, e.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, e.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, m.s.exl3_scratch.?, shape.decode, &prof.?.moe[visit_i])
+            else
+                try exl3_experts.runDecode(&k.moe.exl3, s, e.layer, .{ .gate = c.gate_cap, .up = c.up_cap }, e.bits, m.s.normalized, h, .bf16, m.s.route_pick, m.s.route_weights, rows, m.s.moe_out, m.s.exl3_scratch.?, shape.decode),
         }
+        if (prof_on) try prof.?.visits[visit_i][7].record(s);
         try convResidual(m, k, s, parts, visit.cache_slot, 3, batched, .{
             .x = m.s.moe_out,
             .state = 0,
@@ -503,6 +623,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             .rows = 0,
             .mode = 2,
         });
+        if (prof_on) try prof.?.visits[visit_i][8].record(s);
         std.mem.swap(u64, &partial, &next);
 
         if (visit.layer + 1 == lp.core_start) try m.copy(s, m.s.prelude, partial, rows * h * 2);
@@ -514,16 +635,23 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             try m.copy(s, m.s.bank0, m.s.blocks[n_blocks - 1], rows * h * 2);
             try m.copy(s, m.s.bank1, partial, rows * h * 2);
         }
+        if (prof_on) try prof.?.visits[visit_i][9].record(s);
     }
 
     const heads = shape.heads;
-    if (heads == 0 and taps == null) return;
+    if (heads == 0 and taps == null) {
+        if (prof_on) try prof.?.ev_end.record(s);
+        return;
+    }
     const tail = if (trimmed) m.trim_tail else 0;
     var mix = m.mixArgs(m.s.blocks[0..n_blocks], partial + tail * h * 2, m.w.output_query, .{ m.w.norm, m.w.norm, m.w.norm }, m.s.hidden + tail * h * 2, 1, true, rows - tail);
     for (mix.blocks[0..n_blocks]) |*b| b.* += tail * h * 2;
     try ops.mix(&k.glue, s, mix);
     if (taps) |t| try @import("dspark_ops.zig").tap(t.function, s, m.s.hidden + tail * h * 2, t.buffer + tail * @import("dspark_cuda.zig").tap_stride, rows - tail, h, 3);
-    if (heads == 0) return;
+    if (heads == 0) {
+        if (prof_on) try prof.?.ev_end.record(s);
+        return;
+    }
     const hidden = m.s.hidden + shape.head0 * h * 2;
     if (m.loopcd.weight != 0 and !shape.skip_ref_head) {
         try m.copy(s, m.loopcd.pair_hidden, hidden, heads * h * 2);
@@ -537,9 +665,15 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
             try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, n_head_rows * c.unpadded_vocab);
             try ops.softcap(&k.glue, s, m.s.logits, n_head_rows * c.unpadded_vocab, c.logit_cap);
         }
-        return m.loopcd.applyRef(k, s, m.s.logits, ref_logits, heads, c.unpadded_vocab);
+        try m.loopcd.applyRef(k, s, m.s.logits, ref_logits, heads, c.unpadded_vocab);
+        if (prof_on) try prof.?.ev_end.record(s);
+        return;
     }
-    if (shape.lazy_k != 0) return m.lazy_head.?.forwardWithX(s, hidden, m.w.unembed, m.w.unembed_x, heads, m.s.logits, shape.lazy_k);
+    if (shape.lazy_k != 0) {
+        try m.lazy_head.?.forwardWithX(s, hidden, m.w.unembed, m.w.unembed_x, heads, m.s.logits, shape.lazy_k);
+        if (prof_on) try prof.?.ev_end.record(s);
+        return;
+    }
     const fp8 = if (m.fp8_head) if (m.lazy_head) |*head| head.row_map == 0 and head.weight.n == c.unpadded_vocab and head.weight.k == h else false else false;
     var capped = false;
     if (fp8) {
@@ -554,6 +688,7 @@ pub fn executePrompt(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         try loop_math.roundBf16(&k.loop, s, m.s.logits, m.s.logits, heads * c.unpadded_vocab);
         try ops.softcap(&k.glue, s, m.s.logits, heads * c.unpadded_vocab, c.logit_cap);
     }
+    if (prof_on) try prof.?.ev_end.record(s);
 }
 
 // Adapted from MiaAI-Lab/Inkling-2-Mini-DGX-Spark-TensorFold @ 7defca9, 0020, MiaAI Lab, Apache-2.0.

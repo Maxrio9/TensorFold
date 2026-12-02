@@ -372,14 +372,22 @@ pub const Kernels = struct {
 };
 
 pub fn runDecode(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool) !void {
-    if (decode and rows <= sc.rows and bits.lo >= 6 and bits.lo <= bits.hi and bits.hi <= 8) {
+    return runDecodeImpl(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, decode, null);
+}
+
+pub fn runDecodeProf(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool, ev: *[7]cuda.Event) !void {
+    return runDecodeImpl(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, decode, ev);
+}
+
+fn runDecodeImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool, ev: ?*[7]cuda.Event) !void {
+    if (decode and rows <= sc.rows and bits.lo >= 6 and bits.lo <= bits.hi and bits.hi <= 8 and ev == null) {
         if (e.moe_fused) |f| {
             var c = l;
             c.caps = .{ caps.gate, caps.up };
             if (try f.run(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc)) return;
         }
     }
-    try run(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, decode);
+    try runImpl(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, decode, ev);
 }
 
 fn scratchFlag(name: [:0]const u8) !bool {
@@ -421,6 +429,10 @@ fn planAt(l: ex.Layer, sc: ex.Scratch) grouped.Plan {
 
 /// exl3_experts.Experts.runWith on core's item plan, with the softcaps as act_mode 3.
 pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool) !void {
+    return runImpl(e, s, l, caps, bits, x, x_stride, x_dtype, pick, wts, rows, out, sc, decode, null);
+}
+
+fn runImpl(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bits, x: u64, x_stride: usize, x_dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch, decode: bool, ev: ?*[7]cuda.Event) !void {
     if (rows < 1 or rows > sc.rows or sc.slots < 1 or sc.slots > 32) return error.BadExperts;
     if (l.experts < 1 or l.experts > 512 or l.codebook != .mul1 or l.gu_stride != 0) return error.BadExperts;
     if (bits.lo < 2 or bits.hi > 16 or bits.lo > bits.hi) return error.BadExpertBits; // core decodes 1 to 8 bits
@@ -459,7 +471,10 @@ pub fn run(e: *const Kernels, s: cuda.Stream, l: ex.Layer, caps: Caps, bits: Bit
         .no_assignment = decode and rows * sc.slots <= grouped.small and sc.slots == 8 and e.main.live_combine != null,
         .weighted_combine = e.main.down_combine_rows,
     };
-    try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
+    if (ev) |events|
+        try e.main.runWithProf(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it, events)
+    else
+        try e.main.runWith(s, c, x, x_stride, x_dtype, pick, wts, rows, out, sc, 0, it);
 }
 
 fn runGm(e: *const Kernels, gm: Gm, s: cuda.Stream, l: ex.Layer, caps: Caps, x: u64, stride: usize, dtype: ex.DType, pick: u64, wts: u64, rows: usize, out: u64, sc: ex.Scratch) !void {

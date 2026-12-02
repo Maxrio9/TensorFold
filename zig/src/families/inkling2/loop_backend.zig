@@ -147,6 +147,7 @@ pub const Backend = struct {
         const max = @min(b.costs.len, b.m.context);
         const lazy_k: u8 = @intFromBool(d.* == .dflash2 and b.m.lazy_head != null);
         const samples: usize = if (d.* == .dflash2) 3 else 1;
+        const profile_round = try environment.read(bool, "TF_INKLING2_PROFILE_ROUND", false);
         for (1..max + 1) |width| {
             const verify_ms = try g.price(b.m, b.k, b.s, io, width, lazy_k, samples);
             var propose_ms: f64 = 0;
@@ -165,9 +166,51 @@ pub const Backend = struct {
                 }
                 propose_ms = graph.median(times[0..samples]);
             }
+            if (profile_round) {
+                std.debug.print("[profile] warm width={d} verify_ms={d:.3} propose_ms={d:.3} total_ms={d:.3} lazy_k={d}\n", .{
+                    width, verify_ms, propose_ms, verify_ms + propose_ms, lazy_k,
+                });
+            }
             b.costs[width - 1] = .{ .width = @intCast(width), .ms = verify_ms + propose_ms };
             b.shared_costs[width - 1] = .{ .width = @intCast(width), .ms = verify_ms };
             if (width == 2 or (d.* == .dflash2 and width == max)) b.propose_ms = propose_ms;
+        }
+        if (profile_round and max > 1) {
+            const zeros: [engine.window_rows]u32 = @splat(0);
+            try b.m.reset(b.s);
+            const chain: round.Chain = .{ .slot = b.m.slot, .position = 0, .tokens = zeros[0..max], .record = true };
+            const shape = try round.prepareDecode(b.m, b.k, b.s, &.{chain}, max, true, lazy_k);
+            var warmup_rp = try round.profilePrompt(b.gpa, b.m, b.k, b.s, shape);
+            _ = &warmup_rp;
+            try b.m.reset(b.s);
+            const shape2 = try round.prepareDecode(b.m, b.k, b.s, &.{chain}, max, true, lazy_k);
+            const rp = try round.profilePrompt(b.gpa, b.m, b.k, b.s, shape2);
+            const session = d.session(0);
+            session.reset();
+            var ev_a0 = try cuda.Event.init(b.d, true);
+            defer ev_a0.deinit();
+            var ev_a1 = try cuda.Event.init(b.d, true);
+            defer ev_a1.deinit();
+            try ev_a0.record(b.s);
+            try d.absorb(0, &b.k.glue, b.s, b.m.taps.?.buffer, 0, max, b.m.w.c.text.eps);
+            try ev_a1.record(b.s);
+            try b.s.synchronize();
+            const absorb_ms: f64 = try cuda.Event.elapsedMs(ev_a0, ev_a1);
+            if (d.* == .dflash2) {
+                const proposal: draft_runtime.Drafter.Proposal = .{ .slot = 0, .pending = 0, .n = max - 1, .rule = null };
+                const dp = try d.dflash2.profileProposal(b.m, b.k, b.s, &.{proposal});
+                std.debug.print(
+                    "[profile] ungraphed width={d} total={d:.3}ms | embed={d:.3} attn_mix={d:.3} qkv={d:.3} kv_attn={d:.3} o_conv={d:.3} mlp_mix={d:.3} router={d:.3} moe={d:.3} mlp_conv={d:.3} bank={d:.3} head={d:.3}\n" ++
+                        "[profile] moe_sub width={d} route={d:.3} rot={d:.3} gu_proj={d:.3} act={d:.3} dn_proj={d:.3} combine={d:.3}\n" ++
+                        "[profile] draft absorb={d:.3}ms propose={d:.3}ms (layers={d:.3} head={d:.3} topk_map={d:.3} proj={d:.3} select={d:.3} d2h={d:.3})\n",
+                    .{
+                        max, rp.total_ms, rp.embed_ms, rp.attn_mix_ms, rp.attn_qkv_ms, rp.attn_kv_attend_ms, rp.attn_o_conv_ms,
+                        rp.mlp_mix_ms, rp.router_ms, rp.moe_ms, rp.mlp_conv_ms, rp.bank_copy_ms, rp.final_head_ms,
+                        max, rp.moe_route_ms, rp.moe_rot_ms, rp.moe_gu_ms, rp.moe_act_ms, rp.moe_dn_ms, rp.moe_comb_ms,
+                        absorb_ms, dp.total_ms, dp.layers_ms, dp.head_ms, dp.topk_map_ms, dp.project_ms, dp.select_ms, dp.download_ms,
+                    },
+                );
+            }
         }
         b.priced_width = max;
         d.session(0).reset();
