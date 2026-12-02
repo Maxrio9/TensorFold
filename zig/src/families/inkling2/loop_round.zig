@@ -603,6 +603,9 @@ fn executePromptImpl(m: *Model, k: *Kernels, s: cuda.Stream, shape: Shape, image
         if (prof_on) try prof.?.visits[visit_i][5].record(s);
         try ops.rowdotDecode(&k.glue, s, m.s.normalized, lw.router, m.s.route_scores, rows, c.experts, h, true, shape.decode);
         try ops.topkWithWarp(&k.glue, s, m.s.route_scores, lw.router_bias, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk, c.route_scale, shape.decode and m.w.c.exl3 and k.glue.warp_router);
+        if (shape.decode and m.w.c.exl3 and rows <= 8 and c.topk == 8 and (k.glue.moe_topk > 0 or k.glue.moe_batch_prune)) {
+            try ops.prunePicks(&k.glue, s, m.s.route_pick, m.s.route_weights, rows, c.experts, c.topk);
+        }
         if (prof_on) try prof.?.visits[visit_i][6].record(s);
         switch (lw.experts) {
             .modelopt => |e| try modelopt.run(&k.moe.modelopt, s, e, .{ .gate = c.gate_cap, .up = c.up_cap }, m.s.normalized, h, m.s.route_pick, m.s.route_weights, rows, c.topk, m.s.moe_out, m.s.moe_scratch),

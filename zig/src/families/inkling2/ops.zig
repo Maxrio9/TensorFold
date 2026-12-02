@@ -78,6 +78,11 @@ pub const Kernels = struct {
     topk: cuda.Function,
     topk_warp: ?cuda.Function,
     warp_router: bool,
+    prune_picks: ?cuda.Function,
+    moe_topk: u32,
+    moe_batch_prune: bool,
+    moe_keep_min: u32,
+    moe_min_wt: u32,
     gateup: cuda.Function,
     conv: cuda.Function,
     conv_vec4: ?cuda.Function,
@@ -125,6 +130,11 @@ pub const Kernels = struct {
             .topk = try mod.function("tf_ink2_topk"),
             .topk_warp = mod.function("tf_ink2_topk_warp") catch null,
             .warp_router = warp_router,
+            .prune_picks = mod.function("tf_ink2_prune_picks") catch null,
+            .moe_topk = try @import("sys").environment.read(u32, "TF_INKLING2_MOE_TOPK", 0),
+            .moe_batch_prune = try @import("sys").environment.read(bool, "TF_INKLING2_MOE_BATCH_PRUNE", false),
+            .moe_keep_min = try @import("sys").environment.read(u32, "TF_INKLING2_MOE_KEEP_MIN", 4),
+            .moe_min_wt = try @import("sys").environment.read(u32, "TF_INKLING2_MOE_MIN_WT", 100),
             .gateup = try mod.function("tf_ink2_gateup"),
             .conv = try mod.function("tf_ink2_conv"),
             .conv_vec4 = mod.function("tf_ink2_conv_vec4") catch null,
@@ -297,6 +307,23 @@ pub fn topkWithWarp(k: *const Kernels, s: cuda.Stream, scores: u64, bias: u64, p
         return go(f, s, .{ .x = @intCast((rows + 3) / 4) }, 128, &a);
     }
     try go(k.topk, s, .{ .x = @intCast(rows) }, 512, &a);
+}
+
+/// Optional decode expert pruning (fixed top-K or batch-aware frequency/weight pruning) setting dropped slots to `experts`.
+pub fn prunePicks(k: *const Kernels, s: cuda.Stream, pick: u64, wts: u64, rows: usize, experts: usize, slots: usize) !void {
+    if (rows == 0 or rows > 8 or slots != 8 or experts > 256) return;
+    const f = k.prune_picks orelse return;
+    var a: cuda.Args = .{};
+    a.add(pick);
+    a.add(wts);
+    a.add(int(rows));
+    a.add(int(experts));
+    a.add(int(slots));
+    a.add(int(k.moe_topk));
+    a.add(int(@intFromBool(k.moe_batch_prune)));
+    a.add(int(k.moe_keep_min));
+    a.add(int(k.moe_min_wt));
+    try go(f, s, .{ .x = 1 }, 64, &a);
 }
 
 /// The softcapped SwiGLU epilogue over `p` (row, slot) pairs, `n` wide: the grid of exl3_experts' gate/up epilogue.

@@ -17,4 +17,8 @@ pub const rules = [_]Rule{
     .{ .name = "TF_EXL3_MIN_TILES", .scope = .cuda, .kind = .u32, .only = &.{ 0, 2, 3, 4, 6, 8 }, .forms = "0, 2, 3, 4, 6, or 8 (default 0 auto from SM count; min K tiles per warp in EXL3 decode split-K)" },
     .{ .name = "TF_INKLING2_GATE_SPLIT", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default auto: 0 on sm_120 >= 120 SMs, 1 on Spark/others; split decode gate up/norm)" },
     .{ .name = "TF_INKLING2_MOE_GATE_SK", .scope = .cuda, .kind = .u32, .only = &.{ 0, 1, 2, 4 }, .forms = "0, 1, 2, or 4 (default 0 auto; Mini decode MoE gate/up split-K)" },
+    .{ .name = "TF_INKLING2_MOE_TOPK", .scope = .cuda, .kind = .u32, .only = &.{ 0, 4, 5, 6, 7 }, .forms = "0, 4, 5, 6, or 7 (default 0 off; experimental fixed lossy decode top-K expert cap)" },
+    .{ .name = "TF_INKLING2_MOE_BATCH_PRUNE", .scope = .cuda, .kind = .flag, .forms = "0 or 1 (default 0 off; experimental lossy decode batch-frequency/weight expert pruning)" },
+    .{ .name = "TF_INKLING2_MOE_KEEP_MIN", .scope = .cuda, .kind = .u32, .only = &.{ 2, 3, 4, 5, 6 }, .forms = "2, 3, 4, 5, or 6 (default 4; min kept expert slots per row under TF_INKLING2_MOE_BATCH_PRUNE=1)" },
+    .{ .name = "TF_INKLING2_MOE_MIN_WT", .scope = .cuda, .kind = .u32, .min = 0, .max = 1000, .forms = "0..1000 (default 100; weight permille vs top-0 threshold under TF_INKLING2_MOE_BATCH_PRUNE=1)" },
 };

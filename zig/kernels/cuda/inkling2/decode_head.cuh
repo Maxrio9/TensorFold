@@ -57,6 +57,65 @@ extern "C" __global__ void __launch_bounds__(128) tf_ink2_topk_warp(
     }
 }
 
+extern "C" __global__ void __launch_bounds__(64) tf_ink2_prune_picks(
+    int* __restrict__ picks, float* __restrict__ weights, int rows, int experts, int slots,
+    int fixed_topk, int batch_prune, int keep_min, int min_wt_permille) {
+    if (rows <= 0 || rows > 8 || slots != 8 || experts <= 0 || experts > 256) return;
+    __shared__ int freq[256];
+    __shared__ int sp[8][8];
+    __shared__ float sw[8][8];
+    const int tid = threadIdx.x;
+    freq[tid] = 0;
+    freq[tid + 64] = 0;
+    freq[tid + 128] = 0;
+    freq[tid + 192] = 0;
+    const int r = tid >> 3, s = tid & 7;
+    if (r < rows) {
+        sp[r][s] = picks[tid];
+        sw[r][s] = weights[tid];
+    }
+    __syncthreads();
+    if (r < rows) {
+        const int e = sp[r][s];
+        if (e >= 0 && e < experts) atomicAdd(&freq[e], 1);
+    }
+    __syncthreads();
+    if (tid < rows) {
+        float orig_sum = 0.0f;
+        float top0 = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            orig_sum += sw[tid][i];
+            top0 = fmaxf(top0, sw[tid][i]);
+        }
+        bool keep[8];
+        float kept_sum = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int e = sp[tid][i];
+            if (fixed_topk > 0) {
+                keep[i] = (i < fixed_topk);
+            } else if (batch_prune) {
+                keep[i] = (i < keep_min) || (e >= 0 && e < experts && freq[e] >= 2) ||
+                          (sw[tid][i] * 1000.0f >= top0 * static_cast<float>(min_wt_permille));
+            } else {
+                keep[i] = true;
+            }
+            if (keep[i]) kept_sum += sw[tid][i];
+        }
+        if (kept_sum <= 1e-12f) {
+            keep[0] = true;
+            kept_sum = sw[tid][0];
+        }
+        const float ratio = kept_sum > 0.0f ? (orig_sum / kept_sum) : 1.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            picks[tid * 8 + i] = keep[i] ? sp[tid][i] : experts;
+            weights[tid * 8 + i] = keep[i] ? sw[tid][i] * ratio : 0.0f;
+        }
+    }
+}
+
 namespace ink2h {
 
 constexpr unsigned kNegativeInf = 0x007f, kPositiveInf = 0xff80;
