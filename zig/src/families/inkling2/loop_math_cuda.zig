@@ -128,13 +128,23 @@ fn go(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, a: *cuda.
     try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads } }, s, a);
 }
 
+fn arShared(a: ArArgs) u32 {
+    if (a.c > 2304 or @rem(a.c, 8) != 0 or a.n_blocks < 0 or a.n_blocks > max_blocks) return 0;
+    const pe: usize = if (a.partial_bf16 != 0) 2 else 4;
+    return @intCast((@as(usize, @intCast(a.n_blocks)) * 2 + pe) * @as(usize, @intCast(a.c)));
+}
+
+fn goShared(f: cuda.Function, s: cuda.Stream, grid: cuda.Dim3, threads: u32, shared: u32, a: *cuda.Args) !void {
+    try cuda.launch.launch(f, .{ .grid = grid, .block = .{ .x = threads }, .shared = shared }, s, a);
+}
+
 /// Unnormalized block attention residual. No scratch; nq <= 3 and at most 8 completed blocks plus `partial`.
 pub fn ar(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     if (a.n_blocks < 0 or a.n_blocks > max_blocks or a.nq <= 0 or a.nq > max_queries or a.rows <= 0 or a.c <= 0)
         return error.Inkling2LoopArShape;
     var args: cuda.Args = .{};
     args.add(a);
-    try go(k.ar_fn, s, .{ .x = @intCast(a.rows) }, 512, &args);
+    try goShared(k.ar_fn, s, .{ .x = @intCast(a.rows) }, 512, arShared(a), &args);
 }
 
 /// AR plus each query's unit-norm inverse `inv_h` (FP32 [nq][rows]) for LOOP_TC gates.
@@ -144,7 +154,7 @@ pub fn arInv(k: *const Kernels, s: cuda.Stream, a: ArArgs, inv_h: u64) !void {
     var args: cuda.Args = .{};
     args.add(a);
     args.add(inv_h);
-    try go(k.ar_inv.?, s, .{ .x = @intCast(a.rows) }, 512, &args);
+    try goShared(k.ar_inv.?, s, .{ .x = @intCast(a.rows) }, 512, arShared(a), &args);
 }
 
 /// Three sliding-attention roles start with the same raw AR row.
@@ -154,7 +164,7 @@ pub fn arRoles(k: *const Kernels, s: cuda.Stream, a: ArArgs) !void {
     if (a.rows >= 1) if (k.ar_broadcast) |f| {
         var args: cuda.Args = .{};
         args.add(a);
-        return go(f, s, .{ .x = @intCast(a.rows) }, 512, &args);
+        return goShared(f, s, .{ .x = @intCast(a.rows) }, 512, arShared(a), &args);
     };
     var role = a;
     const stride = @as(u64, @intCast(a.rows)) * @as(u64, @intCast(a.c)) * @sizeOf(f32);

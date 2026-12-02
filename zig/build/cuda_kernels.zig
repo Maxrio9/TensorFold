@@ -58,6 +58,7 @@ pub const kernels = [_]Kernel{
     .{ .name = "vit", .flags = glue }, // ours: vision towers' LayerNorm, Linear epilogues, activations, unshuffle
     .{ .name = "act_rows", .flags = &.{"-O3"} }, // ours: SwiGLU, output gates, group sums (cuda/act_rows.zig)
     .{ .name = "qmmf", .flags = &.{"-O3"}, .native_fp = true }, // nvfp4/qmmf.cu (FP8G, FP4), tensorfold_nvfp4_v3
+    .{ .name = "qmmf_nat8", .src = "qmmf", .flags = &.{ "-O3", "-DTF_QMMF_FP8_NATIVE_ALL" }, .arch_specific = true }, // qmmf.cu with native e4m3x2 widening on FP8/FP8G tiles (MiaAI-Lab patch 0045 adapted)
     .{ .name = "dense_rows", .flags = &.{"-O3"} }, // ours: bf16 rows times weight rows into fp32 (cuda/dense_rows.zig)
     .{ .name = "inkling2_attn", .src = "inkling2/attention", .flags = &.{"-O3"} }, // ours: Inkling 2's relative-bias attention
     .{ .name = "inkling2_pattn", .src = "inkling2/prompt_attention", .flags = &.{"-O3"}, .arch_specific = true }, // ours: Inkling 2's global-layer prompt attention

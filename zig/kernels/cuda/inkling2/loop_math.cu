@@ -1,6 +1,7 @@
 // Inkling 2 Mini: raw block residuals, two-bank messages, rank-64 gates and three-input QKV projection.
 #include <cstdint>
 #include <cuda_bf16.h>
+#include <cuda_pipeline.h>
 
 namespace ink2l {
 
@@ -15,6 +16,21 @@ __device__ __forceinline__ float bfr(float f) { return bf(tobf(f)); }
 __device__ __forceinline__ float warpSum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
+}
+
+// 512-thread reduction over 16 warps in a fixed order: warp butterfly, then warp 0 over the 16 partials.
+template <int N>
+__device__ __forceinline__ void blockSums16(float (&v)[N], float* sh) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    for (int i = 0; i < N; ++i) v[i] = warpSum(v[i]);
+    __syncthreads();
+    if (lane == 0)
+        for (int i = 0; i < N; ++i) sh[i * 16 + w] = v[i];
+    __syncthreads();
+    for (int i = 0; i < N; ++i) {
+        const float t = lane < 16 ? sh[i * 16 + lane] : 0.0f;
+        v[i] = __shfl_sync(0xffffffffu, warpSum(t), 0);
+    }
 }
 
 // Every call has the same reduction tree: lanes' strided chains, each warp's butterfly, then warp 0 over partials.
@@ -54,15 +70,145 @@ struct ArArgs {
     float eps;
 };
 
+// Single-stage all-column SMEM copy for ar (C <= 2304, C % 8 == 0), falling back to coalesced scalar on unaligned slices.
+__device__ __forceinline__ void arStage(const ArArgs& a, size_t row, uint16_t* sb, unsigned char* sp) {
+    const int C = a.C;
+    const int pe = a.partial_bf16 ? 2 : 4;
+    bool align16 = (((reinterpret_cast<uintptr_t>(a.partial) + row * C * pe) & 15u) == 0);
+    for (int j = 0; j < a.n_blocks; ++j)
+        align16 &= (((reinterpret_cast<uintptr_t>(a.blocks[j]) + row * C * 2) & 15u) == 0);
+    if (align16) {
+        const int chunks = C / 8;
+        for (int j = 0; j < a.n_blocks; ++j)
+            for (int i = threadIdx.x; i < chunks; i += blockDim.x)
+                __pipeline_memcpy_async(sb + static_cast<size_t>(j) * C + i * 8, a.blocks[j] + row * C + i * 8, 16);
+        const unsigned char* p = static_cast<const unsigned char*>(a.partial) + row * C * pe;
+        for (int i = threadIdx.x; i < C * pe / 16; i += blockDim.x) __pipeline_memcpy_async(sp + i * 16, p + i * 16, 16);
+        __pipeline_commit();
+        __pipeline_wait_prior(0);
+    } else {
+        for (int j = 0; j < a.n_blocks; ++j)
+            for (int c = threadIdx.x; c < C; c += blockDim.x)
+                sb[static_cast<size_t>(j) * C + c] = a.blocks[j][row * C + c];
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            if (a.partial_bf16)
+                reinterpret_cast<uint16_t*>(sp)[c] = static_cast<const uint16_t*>(a.partial)[row * C + c];
+            else
+                reinterpret_cast<float*>(sp)[c] = static_cast<const float*>(a.partial)[row * C + c];
+        }
+    }
+    __syncthreads();
+}
+
 // The AR half of Small's residual mix, without its fused RMSNorm. Needed before Mini's controller, not just after it.
 template <int Copies = 1, bool WriteInv = false>
 __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: indexing a by-value copy put it in local memory
     constexpr int kArCache = 5;
-    __shared__ float sh[32 * (1 + kMaxQueries)];
+    constexpr int kV = (kMaxBlocks + 1) * kMaxQueries;
+    __shared__ float sh[16 * kV];
     __shared__ float wts[kMaxQueries][kMaxBlocks + 1];
     __shared__ float rr[kMaxBlocks + 1];
+    extern __shared__ __align__(16) unsigned char smem[];
     const size_t row = blockIdx.x;
     const int n = a.n_blocks + 1;
+    if (a.C <= 2304 && (a.C & 7) == 0 && a.n_blocks >= 0 && a.n_blocks <= kMaxBlocks) {
+        const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+        uint16_t* sb = reinterpret_cast<uint16_t*>(smem);
+        unsigned char* sp = smem + static_cast<size_t>(a.n_blocks) * a.C * 2;
+        arStage(a, row, sb, sp);
+        auto smem_entry = [&](int j, int c) -> float {
+            if (j < a.n_blocks) return bf(sb[static_cast<size_t>(j) * a.C + c]);
+            return a.partial_bf16 ? bf(reinterpret_cast<const uint16_t*>(sp)[c])
+                                  : reinterpret_cast<const float*>(sp)[c];
+        };
+        for (int j = 0; j < n; ++j) {
+            float ss = 0.0f;
+#pragma unroll
+            for (int k = 0; k < kArCache; ++k) {
+                const int c = threadIdx.x + k * 512;
+                if (c < a.C) {
+                    const float x = smem_entry(j, c);
+                    ss = __fmaf_rn(x, x, ss);
+                }
+            }
+            ss = warpSum(ss);
+            if (lane == 0) sh[j * 16 + warp] = ss;
+        }
+        __syncthreads();
+        if (warp < n) {
+            const float s_tot = warpSum(lane < 16 ? sh[warp * 16 + lane] : 0.0f);
+            if (lane == 0) rr[warp] = rsqrtf(__fadd_rn(__fdiv_rn(s_tot, static_cast<float>(a.C)), a.eps));
+        }
+        __syncthreads();
+        for (int j = 0; j < n; ++j) {
+            const float rj = rr[j];
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+#pragma unroll
+            for (int k = 0; k < kArCache; ++k) {
+                const int c = threadIdx.x + k * 512;
+                if (c < a.C) {
+                    const float normalized = __fmul_rn(smem_entry(j, c), rj);
+                    d0 = __fmaf_rn(__ldg(&a.query[c]), normalized, d0);
+                    if (a.nq > 1) d1 = __fmaf_rn(__ldg(&a.query[static_cast<size_t>(a.C) + c]), normalized, d1);
+                    if (a.nq > 2) d2 = __fmaf_rn(__ldg(&a.query[static_cast<size_t>(2) * a.C + c]), normalized, d2);
+                }
+            }
+            d0 = warpSum(d0);
+            if (a.nq > 1) d1 = warpSum(d1);
+            if (a.nq > 2) d2 = warpSum(d2);
+            if (lane == 0) {
+                sh[(j * kMaxQueries + 0) * 16 + warp] = d0;
+                if (a.nq > 1) sh[(j * kMaxQueries + 1) * 16 + warp] = d1;
+                if (a.nq > 2) sh[(j * kMaxQueries + 2) * 16 + warp] = d2;
+            }
+        }
+        __syncthreads();
+        if (warp < n) {
+            const float qs = queryScale(a.C);
+            for (int q = 0; q < a.nq; ++q) {
+                const float dt = warpSum(lane < 16 ? sh[(warp * kMaxQueries + q) * 16 + lane] : 0.0f);
+                if (lane == 0) wts[q][warp] = __fmul_rn(dt, qs);
+            }
+        }
+        __syncthreads();
+        if (threadIdx.x < a.nq) {
+            float* l = wts[threadIdx.x];
+            float m = -INFINITY, d = 0.0f;
+            for (int j = 0; j < n; ++j) m = fmaxf(m, l[j]);
+            for (int j = 0; j < n; ++j) d = __fadd_rn(d, expf(l[j] - m));
+            for (int j = 0; j < n; ++j) l[j] = __fdiv_rn(expf(l[j] - m), d);
+        }
+        __syncthreads();
+        float ss_h[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int k = 0; k < kArCache; ++k) {
+            const int c = threadIdx.x + k * 512;
+            if (c >= a.C) break;
+            float h[kMaxQueries] = {0.0f, 0.0f, 0.0f};
+            for (int j = 0; j < n; ++j) {
+                const float z = __fmul_rn(smem_entry(j, c), rr[j]);
+#pragma unroll
+                for (int q = 0; q < kMaxQueries; ++q)
+                    if (q < a.nq) h[q] = __fmaf_rn(wts[q][j], z, h[q]);
+            }
+#pragma unroll
+            for (int q = 0; q < kMaxQueries; ++q) {
+                if (q >= a.nq) break;
+                if constexpr (WriteInv) ss_h[q] = __fmaf_rn(h[q], h[q], ss_h[q]);
+                float* out = a.out + (static_cast<size_t>(q) * a.rows + row) * a.C;
+#pragma unroll
+                for (int copy = 0; copy < Copies; ++copy)
+                    out[static_cast<size_t>(copy) * a.rows * a.C + c] = h[q];
+            }
+        }
+        if constexpr (WriteInv) {
+            blockSums16<kMaxQueries>(ss_h, sh);
+            if (threadIdx.x < a.nq)
+                inv_h[static_cast<size_t>(threadIdx.x) * a.rows + row] =
+                    rsqrtf(__fadd_rn(__fdiv_rn(ss_h[threadIdx.x], static_cast<float>(a.C)), a.eps));
+        }
+        return;
+    }
     auto entry = [&](int j, int c) -> float {
         if (j < a.n_blocks) return bf(a.blocks[j][row * a.C + c]);
         return a.partial_bf16 ? bf(static_cast<const uint16_t*>(a.partial)[row * a.C + c])
@@ -79,7 +225,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
                 xv[k] = x;
                 if (c < a.C) ss[0] = __fmaf_rn(x, x, ss[0]);
             }
-            blockSums<1>(ss, sh);
+            blockSums16<1>(ss, sh);
             const float rj = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], static_cast<float>(a.C)), a.eps));
             if (threadIdx.x == 0) rr[j] = rj;
             float dots[kMaxQueries] = {0.0f, 0.0f, 0.0f};
@@ -93,7 +239,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
                         if (q < a.nq) dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
                 }
             }
-            blockSums<kMaxQueries>(dots, sh);
+            blockSums16<kMaxQueries>(dots, sh);
             if (threadIdx.x == 0)
 #pragma unroll
                 for (int q = 0; q < kMaxQueries; ++q)
@@ -131,7 +277,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
             }
         }
         if constexpr (WriteInv) {
-            blockSums<kMaxQueries>(ss_h, sh);
+            blockSums16<kMaxQueries>(ss_h, sh);
             if (threadIdx.x < a.nq)
                 inv_h[static_cast<size_t>(threadIdx.x) * a.rows + row] =
                     rsqrtf(__fadd_rn(__fdiv_rn(ss_h[threadIdx.x], static_cast<float>(a.C)), a.eps));
@@ -144,7 +290,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
             const float x = entry(j, c);
             ss[0] = __fmaf_rn(x, x, ss[0]);
         }
-        blockSums<1>(ss, sh);
+        blockSums16<1>(ss, sh);
         if (threadIdx.x == 0) rr[j] = rsqrtf(__fadd_rn(__fdiv_rn(ss[0], static_cast<float>(a.C)), a.eps));
     }
     __syncthreads();
@@ -157,7 +303,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
             for (int q = 0; q < kMaxQueries; ++q)
                 if (q < a.nq) dots[q] = __fmaf_rn(a.query[static_cast<size_t>(q) * a.C + c], normalized, dots[q]);
         }
-        blockSums<kMaxQueries>(dots, sh);
+        blockSums16<kMaxQueries>(dots, sh);
         if (threadIdx.x == 0)
 #pragma unroll
             for (int q = 0; q < kMaxQueries; ++q)
@@ -188,7 +334,7 @@ __device__ void ar(const ArArgs& a, float* inv_h = nullptr) {  // by reference: 
         }
         if constexpr (WriteInv) {
             float s1[1] = {ss};
-            blockSums<1>(s1, sh);
+            blockSums16<1>(s1, sh);
             if (threadIdx.x == 0)
                 inv_h[static_cast<size_t>(q) * a.rows + row] =
                     rsqrtf(__fadd_rn(__fdiv_rn(s1[0], static_cast<float>(a.C)), a.eps));

@@ -195,9 +195,15 @@ pub const Lane = struct {
     clusters: bool, // sm_90 on: slices meet in a cluster's shared memory
     pdl: bool = false, // decode launches dependent (qmmf_kernel waits after its weight loads); weights fixed after load
 
+    /// TF_QMMF_BN64_NAT_E4M3=0 keeps the BF16-FMA fp8pair path on narrower tiles; default 1 loads qmmf_nat8 on sm_120+.
+    fn bn64NatE4m3() !bool {
+        return @import("sys").environment.read(bool, "TF_QMMF_BN64_NAT_E4M3", true);
+    }
+
     pub fn load(d: *const Driver, capability_major: u32) !Lane {
         if (!kernels.available) return error.BuiltWithoutKernels;
-        var mod = try Module.load(d, kernels.qmmf);
+        const use_nat8 = capability_major >= 12 and try bn64NatE4m3();
+        var mod = try Module.load(d, if (use_nat8) kernels.qmmf_nat8 else kernels.qmmf);
         errdefer mod.unload();
         var l: Lane = .{
             .mod = mod,

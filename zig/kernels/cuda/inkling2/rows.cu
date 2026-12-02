@@ -199,21 +199,65 @@ __device__ __forceinline__ void rowDotCapOrig(const uint16_t* __restrict__ x, co
 template <bool ApplyCap>
 __device__ __forceinline__ void rowDotVecMulti(const uint16_t* __restrict__ x, const uint16_t* __restrict__ W,
                                                void* __restrict__ out, int rows, int J, int C, int out_bf16, int act, float cap) {
-    __shared__ __align__(16) uint16_t xs[8][256];
-    __shared__ __align__(16) uint16_t ws[8][256];
+    if (C <= 0) return;
+    constexpr int kWarps = 4;
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int r0 = static_cast<int>(blockIdx.x) * 8;
     const int nr = min(8, rows - r0);
-    const int j = static_cast<int>(blockIdx.y) * 8 + warp;
+    const int j = static_cast<int>(blockIdx.y) * kWarps + warp;
     const bool valid_j = j < J;
     float acc[8];
 #pragma unroll
     for (int r = 0; r < 8; ++r) acc[r] = 0.0f;
 
+#if __CUDA_ARCH__ >= 800
+    __shared__ __align__(16) uint16_t xs[2][8][256];
+    __shared__ __align__(16) uint16_t ws[2][kWarps][256];
+    auto issue = [&](int stage, int c0) {
+        if (nr == 8) {
+            tf_common::cp16(&xs[stage][warp][lane * 8], x + static_cast<size_t>(r0 + warp) * C + c0 + lane * 8);
+            tf_common::cp16(&xs[stage][warp + 4][lane * 8], x + static_cast<size_t>(r0 + warp + 4) * C + c0 + lane * 8);
+        } else {
+            for (int r = warp; r < nr; r += kWarps)
+                tf_common::cp16(&xs[stage][r][lane * 8], x + static_cast<size_t>(r0 + r) * C + c0 + lane * 8);
+        }
+        if (valid_j)
+            tf_common::cp16(&ws[stage][warp][lane * 8], W + static_cast<size_t>(j) * C + c0 + lane * 8);
+        tf_common::cp_commit();
+    };
+    issue(0, 0);
+    for (int c0 = 0, s = 0; c0 < C; c0 += 256, s ^= 1) {
+        tf_common::cp_wait<0>();
+        __syncthreads();
+        if (c0 + 256 < C) issue(s ^ 1, c0 + 256);
+        if (valid_j) {
+            if (nr == 8) {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int col = m * 32 + lane;
+                    const float wval = bf(ws[s][warp][col]);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r) acc[r] += bf(xs[s][r][col]) * wval;
+                }
+            } else {
+#pragma unroll
+                for (int m = 0; m < 8; ++m) {
+                    const int col = m * 32 + lane;
+                    const float wval = bf(ws[s][warp][col]);
+#pragma unroll
+                    for (int r = 0; r < 8; ++r)
+                        if (r < nr) acc[r] += bf(xs[s][r][col]) * wval;
+                }
+            }
+        }
+    }
+#else
+    __shared__ __align__(16) uint16_t xs[8][256];
+    __shared__ __align__(16) uint16_t ws[kWarps][256];
     for (int c0 = 0; c0 < C; c0 += 256) {
-        if (warp < nr)
-            *reinterpret_cast<uint4*>(&xs[warp][lane * 8]) =
-                *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + warp) * C + c0 + lane * 8);
+        for (int r = warp; r < nr; r += kWarps)
+            *reinterpret_cast<uint4*>(&xs[r][lane * 8]) =
+                *reinterpret_cast<const uint4*>(x + static_cast<size_t>(r0 + r) * C + c0 + lane * 8);
         if (valid_j)
             *reinterpret_cast<uint4*>(&ws[warp][lane * 8]) =
                 __ldg(reinterpret_cast<const uint4*>(W + static_cast<size_t>(j) * C + c0 + lane * 8));
@@ -224,13 +268,13 @@ __device__ __forceinline__ void rowDotVecMulti(const uint16_t* __restrict__ x, c
                 const int col = m * 32 + lane;
                 const float wval = bf(ws[warp][col]);
 #pragma unroll
-                for (int r = 0; r < 8; ++r) {
+                for (int r = 0; r < 8; ++r)
                     if (r < nr) acc[r] += bf(xs[r][col]) * wval;
-                }
             }
         }
         __syncthreads();
     }
+#endif
     if (!valid_j) return;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
@@ -353,10 +397,19 @@ extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_cap(
         ink2r::rowDotCapOrig<false, true>(x, W, out, rows, j, c, 0, 0, cap);
 }
 
-extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_vec(
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rowdot_vec(
     const uint16_t* __restrict__ x, const uint16_t* __restrict__ W, void* __restrict__ out,
     int rows, int j, int c, int out_bf16, int act) {
     ink2r::rowDotVecMulti<false>(x, W, out, rows, j, c, out_bf16, act, 0.0f);
+}
+
+extern "C" __global__ void __launch_bounds__(128) tf_ink2_rowdot_tiles_bf16_16(
+    const uint16_t* x, const uint16_t* w, uint16_t* out, int rows, int j, int c, int act) {
+#if __CUDA_ARCH__ >= 1200
+    ink2r::ink2gemm16::rowDotMma16<true, false>(x, w, out, rows, j, c, act, 0.0f);
+#else
+    (void)x; (void)w; (void)out; (void)rows; (void)j; (void)c; (void)act;
+#endif
 }
 
 extern "C" __global__ void __launch_bounds__(256) tf_ink2_rowdot_tiles_cap(

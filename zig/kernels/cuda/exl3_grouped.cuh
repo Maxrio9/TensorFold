@@ -137,7 +137,7 @@ struct WarpTrellis {
         }
     }
 
-    __device__ __forceinline__ void gather(int d, int k, int nkt, uint32_t (&words)[NT][LW]) {
+    __device__ __forceinline__ void stage_step(int d, int k, int nkt) {
         __syncwarp();
 #pragma unroll
         for (int v = 0; v < Vecs; ++v) {
@@ -146,6 +146,10 @@ struct WarpTrellis {
         }
         if (k + PD < nkt) issue(d, k + PD);
         __syncwarp();
+    }
+
+    __device__ __forceinline__ void gather(int d, int k, int nkt, uint32_t (&words)[NT][LW]) {
+        stage_step(d, k, nkt);
         int word, offset;
         lane_start<K2>(lane, word, offset);
 #pragma unroll
@@ -175,25 +179,52 @@ __device__ __forceinline__ void vector_tiles(const uint32_t* T, int ntiles, int 
         for (int d = 0; d < Trellis::PD; ++d) {
             const int step = base + d;
             if (step >= nkt) break;
-            uint32_t words[NT][LW];
-            weights.gather(d, step, nkt, words);
-            const int k = (kt0 + step - activation_kt0) * 16;
-            uint32_t a[MT][4];
-#pragma unroll
-            for (int m = 0; m < MT; ++m) {
-                a[m][0] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
-                a[m][1] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
-                a[m][2] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
-                a[m][3] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
-            }
-#pragma unroll
-            for (int j = 0; j < NT; ++j) {
-                uint32_t b0[2], b1[2];
-                decode_lane<K2, CB_MUL1>(words[j], lane, b0, b1);
+            if constexpr (K2 == 8) {
+                weights.stage_step(d, step, nkt);
+                const int k = (kt0 + step - activation_kt0) * 16;
+                uint32_t a[MT][4];
 #pragma unroll
                 for (int m = 0; m < MT; ++m) {
-                    mma16816(acc[m][j][0], a[m], b0);
-                    mma16816(acc[m][j][1], a[m], b1);
+                    a[m][0] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
+                    a[m][1] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
+                    a[m][2] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
+                    a[m][3] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
+                }
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    // For K2 == 8, lane L needs words [(L + 31) & 31, L]: read stage[lane] once and shuffle prev lane.
+                    const uint32_t w1 = stage[j * 32 + lane];
+                    const uint32_t w0 = __shfl_sync(0xffffffffu, w1, (lane + 31) & 31);
+                    const uint32_t w[2] = {w0, w1};
+                    uint32_t b0[2], b1[2];
+                    decode_lane<8, CB_MUL1>(w, lane, b0, b1);
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        mma16816(acc[m][j][0], a[m], b0);
+                        mma16816(acc[m][j][1], a[m], b1);
+                    }
+                }
+            } else {
+                uint32_t words[NT][LW];
+                weights.gather(d, step, nkt, words);
+                const int k = (kt0 + step - activation_kt0) * 16;
+                uint32_t a[MT][4];
+#pragma unroll
+                for (int m = 0; m < MT; ++m) {
+                    a[m][0] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k) : 0u;
+                    a[m][1] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k) : 0u;
+                    a[m][2] = r0[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x0[m] + k + 8) : 0u;
+                    a[m][3] = r1[m] >= 0 ? *reinterpret_cast<const uint32_t*>(x1[m] + k + 8) : 0u;
+                }
+#pragma unroll
+                for (int j = 0; j < NT; ++j) {
+                    uint32_t b0[2], b1[2];
+                    decode_lane<K2, CB_MUL1>(words[j], lane, b0, b1);
+#pragma unroll
+                    for (int m = 0; m < MT; ++m) {
+                        mma16816(acc[m][j][0], a[m], b0);
+                        mma16816(acc[m][j][1], a[m], b1);
+                    }
                 }
             }
         }

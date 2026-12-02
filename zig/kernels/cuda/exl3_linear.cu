@@ -92,6 +92,32 @@ __device__ __forceinline__ void load_step(const uint32_t* step, int lane, uint32
         for (int q = 0; q < LW; ++q) raw[j * LW + q] = __ldg(step + j * TW + (word + q) % TW);
 }
 
+// Coalesced K2==8 step loader: each lane reads only its own non-overlapping word per tile; w[0] comes via warp shuffle.
+__device__ __forceinline__ void load_step_k8(const uint32_t* step, int lane, uint32_t (&raw)[8]) {
+#pragma unroll
+    for (int j = 0; j < 8; ++j) raw[j] = ldg_stream_u32(step + j * 32 + lane);
+}
+
+// Coalesced 128-bit streaming loader for K2==10 (320 words = 80 uint4) and K2==12 (384 words = 96 uint4).
+template <int K2>
+__device__ __forceinline__ void load_step_vec(const uint32_t* step, int lane, uint4 (&v)[3]) {
+    const uint4* p = reinterpret_cast<const uint4*>(step);
+    v[0] = tf_common::ld_nc(p + lane);
+    v[1] = tf_common::ld_nc(p + 32 + lane);
+    if constexpr (K2 == 12) v[2] = tf_common::ld_nc(p + 64 + lane);
+    else if (lane < 16) v[2] = tf_common::ld_nc(p + 64 + lane);
+}
+
+template <int K2>
+__device__ __forceinline__ void store_step_vec(uint32_t* warp_stg, int lane, const uint4 (&v)[3]) {
+    uint4* s4 = reinterpret_cast<uint4*>(warp_stg);
+    s4[lane] = v[0];
+    s4[32 + lane] = v[1];
+    if constexpr (K2 == 12) s4[64 + lane] = v[2];
+    else if (lane < 16) s4[64 + lane] = v[2];
+    __syncwarp();
+}
+
 // Tile j's lane words from a loaded step.
 template <int K2>
 __device__ __forceinline__ void step_lane_words(const uint32_t (&raw)[8 * lane_words<K2>()], int j,
@@ -140,14 +166,112 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_rot_group(RotGroupArgs
 }
 
 
+// Step loader & decoder shared by linear_body and linear_mpg_body: warp-shuffle (K2==8), vectorized 128b->SMEM (K2==10,12),
+// or register prefetch / streaming fallback (all other widths). Specialized per mode so inactive storage takes 0 regs.
+template <int K2, int Mode = (K2 == 8 ? 1 : (K2 == 10 || K2 == 12) ? 2 : (K2 <= 12 ? 3 : 0)), bool Overlap = true>
+struct StepLoader {
+    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+    static constexpr bool VEC = false;
+    static constexpr int VEC_WORDS = 0;
+
+    __device__ __forceinline__ void start(const uint32_t*, int) {}
+    __device__ __forceinline__ void begin_step(const uint32_t*, uint32_t*, int) {}
+    __device__ __forceinline__ void prefetch(const uint32_t*, int) {}
+    template <int CB>
+    __device__ __forceinline__ void decode(const uint32_t* step_tile, const uint32_t*, int j, int lane,
+                                           uint32_t (&b0)[2], uint32_t (&b1)[2]) const {
+        uint32_t w[LW];
+        ldg_lane_words<K2>(step_tile + j * TW, lane, w);
+        decode_lane<K2, CB>(w, lane, b0, b1);
+    }
+    __device__ __forceinline__ void end_step() {}
+};
+
+template <int K2, bool Overlap>
+struct StepLoader<K2, 1, Overlap> {
+    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+    static constexpr bool VEC = false;
+    static constexpr int VEC_WORDS = 0;
+    uint32_t cur8[8], nxt8[8];
+
+    __device__ __forceinline__ void start(const uint32_t* tile, int lane) { load_step_k8(tile, lane, cur8); }
+    __device__ __forceinline__ void begin_step(const uint32_t*, uint32_t*, int) {}
+    __device__ __forceinline__ void prefetch(const uint32_t* next_tile, int lane) { load_step_k8(next_tile, lane, nxt8); }
+    template <int CB>
+    __device__ __forceinline__ void decode(const uint32_t*, const uint32_t*, int j, int lane,
+                                           uint32_t (&b0)[2], uint32_t (&b1)[2]) const {
+        const uint32_t w1 = cur8[j];
+        uint32_t w[2] = {__shfl_sync(0xffffffffu, w1, (lane + 31) & 31), w1};
+        decode_lane<K2, CB>(w, lane, b0, b1);
+    }
+    __device__ __forceinline__ void end_step() {
+#pragma unroll
+        for (int q = 0; q < 8; ++q) cur8[q] = nxt8[q];
+    }
+};
+
+template <int K2, bool Overlap>
+struct StepLoader<K2, 2, Overlap> {
+    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
+    static constexpr bool VEC = true;
+    static constexpr int VEC_WORDS = K2 == 12 ? 384 : 320;
+    uint4 vec[Overlap ? 3 : 1];
+
+    __device__ __forceinline__ void start(const uint32_t* tile, int lane) {
+        if constexpr (Overlap) load_step_vec<K2>(tile, lane, vec);
+    }
+    __device__ __forceinline__ void begin_step(const uint32_t* step_tile, uint32_t* warp_stg, int lane) {
+        if constexpr (Overlap) {
+            store_step_vec<K2>(warp_stg, lane, vec);
+        } else {
+            uint4 tmp[3];
+            load_step_vec<K2>(step_tile, lane, tmp);
+            store_step_vec<K2>(warp_stg, lane, tmp);
+        }
+    }
+    __device__ __forceinline__ void prefetch(const uint32_t* next_tile, int lane) {
+        if constexpr (Overlap) load_step_vec<K2>(next_tile, lane, vec);
+    }
+    template <int CB>
+    __device__ __forceinline__ void decode(const uint32_t*, const uint32_t* warp_stg, int j, int lane,
+                                           uint32_t (&b0)[2], uint32_t (&b1)[2]) const {
+        uint32_t w[LW];
+        load_lane_words<K2>(warp_stg + j * TW, lane, w);
+        decode_lane<K2, CB>(w, lane, b0, b1);
+    }
+    __device__ __forceinline__ void end_step() { __syncwarp(); }
+};
+
+template <int K2, bool Overlap>
+struct StepLoader<K2, 3, Overlap> {
+    static constexpr int TW = tile_words<K2>(), LW = lane_words<K2>(), SR = 8 * LW;
+    static constexpr bool VEC = false;
+    static constexpr int VEC_WORDS = 0;
+    uint32_t cur[SR], nxt[SR];
+
+    __device__ __forceinline__ void start(const uint32_t* tile, int lane) { load_step<K2>(tile, lane, cur); }
+    __device__ __forceinline__ void begin_step(const uint32_t*, uint32_t*, int) {}
+    __device__ __forceinline__ void prefetch(const uint32_t* next_tile, int lane) { load_step<K2>(next_tile, lane, nxt); }
+    template <int CB>
+    __device__ __forceinline__ void decode(const uint32_t*, const uint32_t*, int j, int lane,
+                                           uint32_t (&b0)[2], uint32_t (&b1)[2]) const {
+        uint32_t w[LW];
+        step_lane_words<K2>(cur, j, w);
+        decode_lane<K2, CB>(w, lane, b0, b1);
+    }
+    __device__ __forceinline__ void end_step() {
+#pragma unroll
+        for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
+    }
+};
+
 // One program: (N / 128) * SK blocks, split-major like a (N / 128, SK) grid, WK warps each.
 template <int K2, int CB, int WK, bool Segmented = false>
-__device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
-    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
-    constexpr bool PF = K2 <= 12;                             // the next k step's words load while this one decodes
-    constexpr int SR = 8 * LW;
+__device__ __forceinline__ void linear_body(const LinearArgs& a, int bid, uint32_t* ext_stg = nullptr) {
+    using Loader = StepLoader<K2>;
     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
     __shared__ int last;
+    __shared__ __align__(16) uint4 local_stg[(!Segmented && Loader::VEC) ? WK * (K2 == 12 ? 96 : 80) : 1];
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
     const int RH = imin(M, 8);                                // rows of red a warp
     const int nb = bid % NB, split = bid / NB;
@@ -177,8 +301,8 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
         const half* x0 = static_cast<const half*>(a.xh) + (size_t)r0 * K;
         const half* x1 = static_cast<const half*>(a.xh) + (size_t)r1 * K;
         const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
-        uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
-        if constexpr (PF) load_step<K2>(tile, lane, cur);
+        Loader ldr;
+        ldr.start(tile, lane);
         if constexpr (Segmented) { if (m0 == 0) pdl_wait(); }
 
         // x's fragments of k step kt: rows g (and g + 8): [0] [2] k 2t.., 2t + 8..; [1] [3] the same of row g + 8
@@ -190,25 +314,20 @@ __device__ __forceinline__ void linear_body(const LinearArgs& a, int bid) {
         };
 #pragma unroll 1
         for (int i = 0; i < per_warp; ++i) {
+            uint32_t* const warp_stg = Loader::VEC ? ((ext_stg ? ext_stg : reinterpret_cast<uint32_t*>(local_stg)) + warp * Loader::VEC_WORDS) : nullptr;
+            ldr.begin_step(tile, warp_stg, lane);
             uint32_t u[4];
             load_x(kt0 + i, u);
-            if constexpr (PF) {
-                if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
-            }
+            if (i + 1 < per_warp) ldr.prefetch(tile + a.stride_k, lane);
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                uint32_t w[LW];
-                if constexpr (PF) step_lane_words<K2>(cur, j, w);
-                else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
                 uint32_t b0[2], b1[2];
-                decode_lane<K2, CB>(w, lane, b0, b1);
+                ldr.decode<CB>(tile, warp_stg, j, lane, b0, b1);
                 mma16816(acc[j][0], u, b0);
                 mma16816(acc[j][1], u, b1);
             }
-            if constexpr (PF) {
-#pragma unroll
-                for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
-            }
+            tile += a.stride_k;
+            ldr.end_step();
         }
 
         if (Segmented ? m0 + 16 >= M : m0 == 0) pdl_trigger();
@@ -291,12 +410,14 @@ extern "C" __global__ void __launch_bounds__(128) tf_exl3_seg_rot_in(const RotSe
 
 template <int WK>
 __device__ __forceinline__ void seg_linear(const LinearSegments& tab) {
+    __shared__ __align__(16) uint4 seg_stg[WK * 96];
     const LinearArgs& a = tab.lin[blockIdx.z];
     if (blockIdx.x >= static_cast<unsigned>((a.n >> 7) * a.sk)) return;
+    uint32_t* stg = reinterpret_cast<uint32_t*>(seg_stg);
     switch (tab.halves[blockIdx.z]) {
         case 8: linear_body<8, 2, WK, true>(a, blockIdx.x); break;
-        case 10: linear_body<10, 2, WK, true>(a, blockIdx.x); break;
-        case 12: linear_body<12, 2, WK, true>(a, blockIdx.x); break;
+        case 10: linear_body<10, 2, WK, true>(a, blockIdx.x, stg); break;
+        case 12: linear_body<12, 2, WK, true>(a, blockIdx.x, stg); break;
     }
 }
 
@@ -311,11 +432,10 @@ extern "C" __global__ void __launch_bounds__(256, 1) tf_exl3_seg_linear_8(const 
 // 17-128 rows (mid-M): a program decodes each k step's tiles once for P 16-row passes, in linear_body's order and bits.
 template <int K2, int CB, int WK, int P>
 __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
-    constexpr int TW = tile_words<K2>(), LW = lane_words<K2>();
-    constexpr bool PF = K2 <= 12;
-    constexpr int SR = 8 * LW;
+    using Loader = StepLoader<K2, (K2 == 8 ? 1 : (K2 == 10 || K2 == 12) ? 2 : 3), (WK > 2)>;
     extern __shared__ __align__(16) float red[];              // WK * RH * 128 floats
     __shared__ int last;
+    __shared__ __align__(16) uint4 local_stg[Loader::VEC ? WK * (K2 == 12 ? 96 : 80) : 1];
     const int M = a.m, K = a.k, N = a.n, SK = a.sk, NB = N >> 7;
     const int RH = imin(M, 8);
     const int G = (M + 16 * P - 1) / (16 * P), grp = (int)blockIdx.x % G, nb = (int)blockIdx.x / G, split = blockIdx.y;
@@ -348,10 +468,12 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
         x1[q] = static_cast<const half*>(a.xh) + (size_t)r1 * K;
     }
     const uint32_t* tile = tiles + (size_t)kt0 * a.stride_k;
-    uint32_t cur[PF ? SR : 1], nxt[PF ? SR : 1];
-    if constexpr (PF) load_step<K2>(tile, lane, cur);
+    Loader ldr;
+    ldr.start(tile, lane);
 #pragma unroll 1
     for (int i = 0; i < per_warp; ++i) {
+        uint32_t* const warp_stg = Loader::VEC ? (reinterpret_cast<uint32_t*>(local_stg) + warp * Loader::VEC_WORDS) : nullptr;
+        ldr.begin_step(tile, warp_stg, lane);
         const int kt = kt0 + i;
         uint32_t u[P][4];
 #pragma unroll
@@ -361,26 +483,19 @@ __device__ __forceinline__ void linear_mpg_body(LinearArgs a) {
             u[q][1] = __ldg(reinterpret_cast<const uint32_t*>(x1[q] + kt * 16 + 2 * t));
             u[q][3] = __ldg(reinterpret_cast<const uint32_t*>(x1[q] + kt * 16 + 2 * t + 8));
         }
-        if constexpr (PF) {
-            if (i + 1 < per_warp) load_step<K2>(tile + (size_t)(i + 1) * a.stride_k, lane, nxt);
-        }
+        if (i + 1 < per_warp) ldr.prefetch(tile + a.stride_k, lane);
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            uint32_t w[LW];
-            if constexpr (PF) step_lane_words<K2>(cur, j, w);
-            else ldg_lane_words<K2>(tile + (size_t)i * a.stride_k + j * TW, lane, w);
             uint32_t b0[2], b1[2];
-            decode_lane<K2, CB>(w, lane, b0, b1);
+            ldr.decode<CB>(tile, warp_stg, j, lane, b0, b1);
 #pragma unroll
             for (int q = 0; q < P; ++q) {
                 mma16816(acc[q][j][0], u[q], b0);
                 mma16816(acc[q][j][1], u[q], b1);
             }
         }
-        if constexpr (PF) {
-#pragma unroll
-            for (int q = 0; q < SR; ++q) cur[q] = nxt[q];
-        }
+        tile += a.stride_k;
+        ldr.end_step();
     }
 
 #pragma unroll

@@ -46,6 +46,10 @@ extern "C" __global__ void __launch_bounds__(128, 4) tf_exl3_x3ld_16_k8(tf_exl3:
 extern "C" __global__ void __launch_bounds__(128, 2) tf_exl3_x3ld_32(tf_exl3::GroupedArgs a) {
     tf_exl3::grouped_body<2, 4, 4, tf_exl3::VECTOR, 2>(a, blockIdx.x, blockIdx.y, blockIdx.z);
 }
+
+extern "C" __global__ void __launch_bounds__(128, 3) tf_exl3_x3ld_32_k8(tf_exl3::GroupedArgs a) {
+    tf_exl3::grouped_body<2, 4, 4, tf_exl3::VECTOR, 2, 0, false, 8>(a, blockIdx.x, blockIdx.y, blockIdx.z);
+}
 #endif
 
 namespace tf_exl3 {

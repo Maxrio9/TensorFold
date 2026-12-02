@@ -223,8 +223,24 @@
                     b1 = v.y;
                 } else {
                     const uint32_t word = comp(wq[j], kt);
+#if TF_FP_NATIVE
+#ifdef TF_QMMF_FP8_NATIVE_ALL
+                    // Both FP8 and FP8G SATFINITE encodings contain zero 0x7F/0xFF NaN bytes, so e4m3x2 matches fp8pair bit-for-bit.
+                    constexpr bool nat8 = MODE == FP8 || MODE == FP8G;
+#else
+                    constexpr bool nat8 = MODE == FP8 && BN == 128;
+#endif
+                    if constexpr (nat8) {
+                        b0 = tf_common::e4m3x2(word);
+                        b1 = tf_common::e4m3x2(word >> 16);
+                    } else {
+                        b0 = fp8pair(word & 0xFFFFu);
+                        b1 = fp8pair(word >> 16);
+                    }
+#else
                     b0 = fp8pair(word & 0xFFFFu);
                     b1 = fp8pair(word >> 16);
+#endif
                 }
 #pragma unroll
                 for (int i = 0; i < T::MT; ++i) {
